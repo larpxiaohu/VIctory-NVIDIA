@@ -145,6 +145,27 @@ impl<'a> Lower<'a> {
             self.mirror(inst);
             return Ok(());
         }
+        // LOCAL (this tree's `Section::reads`, as `Self::valu` takes it): one lane of a VGPR a
+        // whole-wave section left, read after it (the last lanes of a reduction hold the whole
+        // before the first do): the section's value over the console wave, both lanes of every
+        // thread.
+        if name == "v_readlane_b32"
+            && let Some(&(_, w)) = inst.writes.first()
+            && let Some(sh) = self.sections.get(&b).and_then(|s| {
+                s.iter().filter(|s| s.1.end < i).find_map(|s| s.1.reads.get(&w).copied())
+            })
+        {
+            use super::super::wave::Shape;
+            let made = match sh {
+                Shape::Active(..) | Shape::Prefix(..) => self.paired_shape(sh),
+                _ => self.both(|l| l.shape(sh, false)),
+            };
+            match made {
+                Ok([lo, hi]) => self.put_lanes(w, Val::I32(lo), Val::I32(hi)),
+                Err(why) => self.put_lanes(w, Val::Missing(why), Val::Missing(why)),
+            }
+            return Ok(());
+        }
         let cross = match name {
             "v_readlane_b32" | "ds_bpermute_b32" => true,
             // (not a waterfall loop's read, the lane's own dword: `Self::valu`)
@@ -285,7 +306,19 @@ impl<'a> Lower<'a> {
                 false => None,
             };
             let made = match shape {
-                None => Err(UNKNOWN),
+                None => {
+                    // LOCAL: `VICTORY_WAVE_WHY=1` names the step (only a value code outside the
+                    // section reads is a refusal, where that code reads it)
+                    if self.section_out.contains(&w) && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                        let start_at = self.x.p.blocks[b].insts[start].machine.offset;
+                        eprintln!(
+                            "WAVE64-PAIRS section at {start_at:#x}: {:#x} {} leaves a value with no shape",
+                            inst.machine.offset,
+                            inst.name()
+                        );
+                    }
+                    Err(UNKNOWN)
+                }
                 Some(Shape::ActiveF64(lo, hi, mask, high)) => {
                     self.paired_f64_constant_sum(b, start, lo, hi, mask, high)
                 }
