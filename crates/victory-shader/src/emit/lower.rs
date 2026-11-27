@@ -9846,6 +9846,41 @@ impl<'a> Lower<'a> {
             return self.packed16(inst, op, guard);
         }
         match name {
+            // LOCAL: a 64-bit float sum, as the console adds (IEEE, round to nearest): the
+            // water's sums in the paired form run them one by one (`Self::raw_section`).
+            // Inline float constants and literals (which a 64-bit float operation reads as
+            // other bits) and modifiers are refused.
+            "v_add_f64" => {
+                if v.clamp || v.omod != 0 || v.opsel != 0 {
+                    return Err("v_add_f64 with output modifiers");
+                }
+                for k in 0..2 {
+                    match v.src.get(k) {
+                        Some(Operand::Vector { .. } | Operand::Scalar { .. } | Operand::Const(128..=208)) => {}
+                        _ => return Err("a v_add_f64 operand other than a register or an integer constant"),
+                    }
+                }
+                let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
+                let f64t = self.s.m.double();
+                self.s.flags |= flags::DOUBLES;
+                let i32t = self.s.t.i32;
+                let split_ty = self.s.m.named_struct("dx.types.splitdouble", vec![i32t, i32t]);
+                let double = |l: &mut Self, x: V| {
+                    let (lo, hi) = l.split64(x);
+                    l.s.op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo, hi])
+                };
+                let (a, b) = (double(self, a), double(self, b));
+                let sum = self.s.m.bin(c, Bin::Add, a, b);
+                let split = self.s.op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
+                let lo = self.s.m.extract(c, split, 0);
+                let hi = self.s.m.extract(c, split, 1);
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("a 64-bit result");
+                };
+                self.write(inst, Reg::V(reg), lo, guard);
+                self.write(inst, Reg::V(reg + 1), hi, guard);
+                Ok(())
+            }
             "v_mad_u64_u32" => {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.
