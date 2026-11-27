@@ -3448,6 +3448,20 @@ impl<'a> Lower<'a> {
                         i = end;
                         continue;
                     }
+                    // LOCAL: in the paired form, a section the simulation does not follow
+                    // (values it leaves with no shape: the water's FP64 sums, a DPP and
+                    // `v_permlanex16` tree in each 32-lane half, then `v_readlane` of lanes 32 and
+                    // 0) runs as the console runs it, instruction by instruction: the host wave
+                    // holds each half of the console wave on one side of its threads, so moves
+                    // inside a half are the console's, in its order (`VICTORY_WAVE_PAIRS_RAW=0`:
+                    // refused as before)
+                    if self.twin.is_some() && self.raw_section(b, i, end) {
+                        for j in i + 1..end {
+                            self.paired_inst(b, j)?;
+                        }
+                        i = end;
+                        continue;
+                    }
                     for j in i + 1..end {
                         if self.twin.is_some() {
                             self.paired_section_inst(b, j, i);
@@ -3522,6 +3536,37 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    /// LOCAL: whether the section of block `b` from `start` to `end` is lowered instruction by
+    /// instruction in the paired form: a value it leaves has no shape, and every instruction
+    /// in it moves data only inside a 32-lane half (or reads one lane), so the host wave does
+    /// what the console does.
+    fn raw_section(&self, b: usize, start: usize, end: usize) -> bool {
+        if std::env::var_os("VICTORY_WAVE_PAIRS_RAW").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let insts = &self.x.p.blocks[b].insts;
+        let sec = &self.sections[&b][&start];
+        let unshaped = insts[start + 1..end]
+            .iter()
+            .flat_map(|i| &i.writes)
+            .any(|&(_, w)| self.section_out.contains(&w) && !sec.shapes.contains_key(&w));
+        let halves_only = insts[start + 1..end].iter().all(|i| {
+            let n = i.name();
+            !(n.starts_with("ds_") || n.starts_with("v_mbcnt") || n == "v_writelane_b32")
+                && i.write(Reg::S(EXEC)).is_none()
+                && i.write(Reg::S(EXEC + 1)).is_none()
+        });
+        let take = unshaped && halves_only;
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            eprintln!(
+                "WAVE64-PAIRS section at {:#x}: unshaped={unshaped} halves_only={halves_only} -> {}",
+                insts[start].machine.offset,
+                if take { "run as the console runs it" } else { "simulated" }
+            );
+        }
+        take
     }
 
     fn block_phis(&mut self, b: usize) {
