@@ -697,6 +697,31 @@ pub struct UserData {
 /// host passes false for a pipeline whose stages would need more root dwords
 /// than it has with them. False gives the translation as before marks.
 pub fn translate(container: &[u8], marks: bool) -> Result<HostShader, ShaderError> {
+    // fix-sand (SmXme/Victory-NVIDIA e647ece): the program's name as a run's log gives it (the
+    // first 16 hex digits of the container's BLAKE3 hash), for `VICTORY_WAVE_WIDE_ONLY` and
+    // `VICTORY_WAVE_PAIRS_ONLY`.
+    let name = blake3::hash(container).to_hex()[..16].to_owned();
+    let before = PROGRAM_NAME.replace(Some(name));
+    let r = translate_any(container, marks);
+    PROGRAM_NAME.set(before);
+    r
+}
+
+thread_local! {
+    /// The name of the program [`translate`] is translating on this thread.
+    static PROGRAM_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// fix-sand: `VICTORY_WAVE_WIDE_ONLY=<hash>,<hash>`: the wave-wide form (`VICTORY_WAVE_WIDE=1`)
+/// for those programs only (the water programs NVIDIA refuses at 64 lanes), without the risk
+/// the comment at `wide_option` names for every other program.
+fn wave_wide_only() -> bool {
+    let Some(list) = std::env::var_os("VICTORY_WAVE_WIDE_ONLY") else { return false };
+    let list = list.to_string_lossy().to_ascii_lowercase();
+    PROGRAM_NAME.with_borrow(|name| name.as_deref().is_some_and(|name| list.split(',').any(|h| h.trim() == name)))
+}
+
+fn translate_any(container: &[u8], marks: bool) -> Result<HostShader, ShaderError> {
     // (whether its rays are shadow rays answered as occluded while the
     // structures are not built: `VICTORY_BVH_MISS_SHADE=1`)
     lower::intersect::note_program(container);
@@ -1043,7 +1068,7 @@ fn emit_once(
         let water_portals = std::env::var_os("VICTORY_WATER_VOLUME_PORTALS").is_some_and(|v| v == "1")
             && c.digest == [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
-        let wide_on = wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
+        let wide_on = wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1") || wave_wide_only();
         // CS_DefragHeap_ComputeRelocations: a group of two console waves. Its
         // divergent LDS is read and written in one region, so it only lowers
         // once that region is taken by both halves of a wave. The other wave
