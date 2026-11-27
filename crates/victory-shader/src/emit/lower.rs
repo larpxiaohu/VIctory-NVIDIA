@@ -2881,6 +2881,63 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // LOCAL: `VICTORY_WAVE_WHY=1` in the paired form: every whole-wave section, its
+        // instructions, what the simulation made of them, and the code outside it that reads
+        // what it leaves (to see the sums the paired form cannot follow yet)
+        if self.twin.is_some() && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            let show = |i: &Inst| {
+                format!(
+                    "{:#x} {} {:?} reads={:?} writes={:?}",
+                    i.machine.offset,
+                    i.name(),
+                    i.fields,
+                    i.reads,
+                    i.writes
+                )
+            };
+            for (&b, found) in &self.sections {
+                let insts = &p.blocks[b].insts;
+                for (&start, sec) in found {
+                    eprintln!(
+                        "WAVE64-SECTION block={b} start={:#x} end={:#x}",
+                        insts[start].machine.offset,
+                        insts.get(sec.end).map_or(0, |i| i.machine.offset)
+                    );
+                    for inst in &insts[start..=sec.end.min(insts.len() - 1)] {
+                        eprintln!("WAVE64-SECTION   {}", show(inst));
+                    }
+                    let mut shapes: Vec<_> = sec.shapes.iter().map(|(v, s)| format!("{v:?}={s:?}")).collect();
+                    shapes.sort();
+                    eprintln!("WAVE64-SECTION   shapes {}", shapes.join(" "));
+                    let mut reads: Vec<_> = sec.reads.iter().map(|(v, s)| format!("{v:?}={s:?}")).collect();
+                    reads.sort();
+                    eprintln!("WAVE64-SECTION   lane reads {}", reads.join(" "));
+                    let mut left: Vec<_> = (start + 1..sec.end)
+                        .flat_map(|i| insts[i].writes.iter().map(|w| w.1))
+                        .filter(|v| self.section_out.contains(v))
+                        .map(|v| format!("{v:?}"))
+                        .collect();
+                    left.dedup();
+                    eprintln!("WAVE64-SECTION   leaves {}", left.join(" "));
+                }
+            }
+            let left: HashSet<Value> = inside.keys().copied().filter(|v| self.section_out.contains(v)).collect();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    let inside_here = self
+                        .sections
+                        .get(&b)
+                        .is_some_and(|s| s.iter().any(|(&st, sec)| i > st && i < sec.end));
+                    if !inside_here && inst.reads.iter().any(|r| left.contains(&r.1)) {
+                        eprintln!("WAVE64-SECTION reader block={b} {}", show(inst));
+                        // (and what follows it in the block, where the sums usually end)
+                        for next in block.insts.iter().skip(i + 1).take(8) {
+                            eprintln!("WAVE64-SECTION   then {}", show(next));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// An instruction inside a whole-wave section: the values that leave
