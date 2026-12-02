@@ -1,0 +1,8 @@
+D:\Games\YourGameFolder
+
+^ Only the FIRST line is read. To use this file: copy it to game_dir.txt (in this same folder) and replace the first
+  line with the full path of YOUR game folder: the folder that holds game_scarlett_master.exe. No quotes needed.
+
+You usually do not need it. PLAY_FRAMEGEN.cmd finds the game when this folder sits inside or next to the game folder (or up to three
+levels above it) by itself, then looks through the top two folder levels of every drive, and if it still finds
+nothing it asks you to paste the path and writes game_dir.txt for you.

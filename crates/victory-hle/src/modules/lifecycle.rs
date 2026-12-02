@@ -1,0 +1,1381 @@
+//! The title's life cycle. A console title is never told it is closing:
+//! quitting it or launching a new game first constrains it (its
+//! constrained-change routines run), then suspends it (its suspend routines
+//! run, and it has a second to save) and then ends the process. Closing the
+//! title's window does the same here; a new launch then starts `victory`
+//! again, which waits for this process to be gone.
+#![allow(non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![allow(clippy::too_many_arguments)]
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
+use windows_sys::core::{PCSTR, PCWSTR, w};
+
+use crate::{HleModule, hle_export};
+
+mod hand_over;
+mod pad_front;
+
+/// At the game process's start (`victory run` and `victory play`, before the title is loaded;
+/// after a relaunched process's wait for the old one): with `VICTORY_FRONT_AT_START=1`, the
+/// window in front and the time are remembered for the hand-over at the game window's start
+/// (`hand_over`). Otherwise nothing.
+pub fn remember_front_at_start() {
+    hand_over::remember();
+}
+
+/// `VICTORY_PAD_TAKES_FRONT=1` (read once): whether the input thread tells of buttons newly
+/// pressed on a host pad ([`pad_button_pressed`]).
+pub(super) fn pad_takes_front() -> bool {
+    pad_front::asked()
+}
+
+/// `VICTORY_PAD_TAKES_FRONT=1`, on the input thread: a digital button was newly pressed on a host
+/// pad (never a stick or a trigger). The game window is brought in front of another program if
+/// the rule says so, on the window's own thread (`pad_front`).
+pub(super) fn pad_button_pressed() {
+    pad_front::pressed();
+}
+
+/// A suspend routine (`quiesced`) or a constrained-change routine
+/// (`constrained`): both take a flag and the title's context.
+type Routine = extern "system" fn(flag: u8, context: *mut c_void);
+
+/// Registration id, routine and context.
+type Registration = (usize, Routine, usize);
+
+/// Each suspend routine.
+static ROUTINES: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+
+/// Each constrained-change routine.
+static CONSTRAINED: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+
+fn routines() -> MutexGuard<'static, Vec<Registration>> {
+    ROUTINES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn constrained() -> MutexGuard<'static, Vec<Registration>> {
+    CONSTRAINED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long the console lets suspend routines run before it ends the title.
+const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// Adds `routine` to `list` and writes its registration id.
+fn register(
+    mut list: MutexGuard<'static, Vec<Registration>>,
+    routine: Option<Routine>,
+    context: *mut c_void,
+    registration: *mut usize,
+) -> u32 {
+    let Some(routine) = routine else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if registration.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    list.push((id, routine, context as usize));
+    // SAFETY: checked non-null; the title passes room for its registration.
+    unsafe { registration.write(id) };
+    0
+}
+
+pub extern "system" fn RegisterAppStateChangeNotification(
+    routine: Option<Routine>,
+    context: *mut c_void,
+    registration: *mut usize,
+) -> u32 {
+    register(routines(), routine, context, registration)
+}
+
+pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {
+    routines().retain(|&(id, ..)| id != registration);
+}
+
+/// The host's own version never calls the routine (a desktop app is never
+/// constrained), so a title waiting for it would never suspend.
+pub extern "system" fn RegisterAppConstrainedChangeNotification(
+    routine: Option<Routine>,
+    context: *mut c_void,
+    registration: *mut usize,
+) -> u32 {
+    register(constrained(), routine, context, registration)
+}
+
+pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: usize) {
+    constrained().retain(|&(id, ..)| id != registration);
+}
+
+/// The window procedure a title window had before ours. `victory_gpu`'s
+/// `title_window` looks for this property by its name too, to know the
+/// title's window from the others of the process.
+const TITLE_PROC: PCWSTR = w!("victory.wndproc");
+/// An owned black backdrop window placed behind an aspect-fitted fullscreen window.
+const BACKDROP_PROP: PCWSTR = w!("victory.backdrop");
+
+/// Fullscreen, the English keyboard and the mouse capture are asked for
+/// (`=1`, or the F1 menu): left unset, the window and input stay as before.
+pub(super) fn enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1" || (name == "VICTORY_FULLSCREEN" && v == "stretch"))
+}
+
+/// Opts the process into Per-Monitor V2 DPI awareness (`VICTORY_DPI_AWARE=0`
+/// leaves Windows virtualization on) so high-DPI 4K and ultrawide displays
+/// report physical pixels instead of DWM-scaled coordinates.
+fn ensure_dpi_aware() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("VICTORY_DPI_AWARE").is_some_and(|v| v == "0") {
+            return;
+        }
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        const PER_MONITOR_AWARE_V2: isize = -4;
+        // SAFETY: `user32.dll` is loaded in GUI processes; signature matches Win32 ABI.
+        unsafe {
+            let user32 = GetModuleHandleW(w!("user32.dll"));
+            if !user32.is_null()
+                && let Some(proc) = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast())
+            {
+                let set_dpi: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(proc);
+                let ok = set_dpi(PER_MONITOR_AWARE_V2);
+                tracing::info!(ok = ok != 0, "per-monitor v2 DPI awareness requested");
+            }
+        }
+    });
+}
+
+/// Computes the centred `(x, y, w, h)` box for `content_w` x `content_h`
+/// inside `screen_w` x `screen_h`, preserving proportions unless `stretch`.
+fn fullscreen_box(
+    screen_w: i32,
+    screen_h: i32,
+    content_w: i32,
+    content_h: i32,
+    stretch: bool,
+) -> (i32, i32, i32, i32) {
+    if stretch || content_w <= 0 || content_h <= 0 || screen_w <= 0 || screen_h <= 0 {
+        return (0, 0, screen_w, screen_h);
+    }
+    let scale = f64::min(
+        f64::from(screen_w) / f64::from(content_w),
+        f64::from(screen_h) / f64::from(content_h),
+    );
+    let w = ((f64::from(content_w) * scale).round() as i32).clamp(1, screen_w);
+    let h = ((f64::from(content_h) * scale).round() as i32).clamp(1, screen_h);
+    ((screen_w - w) / 2, (screen_h - h) / 2, w, h)
+}
+
+fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
+    use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    static CLASS: std::sync::Once = std::sync::Once::new();
+    const CLASS_NAME: PCWSTR = w!("VictoryBackdrop");
+    // SAFETY: registers a minimal black-background class once and creates a disabled,
+    // non-activating tool window placed directly behind `hwnd` in Z-order.
+    unsafe {
+        CLASS.call_once(|| {
+            let wc = wm::WNDCLASSEXW {
+                cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(wm::DefWindowProcW),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: GetModuleHandleW(std::ptr::null()),
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: GetStockObject(BLACK_BRUSH),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: CLASS_NAME,
+                hIconSm: std::ptr::null_mut(),
+            };
+            let _ = wm::RegisterClassExW(&wc);
+        });
+        let backdrop = wm::CreateWindowExW(
+            wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE,
+            CLASS_NAME,
+            w!(""),
+            wm::WS_POPUP | wm::WS_DISABLED,
+            0,
+            0,
+            screen_w,
+            screen_h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        );
+        if !backdrop.is_null() {
+            wm::SetPropW(hwnd, BACKDROP_PROP, backdrop);
+            wm::SetWindowPos(
+                backdrop,
+                hwnd,
+                0,
+                0,
+                screen_w,
+                screen_h,
+                wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
+    if !enabled("VICTORY_FULLSCREEN") {
+        return;
+    }
+    ensure_dpi_aware();
+    let stretch = std::env::var_os("VICTORY_FULLSCREEN").is_some_and(|v| v == "stretch");
+    // SAFETY: this thread owns the newly created top-level window.
+    unsafe {
+        let (cw, ch) = if orig_w > 0 && orig_h > 0 {
+            (orig_w, orig_h)
+        } else {
+            let mut client = RECT::default();
+            if wm::GetClientRect(hwnd, &mut client) != 0 {
+                (client.right - client.left, client.bottom - client.top)
+            } else {
+                (0, 0)
+            }
+        };
+        let (sw, sh) = std::env::var("VICTORY_FULLSCREEN_RES")
+            .ok()
+            .as_deref()
+            .and_then(parse_window_limit)
+            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
+        let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
+        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            width,
+            height,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+        );
+        let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
+        if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
+            spawn_backdrop(hwnd, sw, sh);
+        }
+        tracing::info!(
+            screen = ?(sw, sh),
+            content = ?(cw, ch),
+            placed = ?(x, y, width, height),
+            stretch,
+            "borderless fullscreen applied"
+        );
+    }
+}
+
+fn english_input() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
+    if !enabled("VICTORY_IME_ENGLISH") {
+        return;
+    }
+    // SAFETY: enumerate loaded layouts; activate only on the window's thread.
+    unsafe {
+        static ENGLISH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let layout = *ENGLISH.get_or_init(|| {
+            let mut layouts = vec![std::ptr::null_mut(); kb::GetKeyboardLayoutList(0, std::ptr::null_mut()).max(0) as usize];
+            let count = kb::GetKeyboardLayoutList(layouts.len() as i32, layouts.as_mut_ptr()).max(0) as usize;
+            let found = layouts.iter().take(count).find(|&&h| h as usize & 0xffff_ffff == 0x0409_0409).copied();
+            if found.is_none() { tracing::warn!("en-US keyboard layout unavailable; keeping current input language"); }
+            found.unwrap_or(std::ptr::null_mut()) as usize
+        });
+        if layout != 0 { kb::ActivateKeyboardLayout(layout as kb::HKL, 0); }
+    }
+}
+
+#[derive(Default)]
+struct MouseCapture {
+    window: usize,
+    center: (i32, i32),
+    reference: Option<(i32, i32)>,
+    hidden: i32,
+}
+static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
+    std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
+
+fn capture_mouse(hwnd: HWND, active: bool) {
+    if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: runs on the window thread; local geometry, balanced cursor count.
+    unsafe {
+        if active && !wm::GetParent(hwnd).is_null() { return; }
+        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        if !active {
+            if state.window == hwnd as usize {
+                wm::ClipCursor(std::ptr::null());
+                for _ in 0..state.hidden { wm::ShowCursor(1); }
+                *state = MouseCapture::default();
+            }
+            return;
+        }
+        if state.window != 0 && state.window != hwnd as usize { return; }
+        let (mut area, mut origin) = (RECT::default(), POINT::default());
+        if wm::GetClientRect(hwnd, &mut area) == 0 || ClientToScreen(hwnd, &mut origin) == 0
+            || area.right <= 0 || area.bottom <= 0 { return; }
+        let center = (origin.x + area.right / 2, origin.y + area.bottom / 2);
+        area.left += origin.x; area.right += origin.x;
+        area.top += origin.y; area.bottom += origin.y;
+        if wm::ClipCursor(&area) == 0 { return; }
+        if state.window == 0 {
+            state.hidden = 1 + (wm::ShowCursor(0) + 1).max(0);
+            for _ in 1..state.hidden { wm::ShowCursor(0); }
+        }
+        if state.center != center { state.reference = None; }
+        state.window = hwnd as usize;
+        state.center = center;
+    }
+}
+
+pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
+    if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
+    let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: sampling and warping serialize with capture/focus messages.
+    unsafe {
+        if state.window == 0 || wm::GetForegroundWindow() as usize != state.window { return None; }
+        let mut point = POINT::default();
+        if wm::GetCursorPos(&mut point) == 0 { state.reference = None; return None; }
+        let point = (point.x, point.y);
+        let warp = std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1");
+        let warped = (warp && wm::SetCursorPos(state.center.0, state.center.1) != 0)
+            .then_some(state.center);
+        Some(mouse_motion(&mut state.reference, point, warped))
+    }
+}
+
+fn mouse_motion(reference: &mut Option<(i32, i32)>, point: (i32, i32), warped: Option<(i32, i32)>) -> (i64, i64) {
+    let delta = reference.map_or((0, 0), |(x, y)|
+        (i64::from(point.0) - i64::from(x), i64::from(point.1) - i64::from(y)));
+    *reference = Some(warped.unwrap_or(point));
+    delta
+}
+
+/// Before the title's first window: Windows' window ghosting is turned off
+/// for the process (`VICTORY_GHOSTING=1` keeps it). The title pumps its
+/// window on a thread that also waits at presents, and the first world frame
+/// with a cold shader cache can take tens of seconds; after five Windows put
+/// a "Not responding" ghost over the window, whose close button ended a run
+/// that would have gone on (RTX 4070, Series S, the first run of a build).
+fn no_ghosting() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let keep = std::env::var("VICTORY_GHOSTING").as_deref() == Ok("1");
+    if DONE.swap(true, Ordering::Relaxed) || keep {
+        return;
+    }
+    // SAFETY: no arguments; affects only this process's later hang handling.
+    unsafe { wm::DisableProcessWindowsGhosting() };
+    tracing::info!("window ghosting off: a long frame leaves the window as it is");
+}
+
+pub extern "system" fn CreateWindowExW(
+    ex_style: u32,
+    class: PCWSTR,
+    name: PCWSTR,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    parent: HWND,
+    menu: HMENU,
+    instance: HINSTANCE,
+    param: *const c_void,
+) -> HWND {
+    no_ghosting();
+    let (orig_w, orig_h) = (width, height);
+    let (x, y, width, height) = fit(parent, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let hwnd = unsafe {
+        wm::CreateWindowExW(
+            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+        )
+    };
+    hook(hwnd, orig_w, orig_h);
+    hwnd
+}
+
+/// See [`CreateWindowExW`].
+pub extern "system" fn CreateWindowExA(
+    ex_style: u32,
+    class: PCSTR,
+    name: PCSTR,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    parent: HWND,
+    menu: HMENU,
+    instance: HINSTANCE,
+    param: *const c_void,
+) -> HWND {
+    no_ghosting();
+    let (orig_w, orig_h) = (width, height);
+    let (x, y, width, height) = fit(parent, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let hwnd = unsafe {
+        wm::CreateWindowExA(
+            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+        )
+    };
+    hook(hwnd, orig_w, orig_h);
+    hwnd
+}
+
+/// A console title sizes its window to its render target (
+/// the title: 3840x2160 on a Series X), which can exceed the host's screen.
+/// A top-level window larger than the work area is shrunk to fit, keeping
+/// its proportions, and centred; what it shows is scaled to it (the swap
+/// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
+/// limit without changing the title's render targets.
+fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    if parent.is_null() && width >= 320 && height >= 200 {
+        ensure_dpi_aware();
+    }
+    let mut area = RECT::default();
+    // SAFETY: `area` receives the primary monitor's work area.
+    let known =
+        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    let limit = window_limit();
+    let fitted = fit_with_limit(&area, width, height, limit);
+    if !parent.is_null() || known == 0 {
+        return (x, y, width, height);
+    }
+    if fitted == (width, height) {
+        if x == 0 && y == 0 && width >= 320 && height >= 200 {
+            let left = area.left + (area.right - area.left - width) / 2;
+            let top = area.top + (area.bottom - area.top - height) / 2;
+            return (left, top, width, height);
+        }
+        return (x, y, width, height);
+    }
+    tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
+    let (w, h) = fitted;
+    let left = area.left + (area.right - area.left - w) / 2;
+    let top = area.top + (area.bottom - area.top - h) / 2;
+    (left, top, w, h)
+}
+
+fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
+    let (width, height) = value.trim().split_once(['x', 'X'])?;
+    let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn window_limit() -> Option<(i32, i32)> {
+    static LIMIT: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let value = std::env::var_os("VICTORY_WINDOW_MAX")?;
+        let parsed = value.to_str().and_then(parse_window_limit);
+        if parsed.is_none() {
+            tracing::warn!(
+                ?value,
+                "ignoring invalid VICTORY_WINDOW_MAX; expected positive WIDTHxHEIGHT"
+            );
+        }
+        parsed
+    })
+}
+
+fn fit_with_limit(
+    area: &RECT,
+    width: i32,
+    height: i32,
+    limit: Option<(i32, i32)>,
+) -> (i32, i32) {
+    let Some((max_width, max_height)) = limit else {
+        return fit_into(area, width, height);
+    };
+    let bounded = RECT {
+        left: 0,
+        top: 0,
+        right: (area.right - area.left).min(max_width),
+        bottom: (area.bottom - area.top).min(max_height),
+    };
+    fit_into(&bounded, width, height)
+}
+
+/// `width` x `height` scaled down to fit `area`, or unchanged if it fits
+/// (or is `CW_USEDEFAULT`).
+fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
+    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+    if width <= 0 || height <= 0 || aw <= 0 || ah <= 0 || (width <= aw && height <= ah) {
+        return (width, height);
+    }
+    let scale = f64::min(
+        f64::from(aw) / f64::from(width),
+        f64::from(ah) / f64::from(height),
+    );
+    (
+        (f64::from(width) * scale) as i32,
+        (f64::from(height) * scale) as i32,
+    )
+}
+
+/// Puts our procedure in front of the title's.
+fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: a window this thread just created. The title's procedure is
+    // stored before ours can run.
+    unsafe {
+        let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
+        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        if wm::GetParent(hwnd).is_null() {
+            // The window's first activation can come inside its creation,
+            // before our procedure is there: the starting state, once.
+            if victory_gpu::front::real() {
+                // (`VICTORY_FOCUS_REAL=1`: the system's foreground window, and checked once a
+                // second from now on, for the title's first top-level window while it lives.)
+                let _ = GAME_WINDOW.compare_exchange(0, hwnd as usize, Ordering::Relaxed, Ordering::Relaxed);
+                victory_gpu::front::each_second(check_focus);
+                real_focus(hwnd, Look::Start, 0, 0);
+            } else {
+                let start = focus_seen(wm::GetForegroundWindow() == hwnd, wm::IsIconic(hwnd) != 0);
+                FOCUS.store(start, Ordering::Relaxed);
+                focus_line(hwnd, start, 0, "the game window's focus at its start", 0);
+            }
+            fullscreen(hwnd, orig_w, orig_h);
+            english_input();
+            capture_mouse(hwnd, true);
+            // (`VICTORY_FRONT_AT_START=1`: brought in front once from a console or terminal
+            // window, the desktop, a taskbar or no window; from a program only after an F1
+            // restart with no input since; on this thread, which owns the window.)
+            hand_over::window_start(hwnd);
+            // (`VICTORY_PAD_TAKES_FRONT=1`: from now on a pad's button pressed while another
+            // program is in front brings this window in front.)
+            pad_front::window_start(hwnd);
+        }
+    }
+}
+
+/// The title's window as the log last saw it: [`FOCUS_ACTIVE`] (in front, the
+/// foreground) and [`FOCUS_MINIMISED`]. Window messages alone change it, so a
+/// frame pays nothing for it. With `VICTORY_FOCUS_REAL=1` it is the system's
+/// foreground window instead ([`real_focus`]), read at those messages and once a
+/// second at the frame-rate line, never per frame.
+static FOCUS: AtomicU8 = AtomicU8::new(0);
+const FOCUS_ACTIVE: u8 = 1;
+const FOCUS_MINIMISED: u8 = 2;
+
+/// The focus state after `message` (with `wparam`) from `state`.
+fn focus_after(state: u8, message: u32, wparam: WPARAM) -> u8 {
+    let set = |state: u8, bit: u8, on: bool| if on { state | bit } else { state & !bit };
+    match message {
+        // Low word: inactive, active or clicked active; high word: minimised.
+        wm::WM_ACTIVATE => {
+            let state = set(state, FOCUS_ACTIVE, wparam & 0xffff != wm::WA_INACTIVE as usize);
+            set(state, FOCUS_MINIMISED, (wparam >> 16) & 0xffff != 0)
+        }
+        // The process gains (non-zero) or loses the foreground.
+        wm::WM_ACTIVATEAPP => set(state, FOCUS_ACTIVE, wparam != 0),
+        wm::WM_SIZE => match wparam as u32 {
+            wm::SIZE_MINIMIZED => state | FOCUS_MINIMISED,
+            wm::SIZE_RESTORED | wm::SIZE_MAXIMIZED => state & !FOCUS_MINIMISED,
+            _ => state,
+        },
+        _ => state,
+    }
+}
+
+/// What changed from `before` to `after`, for the log line.
+fn focus_words(before: u8, after: u8) -> &'static str {
+    let gained = after & FOCUS_ACTIVE != 0 && before & FOCUS_ACTIVE == 0;
+    let lost = after & FOCUS_ACTIVE == 0 && before & FOCUS_ACTIVE != 0;
+    let minimised = after & FOCUS_MINIMISED != 0 && before & FOCUS_MINIMISED == 0;
+    let restored = after & FOCUS_MINIMISED == 0 && before & FOCUS_MINIMISED != 0;
+    match (gained, lost, minimised, restored) {
+        (true, _, _, true) => "the game window was restored and gained the foreground",
+        (true, _, true, _) => "the game window gained the foreground, minimised",
+        (true, ..) => "the game window gained the foreground",
+        (_, true, true, _) => "the game window was minimised and lost the foreground",
+        (_, true, _, true) => "the game window lost the foreground, restored",
+        (_, true, ..) => "the game window lost the foreground",
+        (_, _, true, _) => "the game window was minimised",
+        (_, _, _, true) => "the game window was restored",
+        _ => "the game window's focus is unchanged",
+    }
+}
+
+/// One line when the title's top-level window gains or loses the foreground,
+/// or is minimised or restored (log only).
+fn log_focus(hwnd: HWND, message: u32, wparam: WPARAM) {
+    // SAFETY: a window of this thread.
+    if !unsafe { wm::GetParent(hwnd) }.is_null() {
+        return;
+    }
+    if victory_gpu::front::real() {
+        real_focus(hwnd, Look::Message, message, wparam);
+        return;
+    }
+    let before = FOCUS.load(Ordering::Relaxed);
+    let after = focus_after(before, message, wparam);
+    if after == before {
+        return;
+    }
+    FOCUS.store(after, Ordering::Relaxed);
+    let n = FOCUS_CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(unlogged) = focus_line_due(n) {
+        focus_line(hwnd, after, message, focus_words(before, after), unlogged);
+    }
+}
+
+/// Focus changes seen (each one, written or not).
+static FOCUS_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether change `n` (from 1) gets a line: the first 100 do, then one in
+/// 100 (two windows taking the foreground in turn would write without end);
+/// `Some(changes not written since the last line)`.
+fn focus_line_due(n: u64) -> Option<u64> {
+    if n <= 100 {
+        Some(0)
+    } else {
+        n.is_multiple_of(100).then_some(99)
+    }
+}
+
+/// The state with the window in front (`foreground`) and minimised.
+fn focus_seen(foreground: bool, minimised: bool) -> u8 {
+    (if foreground { FOCUS_ACTIVE } else { 0 }) | if minimised { FOCUS_MINIMISED } else { 0 }
+}
+
+fn focus_line(hwnd: HWND, state: u8, message: u32, words: &str, unlogged: u64) {
+    tracing::info!(
+        frame = victory_gpu::frames_presented(),
+        begun = victory_gpu::frames_begun(),
+        foreground = state & FOCUS_ACTIVE != 0,
+        minimised = state & FOCUS_MINIMISED != 0,
+        hwnd = format_args!("{:#x}", hwnd as usize),
+        message = format_args!("{message:#x}"),
+        changes = FOCUS_CHANGES.load(Ordering::Relaxed),
+        unlogged,
+        "{words}"
+    );
+}
+
+/// The game window: the title's first top-level window `hook` saw (0 once it is
+/// destroyed). What the once-a-second check ([`check_focus`]) asks about, and what a pad's
+/// button brings in front (`pad_front`).
+static GAME_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+/// What made [`real_focus`] look.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Look {
+    /// The window's start (`hook`).
+    Start,
+    /// A focus message: WM_ACTIVATE, WM_ACTIVATEAPP or WM_SIZE.
+    Message,
+    /// The once-a-second check ([`check_focus`]).
+    Check,
+}
+
+/// The lines of activations while another window keeps the system's foreground
+/// ([`real_focus`]): when the last was written, and how many came since with
+/// none. Its lock is the one [`real_focus`] reads and writes under.
+struct Activations {
+    at: Option<Instant>,
+    unlogged: u64,
+}
+
+static REAL_FOCUS: Mutex<Activations> = Mutex::new(Activations { at: None, unlogged: 0 });
+
+/// At most one line of an activation while another window keeps the system's
+/// foreground in this long.
+const ACTIVATIONS_EVERY: Duration = Duration::from_secs(10);
+
+/// Said after a change's words when the once-a-second check found it.
+const SEEN_BY_THE_CHECK: &str = ", seen by the once-a-second check (no window message told of it)";
+
+/// `VICTORY_FOCUS_REAL=1`: the focus state from the system's foreground window, never from a
+/// message's words. In front: the foreground window is the game window `hwnd`, or a window
+/// whose root owner it is (a dialog it owns); minimised: `IsIconic`. A window can be activated
+/// inside its own thread while another program keeps the system's foreground (Windows'
+/// foreground lock): WM_ACTIVATEAPP(TRUE) and WM_ACTIVATE then come all the same, and DLSS
+/// Frame Generation, which follows the system's foreground, shows no frame of its own.
+///
+/// - One line per change, as before (the same words, and [`focus_line_due`]'s cap), with the
+///   program in front named: `front` (its executable's file name) and `front_class` (its
+///   window's class), never a window's title.
+/// - A message that says "activated" while another window keeps the foreground: a line saying
+///   so, at most one each [`ACTIVATIONS_EVERY`].
+/// - Read and written under one lock: a message on the window's thread and the check on the
+///   presenting thread take turns, so the state left is the one read last.
+fn real_focus(hwnd: HWND, look: Look, message: u32, wparam: WPARAM) {
+    let mut activations = REAL_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+    let front = victory_gpu::front::foreground();
+    let ours = victory_gpu::front::counts_as_ours(front, victory_gpu::front::root_owner(front), hwnd as usize);
+    // SAFETY: a plain query (a window that is gone is not minimised).
+    let after = focus_seen(ours, unsafe { wm::IsIconic(hwnd) } != 0);
+    if look == Look::Message && !ours && activates(message, wparam) {
+        let now = Instant::now();
+        if activation_line_due(activations.at, now) {
+            let unlogged = std::mem::take(&mut activations.unlogged);
+            activations.at = Some(now);
+            let named = victory_gpu::front::named(front);
+            tracing::info!(
+                frame = victory_gpu::frames_presented(),
+                begun = victory_gpu::frames_begun(),
+                hwnd = format_args!("{:#x}", hwnd as usize),
+                message = format_args!("{message:#x}"),
+                front = ?named.program,
+                front_class = ?named.class,
+                unlogged,
+                "the game window was activated inside its own thread while another window keeps the system's foreground: not in front"
+            );
+        } else {
+            activations.unlogged += 1;
+        }
+    }
+    if look == Look::Start {
+        FOCUS.store(after, Ordering::Relaxed);
+        real_focus_line(hwnd, after, 0, "the game window's focus at its start", 0, front);
+        return;
+    }
+    let before = FOCUS.swap(after, Ordering::Relaxed);
+    if after == before {
+        return;
+    }
+    let n = FOCUS_CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(unlogged) = focus_line_due(n) {
+        let words = focus_words(before, after);
+        if look == Look::Check {
+            real_focus_line(hwnd, after, 0, &format!("{words}{SEEN_BY_THE_CHECK}"), unlogged, front);
+        } else {
+            real_focus_line(hwnd, after, message, words, unlogged, front);
+        }
+    }
+}
+
+/// Whether `message` (with `wparam`) says its window was activated: WM_ACTIVATE active or
+/// clicked active, WM_ACTIVATEAPP with the process gaining the foreground.
+fn activates(message: u32, wparam: WPARAM) -> bool {
+    match message {
+        wm::WM_ACTIVATE => wparam & 0xffff != wm::WA_INACTIVE as usize,
+        wm::WM_ACTIVATEAPP => wparam != 0,
+        _ => false,
+    }
+}
+
+/// Whether an activation without the foreground gets a line `now`, the last written `at`.
+fn activation_line_due(at: Option<Instant>, now: Instant) -> bool {
+    at.is_none_or(|at| now.saturating_duration_since(at) >= ACTIVATIONS_EVERY)
+}
+
+/// [`focus_line`] with the program in front named (`front`, its executable's file name, and
+/// `front_class`, its window's class), made only here, when a line is written.
+fn real_focus_line(hwnd: HWND, state: u8, message: u32, words: &str, unlogged: u64, front: usize) {
+    let named = victory_gpu::front::named(front);
+    tracing::info!(
+        frame = victory_gpu::frames_presented(),
+        begun = victory_gpu::frames_begun(),
+        foreground = state & FOCUS_ACTIVE != 0,
+        minimised = state & FOCUS_MINIMISED != 0,
+        hwnd = format_args!("{:#x}", hwnd as usize),
+        message = format_args!("{message:#x}"),
+        changes = FOCUS_CHANGES.load(Ordering::Relaxed),
+        unlogged,
+        front = ?named.program,
+        front_class = ?named.class,
+        "{words}"
+    );
+}
+
+/// `VICTORY_FOCUS_REAL=1`, once a second on the presenting thread, at the frame-rate line
+/// (`victory_gpu::front::each_second`): a change of the foreground no window message told of
+/// is put right within a second.
+fn check_focus() {
+    let hwnd = GAME_WINDOW.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        real_focus(hwnd as HWND, Look::Check, 0, 0);
+    }
+}
+
+extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == wm::WM_SETCURSOR
+        && (lparam as u16) == wm::HTCLIENT as u16
+        && super::gameinput::mnk::enabled()
+        && unsafe { wm::GetForegroundWindow() } == hwnd
+    {
+        // F1 open: the arrow, for the mouse is free then.
+        let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
+        };
+        return 1;
+    }
+    if message == wm::WM_SETFOCUS {
+        english_input();
+    }
+    // (`VICTORY_FRONT_AT_START=1`: the hand-over's second look, on our own timer, which the
+    // title never sees.)
+    if message == wm::WM_TIMER && hand_over::timer(hwnd, wparam) {
+        return 0;
+    }
+    // (`VICTORY_PAD_TAKES_FRONT=1`: a pad's button pressed while another program was in front,
+    // posted from the input thread; the try is made here, on the window's own thread. The title
+    // never sees it.)
+    if pad_front::posted(hwnd, message) {
+        return 0;
+    }
+    if matches!(message, wm::WM_ACTIVATE | wm::WM_ACTIVATEAPP | wm::WM_SIZE) {
+        log_focus(hwnd, message, wparam);
+        // (`VICTORY_PAD_TAKES_FRONT=1`: the game window really in front again allows a try at
+        // its next loss of the front.)
+        pad_front::focus_message(hwnd);
+    }
+    match message {
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
+        wm::WM_ACTIVATE => {
+            let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
+            capture_mouse(hwnd, active);
+            if active {
+                // SAFETY: `backdrop` was stored by `spawn_backdrop` for this window.
+                unsafe {
+                    let backdrop = wm::GetPropW(hwnd, BACKDROP_PROP);
+                    if !backdrop.is_null() {
+                        wm::SetWindowPos(
+                            backdrop,
+                            hwnd,
+                            0,
+                            0,
+                            0,
+                            0,
+                            wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
+        wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
+        _ => {}
+    }
+    // A user close (close button, Alt+F4, window or taskbar menu); a
+    // console title never sees one, nor a WM_CLOSE from it.
+    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+        end_title("window closed", Box::new(|| {}));
+        return 0;
+    }
+    // Alt or F10 puts a window into menu mode: the system runs a modal menu
+    // loop on the thread that owns the window, which is the title's. The
+    // title then stops (no frames, no input) until a key ends the loop, and
+    // nothing shows it, since the window has no menu bar;
+    // the title aborts itself about half a minute later. A console has no window
+    // menu. The mouse still opens it from the title bar.
+    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+        return 0;
+    }
+    // SAFETY: the procedure `hook` stored, called the way the system would.
+    unsafe {
+        let title = wm::GetPropW(hwnd, TITLE_PROC);
+        if message == wm::WM_NCDESTROY {
+            // (`VICTORY_FOCUS_REAL=1`, `VICTORY_PAD_TAKES_FRONT=1`: no more checks of a window
+            // that is gone, nor tries to bring it in front.)
+            let _ = GAME_WINDOW.compare_exchange(hwnd as usize, 0, Ordering::Relaxed, Ordering::Relaxed);
+            let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
+            if !backdrop.is_null() {
+                wm::DestroyWindow(backdrop);
+            }
+            wm::RemovePropW(hwnd, TITLE_PROC);
+        }
+        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+/// Set by the first [`end_title`]: the title is being ended (`pad_front` brings nothing in front
+/// from then on).
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Suspends the title as the console does when it ends it, runs `then`
+/// (once), then ends the process. Returns at once; later calls do nothing.
+pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+    if ENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let constrain = constrained().clone();
+    let suspend = routines().clone();
+    tracing::info!(
+        constrained = constrain.len(),
+        routines = suspend.len(),
+        "{why}: suspending the title"
+    );
+    victory_gpu::log_defrag_counters();
+    // Whoever comes first (the routines or the deadline) runs `then`; the
+    // other waits for it, so the process never ends halfway through.
+    let then = std::sync::Arc::new(Mutex::new(Some(then)));
+    let finish = move |how: &str| {
+        let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::info!("{how}; ending the title");
+        if let Some(then) = then.take() {
+            then();
+        }
+        end();
+    };
+    let late = finish.clone();
+    // Not on the calling thread: titles hand the suspend to their window
+    // thread and wait for it inside the routine.
+    std::thread::spawn(move || {
+        constrain_then_suspend(&constrain, &suspend);
+        finish("title suspended");
+    });
+    std::thread::spawn(move || {
+        std::thread::sleep(SUSPEND_DEADLINE);
+        late("title did not finish suspending in time");
+    });
+}
+
+/// Runs the constrained-change routines (constrained), then the suspend
+/// routines (quiesced), as the console does when it suspends a title.
+/// Grand Theft Auto VI's suspend routine waits for a state that only its
+/// constrained routine brings about; called alone it never returns.
+fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
+    for &(_, routine, context) in constrain.iter().chain(suspend) {
+        routine(1, context as *mut c_void);
+    }
+}
+
+/// Set in the environment of a relaunched `victory`: an inherited handle
+/// of the process it replaces.
+const RELAUNCHED_FROM: &str = "VICTORY_RELAUNCHED_FROM";
+
+/// Starts `victory` again with `args` (after the title has suspended); the
+/// new process waits until this one has ended.
+pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    let mut me: HANDLE = std::ptr::null_mut();
+    // SAFETY: an inheritable duplicate of our own process handle.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentProcess(),
+            GetCurrentProcess(),
+            &mut me,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } != 0;
+    let spawned = std::env::current_exe().and_then(|exe| {
+        let mut command = std::process::Command::new(exe);
+        command.args(&args);
+        if duplicated {
+            command.env(RELAUNCHED_FROM, (me as usize).to_string());
+        }
+        command.spawn()
+    });
+    match spawned {
+        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunched"),
+        Err(e) => tracing::warn!(%e, "relaunch failed; the title just ends"),
+    }
+}
+
+/// In a relaunched `victory`: waits (30 s at most) for the process it
+/// replaces to be gone, so the two never share the title's files.
+pub fn wait_for_previous() {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let Some(handle) = std::env::var(RELAUNCHED_FROM)
+        .ok()
+        .and_then(|h| h.parse::<usize>().ok())
+    else {
+        return;
+    };
+    // SAFETY: removing our own variable before any other thread reads it.
+    unsafe { std::env::remove_var(RELAUNCHED_FROM) };
+    let handle = handle as HANDLE;
+    // SAFETY: the inherited process handle the previous process gave us.
+    unsafe {
+        WaitForSingleObject(handle, 30_000);
+        CloseHandle(handle);
+    }
+}
+
+fn end() {
+    // A pad left rumbling would run on until it is switched off.
+    crate::modules::gameinput::stop_rumble();
+    // Compiled host pipelines kept for the next run.
+    #[cfg(windows)]
+    {
+        crate::shutdown::close_save();
+        victory_gpu::pipeline::save_pipeline_cache();
+    }
+    // SAFETY: ends this process, as the console ends a suspended title.
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+pub(crate) fn module() -> HleModule {
+    HleModule {
+        name: "lifecycle",
+        dlls: &[
+            "api-ms-win-core-psm-appnotify-*",
+            "ext-ms-win-rtcore-ntuser-window-*",
+        ],
+        exports: vec![
+            hle_export!(RegisterAppStateChangeNotification),
+            hle_export!(UnregisterAppStateChangeNotification),
+            hle_export!(RegisterAppConstrainedChangeNotification),
+            hle_export!(UnregisterAppConstrainedChangeNotification),
+            hle_export!(CreateWindowExW),
+            hle_export!(CreateWindowExA),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_changes_are_seen_once_and_repeats_are_not() {
+        let (active, minimised) = (FOCUS_ACTIVE, FOCUS_MINIMISED);
+        // Activated: WM_ACTIVATE then WM_ACTIVATEAPP say the same, one change.
+        let s = focus_after(0, wm::WM_ACTIVATE, wm::WA_ACTIVE as usize);
+        assert_eq!(s, active);
+        assert_eq!(focus_words(0, s), "the game window gained the foreground");
+        assert_eq!(focus_after(s, wm::WM_ACTIVATEAPP, 1), s);
+        assert_eq!(focus_after(s, wm::WM_ACTIVATE, wm::WA_CLICKACTIVE as usize), s);
+        // An ordinary resize or a message of another kind changes nothing.
+        assert_eq!(focus_after(s, wm::WM_SIZE, wm::SIZE_RESTORED as usize), s);
+        assert_eq!(focus_after(s, wm::WM_SIZE, wm::SIZE_MAXIMIZED as usize), s);
+        assert_eq!(focus_after(s, wm::WM_MOVE, 0), s);
+        // Another program in front: the app message alone is enough.
+        let lost = focus_after(s, wm::WM_ACTIVATEAPP, 0);
+        assert_eq!(lost, 0);
+        assert_eq!(focus_words(s, lost), "the game window lost the foreground");
+        assert_eq!(focus_after(lost, wm::WM_ACTIVATE, wm::WA_INACTIVE as usize), lost);
+        // Minimised (the deactivation comes with the minimised word), then restored.
+        let min = focus_after(s, wm::WM_ACTIVATE, wm::WA_INACTIVE as usize | 1 << 16);
+        assert_eq!(min, minimised);
+        assert_eq!(focus_words(s, min), "the game window was minimised and lost the foreground");
+        assert_eq!(focus_after(min, wm::WM_SIZE, wm::SIZE_MINIMIZED as usize), min);
+        let back = focus_after(min, wm::WM_SIZE, wm::SIZE_RESTORED as usize);
+        assert_eq!(back, 0);
+        assert_eq!(focus_words(min, back), "the game window was restored");
+        let front = focus_after(min, wm::WM_ACTIVATE, wm::WA_ACTIVE as usize);
+        assert_eq!(front, active);
+        assert_eq!(focus_words(min, front), "the game window was restored and gained the foreground");
+        // Minimised by size alone, foreground kept.
+        assert_eq!(focus_words(s, focus_after(s, wm::WM_SIZE, wm::SIZE_MINIMIZED as usize)), "the game window was minimised");
+    }
+
+    #[test]
+    fn focus_lines_are_capped_after_the_first_hundred() {
+        assert_eq!(focus_line_due(1), Some(0));
+        assert_eq!(focus_line_due(100), Some(0));
+        assert_eq!(focus_line_due(101), None);
+        assert_eq!(focus_line_due(199), None);
+        assert_eq!(focus_line_due(200), Some(99));
+        assert_eq!(focus_line_due(250), None);
+        assert_eq!(focus_line_due(300), Some(99));
+        // Written in 10,000 changes: 100 + 99.
+        assert_eq!((1..=10_000).filter(|&n| focus_line_due(n).is_some()).count(), 199);
+    }
+
+    #[test]
+    fn the_starting_focus_is_seeded_from_the_window() {
+        assert_eq!(focus_seen(true, false), FOCUS_ACTIVE);
+        assert_eq!(focus_seen(false, true), FOCUS_MINIMISED);
+        assert_eq!(focus_seen(false, false), 0);
+        // Seeded in front: the first loss is a change, and gets its line.
+        let start = focus_seen(true, false);
+        let lost = focus_after(start, wm::WM_ACTIVATEAPP, 0);
+        assert_ne!(lost, start);
+        assert_eq!(focus_words(start, lost), "the game window lost the foreground");
+    }
+
+    /// `VICTORY_FOCUS_REAL=1`: which messages say their window was activated (the state itself
+    /// is read from the system's foreground), how often an activation without the foreground is
+    /// told, and the words of a change the once-a-second check found.
+    #[test]
+    fn activations_without_the_foreground_are_told_at_most_each_ten_seconds() {
+        assert!(activates(wm::WM_ACTIVATE, wm::WA_ACTIVE as usize));
+        assert!(activates(wm::WM_ACTIVATE, wm::WA_CLICKACTIVE as usize | 1 << 16));
+        assert!(!activates(wm::WM_ACTIVATE, wm::WA_INACTIVE as usize));
+        assert!(!activates(wm::WM_ACTIVATE, wm::WA_INACTIVE as usize | 1 << 16));
+        assert!(activates(wm::WM_ACTIVATEAPP, 1));
+        assert!(!activates(wm::WM_ACTIVATEAPP, 0));
+        assert!(!activates(wm::WM_SIZE, wm::SIZE_RESTORED as usize));
+        let t = Instant::now();
+        assert!(activation_line_due(None, t));
+        assert!(!activation_line_due(Some(t), t));
+        assert!(!activation_line_due(Some(t), t + Duration::from_millis(9_999)));
+        assert!(activation_line_due(Some(t), t + ACTIVATIONS_EVERY));
+        // A clock read before the last line's (on another thread) is no reason for a line.
+        assert!(!activation_line_due(Some(t + Duration::from_secs(1)), t));
+        assert_eq!(
+            format!("{}{SEEN_BY_THE_CHECK}", focus_words(0, FOCUS_ACTIVE)),
+            "the game window gained the foreground, seen by the once-a-second check (no window message told of it)"
+        );
+        assert_eq!(
+            format!("{}{SEEN_BY_THE_CHECK}", focus_words(FOCUS_ACTIVE, 0)),
+            "the game window lost the foreground, seen by the once-a-second check (no window message told of it)"
+        );
+    }
+
+    #[test]
+    fn mouse_reference_handles_focus_reset_and_warp() {
+        if !enabled("VICTORY_MOUSE_CAPTURE") { assert_eq!(captured_mouse_delta(), None); }
+        let mut reference = None;
+        assert_eq!(mouse_motion(&mut reference, (480, 390), None), (0, 0));
+        assert_eq!(mouse_motion(&mut reference, (500, 400), None), (20, 10));
+        reference = None; // Refocus never reports motion from another application.
+        assert_eq!(mouse_motion(&mut reference, (500, 400), Some((960, 540))), (0, 0));
+        assert_eq!(mouse_motion(&mut reference, (970, 535), Some((960, 540))), (10, -5));
+        assert_eq!(mouse_motion(&mut reference, (960, 540), None), (0, 0));
+        assert_eq!(reference, Some((960, 540))); // Failed/disabled warp uses the sample.
+    }
+
+    extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    #[test]
+    fn registrations_come_and_go() {
+        let (mut a, mut b) = (0, 0);
+        assert_eq!(
+            RegisterAppStateChangeNotification(Some(noop), std::ptr::null_mut(), &mut a),
+            0
+        );
+        assert_eq!(
+            RegisterAppStateChangeNotification(Some(noop), std::ptr::null_mut(), &mut b),
+            0
+        );
+        UnregisterAppStateChangeNotification(a);
+        let left: Vec<_> = routines().iter().map(|r| r.0).collect();
+        assert_eq!(left, [b]);
+    }
+
+    #[test]
+    fn constrained_registrations_come_and_go() {
+        let (mut a, mut b) = (0, 0);
+        assert_eq!(
+            RegisterAppConstrainedChangeNotification(Some(noop), std::ptr::null_mut(), &mut a),
+            0
+        );
+        assert_eq!(
+            RegisterAppConstrainedChangeNotification(Some(noop), std::ptr::null_mut(), &mut b),
+            0
+        );
+        assert_eq!(
+            RegisterAppConstrainedChangeNotification(None, std::ptr::null_mut(), &mut a),
+            ERROR_INVALID_PARAMETER
+        );
+        UnregisterAppConstrainedChangeNotification(a);
+        let left: Vec<_> = constrained().iter().map(|r| r.0).collect();
+        assert_eq!(left, [b]);
+    }
+
+    /// What `recording_routine` saw: (context, flag) per call, in order.
+    static CALLS: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
+
+    extern "system" fn recording_routine(flag: u8, context: *mut c_void) {
+        CALLS.lock().unwrap().push((context as usize, flag));
+    }
+
+    #[test]
+    fn constrained_routines_run_before_suspend_routines() {
+        let r: Routine = recording_routine;
+        constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
+        assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+    }
+
+    #[test]
+    fn oversized_windows_shrink_to_the_screen() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(fit_into(&area, 3840, 2160), (1848, 1040));
+        assert_eq!(fit_into(&area, 1280, 720), (1280, 720));
+        assert_eq!(
+            fit_into(&area, wm::CW_USEDEFAULT, 0),
+            (wm::CW_USEDEFAULT, 0)
+        );
+    }
+
+    #[test]
+    fn configured_window_limit_fits_4k_into_1080p() {
+        let area = RECT {
+            left: 100,
+            top: 50,
+            right: 2660,
+            bottom: 1490,
+        };
+        assert_eq!(fit_with_limit(&area, 3840, 2160, Some((1920, 1080))), (1920, 1080));
+        assert_eq!(fit_with_limit(&area, 640, 480, Some((1920, 1080))), (640, 480));
+        assert_eq!(fit_with_limit(&area, 3840, 2160, None), (2560, 1440));
+    }
+
+    #[test]
+    fn configured_window_limit_still_respects_the_work_area() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(fit_with_limit(&area, 3840, 2160, Some((2560, 1440))), (1848, 1040));
+        assert_eq!(
+            fit_with_limit(&area, wm::CW_USEDEFAULT, 0, Some((1920, 1080))),
+            (wm::CW_USEDEFAULT, 0)
+        );
+    }
+
+    #[test]
+    fn configured_window_limit_preserves_non_widescreen_proportions() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        assert_eq!(fit_with_limit(&area, 1600, 1200, Some((1920, 1080))), (1440, 1080));
+    }
+
+    #[test]
+    fn window_limit_requires_two_positive_dimensions() {
+        assert_eq!(parse_window_limit("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_window_limit(" 1920 X 1080 "), Some((1920, 1080)));
+        for bad in [
+            "",
+            "1920",
+            "0x1080",
+            "1920x0",
+            "-1x1080",
+            "1920x-1",
+            "1920x1080x2",
+            "2147483648x1080",
+        ] {
+            assert_eq!(parse_window_limit(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn fullscreen_box_preserves_aspect_on_ultrawide_and_tall_screens() {
+        // 4K 16:9 on a 5120x2160 (21:9) display: native 1:1 3840x2160 centred with 640px bars.
+        assert_eq!(fullscreen_box(5120, 2160, 3840, 2160, false), (640, 0, 3840, 2160));
+        // 1440p 16:9 on a 5120x2160 (21:9) display: scaled 1.5x to 3840x2160 centred.
+        assert_eq!(fullscreen_box(5120, 2160, 2560, 1440, false), (640, 0, 3840, 2160));
+        // 1440p 16:9 on a 5120x1440 (32:9) display: 2560x1440 centred with 1280px bars.
+        assert_eq!(fullscreen_box(5120, 1440, 2560, 1440, false), (1280, 0, 2560, 1440));
+        // 16:9 on a 16:10 (2560x1600) display: letterboxed vertically at 2560x1440.
+        assert_eq!(fullscreen_box(2560, 1600, 2560, 1440, false), (0, 80, 2560, 1440));
+        // Explicit stretch fills the screen.
+        assert_eq!(fullscreen_box(5120, 2160, 3840, 2160, true), (0, 0, 5120, 2160));
+    }
+
+    #[test]
+    fn hooked_windows_still_reach_the_title_procedure() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("before"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let mut text = [0u16; 16];
+        // SAFETY: our window; the buffer holds 16 characters.
+        unsafe {
+            assert_eq!(wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0, enabled("VICTORY_FULLSCREEN"));
+            wm::SetWindowTextW(hwnd, w!("after"));
+            let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
+            assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    thread_local! {
+        /// The system commands `recording` received, low four bits cleared.
+        static COMMANDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Stands in for a title's procedure: notes system commands and acts
+    /// on none of them (no menu loop, no minimising).
+    extern "system" fn recording(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == wm::WM_SYSCOMMAND {
+            COMMANDS.with(|c| c.borrow_mut().push(wparam & 0xFFF0));
+            return 0;
+        }
+        // SAFETY: the system's default procedure, called as the system would.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    #[test]
+    fn the_keyboard_menu_never_reaches_the_title() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("menu"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window, owned by this thread, so each message is
+        // handled before SendMessageW returns. `recording` stands in for the
+        // title's procedure and the original is put back before the window
+        // is destroyed.
+        unsafe {
+            let title = wm::GetPropW(hwnd, TITLE_PROC);
+            wm::SetPropW(hwnd, TITLE_PROC, recording as *const () as *mut c_void);
+            let command = |c: u32, key: u8| {
+                wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, c as usize, LPARAM::from(key))
+            };
+            command(wm::SC_KEYMENU, 0); // Alt or F10
+            command(wm::SC_KEYMENU, b' '); // Alt+Space
+            command(wm::SC_KEYMENU | 1, 0); // the low bits are the system's
+            command(wm::SC_MINIMIZE, 0);
+            wm::SetPropW(hwnd, TITLE_PROC, title);
+            wm::DestroyWindow(hwnd);
+        }
+        let seen = COMMANDS.with(|c| c.borrow().clone());
+        assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+}

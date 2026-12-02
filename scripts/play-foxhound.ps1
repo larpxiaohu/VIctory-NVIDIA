@@ -1,0 +1,558 @@
+# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
+# 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
+#
+#   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+#   .\scripts\play-foxhound.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
+#   .\scripts\play-foxhound.ps1 -Exe ... -Dlss balanced -FrameGen
+#   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
+#   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
+#   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
+#
+# In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
+# victory-settings.txt in the repository's folder and is applied here at every start, over the options above
+# and -More;
+# delete that file to go back to them.
+#
+# Build first (README). Run from a normal window, not as administrator. Each run writes a log to
+# %LOCALAPPDATA%\victory\logs. Every VICTORY_... switch is described in a comment where the code reads it.
+param(
+    [Parameter(Mandatory)][string]$Exe,
+    [ValidateSet('diag', 'release')][string]$Build = 'release',
+    [switch]$SeriesS,
+    # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
+    # the title; 4k: the stock Series X output (3840x2160).
+    [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
+    # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
+    # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
+    [switch]$FrameGen,
+    # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
+    # driver how many this card does and gives no more).
+    [ValidateRange(2, 6)][int]$FrameGenX = 2,
+    # Frame generation is made ready at every start with Streamline, on or off, so that the F1 menu switches it
+    # and changes its amount while playing. Only with -FrameGenReady now: ready but off, Streamline's swap chain
+    # held this PC's frames at 14 a second (20 without), so frame generation off is off unless asked.
+    [switch]$FrameGenReady,
+    # (The default now; still taken.)
+    [switch]$NoFrameGenReady,
+    # Which frame generation: auto (DLSS Frame Generation where it runs, else AMD's FSR 3), dlss, or fsr (FSR 3
+    # even on an RTX 40/50; 2X only). FSR 3 needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else
+    # amd-sdk\FidelityFX\bin here, where Get-AMD-FSR.cmd puts them) and DLSS upscaling on either console.
+    [ValidateSet('auto', 'dlss', 'fsr')][string]$FgType = 'auto',
+    # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
+    # begins as soon as the last is done. 30: the title's own rate.
+    [ValidateRange(1, 1000)][int]$Fps = 1000,
+    # -Fps also gives the title its own frame rate (VICTORY_FRAME_INTERVAL_MS), so that its simulation steps by the
+    # time that passed: with only our clock faster, each frame still moved game time 1/30 s and above 30 fps the game
+    # ran fast. -FixedStep: our clock alone (VICTORY_FRAME_INTERVAL_US), as before.
+    [switch]$FixedStep,
+    # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
+    # PRELOAD SHADERS starts this again with it.
+    [switch]$Preload,
+    # The picture fixes, on by default since v1.9 ($settings below): VICTORY_BVH_MISS=1, VICTORY_NAN_SCRUB=1 and
+    # VICTORY_BVH_MISS_SHADE=1. -PictureFixes (the default now; still taken). -NoPictureFixes leaves the fixes
+    # unset, as before v1.9 (and wins over -PictureFixes); the fixes are keys of the shader cache, so switching
+    # either way translates shaders again as they are needed.
+    [switch]$PictureFixes,
+    [switch]$NoPictureFixes,
+    # Darker water, faster on GPU-limited PCs (VICTORY_WATER_LIGHT=0; without it unset, as before).
+    [switch]$LowWaterLight,
+    # The 8 GB profile ($card8 below), on by itself on a card with less than $card8BelowMB MB of its own memory:
+    # -Card8GB turns it on on any card, -NoCard8GB off on any card (and wins over -Card8GB).
+    [switch]$Card8GB,
+    [switch]$NoCard8GB,
+    # Skip the one-time Direct3D 12 runtime download on Windows 10.
+    [switch]$NoD3D12,
+    [hashtable]$More = @{}
+)
+$reportDetails = $env:VICTORY_REPORT_DETAILS -eq '1'
+$launchReasons = @()
+$repo = Split-Path $PSScriptRoot -Parent
+# The options the F1 menu's restarts start this script again with (VICTORY_MENU_ARGS, after `& '<this script>'`):
+# this start's own, as given on its command line, and -More. The menu's saved choices still go over them at the
+# next start, as at every start. The switches of this start are cleared at the restart (below, before the game),
+# so what is not here was lost: a restart from PLAY_FRAMEGEN.cmd came back without -FrameGen, -Dlss, -SeriesS and
+# its -More (the thread pools), unless the menu had saved them. `victory play` keeps its own the same way.
+function Format-RestartArgs([hashtable]$Given, [hashtable]$More) {
+    $q = { param($t) "'" + ("$t" -replace "'", "''") + "'" }
+    $a = @("-Exe $(& $q $Given.Exe)", "-Build $($Given.Build)")
+    if ($Given.SeriesS) { $a += '-SeriesS' }
+    if ($Given.NoD3D12) { $a += '-NoD3D12' }
+    $a += "-Res $(& $q $Given.Res)", "-Dlss $(& $q $Given.Dlss)"
+    if ($Given.FrameGen) { $a += '-FrameGen' }
+    $a += "-FrameGenX $([int]$Given.FrameGenX)"
+    if ($Given.FrameGenReady -and -not $Given.NoFrameGenReady) { $a += '-FrameGenReady' }
+    $a += "-FgType $(& $q $Given.FgType)", "-Fps $([int]$Given.Fps)"
+    if ($Given.FixedStep) { $a += '-FixedStep' }
+    if ($Given.NoPictureFixes) { $a += '-NoPictureFixes' } elseif ($Given.PictureFixes) { $a += '-PictureFixes' }
+    if ($Given.LowWaterLight) { $a += '-LowWaterLight' }
+    if ($Given.NoCard8GB) { $a += '-NoCard8GB' } elseif ($Given.Card8GB) { $a += '-Card8GB' }
+    if ($More -and $More.Count) { $a += '-More @{' + (@($More.Keys | Sort-Object | ForEach-Object { "$(& $q $_)=$(& $q $More[$_])" }) -join ';') + '}' }
+    $a -join ' '
+}
+function Set-WindowsReadDefaults([hashtable]$Settings, [int]$WindowsBuild) {
+    if ($WindowsBuild -lt 22000) { $Settings.VICTORY_READ_BOUNCE = '1' }
+}
+
+# The switches of a start, in $Settings (from the options): -More over the options, what the F1 menu saved over
+# both (an empty value unsets). The menu wins over -More: -More comes back at every restart from the menu
+# (above), and a switch that is also a menu item (VICTORY_LEAVE_OUT, which PLAY_FRAMEGEN's -FaceMeshFix puts in
+# -More) would otherwise undo the player's choice at SAVE AND RESTART.
+function Join-Settings([hashtable]$Settings, $Menu, [hashtable]$More) {
+    foreach ($k in $More.Keys) { $Settings[$k] = $More[$k] }
+    foreach ($k in $Menu.Keys) {
+        if ($k -like 'VICTORY_MENU_*') { continue }
+        if ($Menu[$k]) { $Settings[$k] = $Menu[$k] } else { $Settings.Remove($k) }
+    }
+}
+# End of Format-RestartArgs.
+# As given, before the menu's saved choices stand in for them below.
+$given = @{
+    NoD3D12 = [bool]$NoD3D12
+    Build = $Build; SeriesS = [bool]$SeriesS; Res = $Res; Dlss = $Dlss; FrameGen = [bool]$FrameGen; FrameGenX = $FrameGenX
+    FrameGenReady = [bool]$FrameGenReady; NoFrameGenReady = [bool]$NoFrameGenReady; FgType = $FgType; Fps = $Fps
+    FixedStep = [bool]$FixedStep; PictureFixes = [bool]$PictureFixes; NoPictureFixes = [bool]$NoPictureFixes; LowWaterLight = [bool]$LowWaterLight; Card8GB = [bool]$Card8GB; NoCard8GB = [bool]$NoCard8GB
+}
+# The checks before the game loads and the card's memory for the 8 GB profile ($card8BelowMB, Get-CardOwnMB,
+# Get-LaunchReadings, Format-LaunchChecks). Without that file: no checks and no profile by itself; the start goes on.
+$checks = $false
+try { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); $checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) } catch { }
+# The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
+# switches below are cleared).
+$preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
+$preloadThen = $env:VICTORY_PRELOAD_THEN   # the menu's line for after the preload (crates\victory-gpu\src\host\menu.rs)
+$menuRestart = $env:VICTORY_MENU_RESTART   # an F1 menu restart (menu.rs; its tick, any non-empty value): carried to the game below
+# What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
+# switches go over the settings below. An empty value unsets a switch.
+$menuFile = Join-Path $repo 'victory-settings.txt'
+$menu = [ordered]@{}
+if (Test-Path -LiteralPath $menuFile) {
+    foreach ($line in Get-Content -LiteralPath $menuFile) {
+        if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
+    }
+}
+$fpsWanted = $Fps
+if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
+if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
+if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+$timesWanted = $FrameGenX
+if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
+    # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
+    $FrameGen = $menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$'
+    if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$menu['VICTORY_MENU_FRAMEGEN'] }
+}
+if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
+if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
+$settings = @{
+    # Submission and copy machinery
+    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+    VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
+    # The card kept awake: off (VICTORY_AB in one mode 3 run, 8 s turns, off / on: 30.0 / 27.9 fps, every on turn
+    # slower than both off turns beside it, spread between turns 1.75; submit thread worked 32.7 / 36.0 ms)
+    VICTORY_CARD_AWAKE = '0'
+    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+    VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+    # VICTORY_SLOTS_TOGETHER: on since v1.6 (below). Within the spread of VICTORY_AB runs, left off:
+    # VICTORY_CARD_IN_SEND 33.9 / 33.7, VICTORY_GUARD_WORDS 32.7 / 32.5, VICTORY_FRONT_SIFT and VICTORY_FLUSH_SIFT
+    # 33.7 / 33.3 / 33.5 / both 33.5.
+    # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
+    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
+    VICTORY_SOFT_VIEWS = 'copies'
+    # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up, levels not on demand (sharp)
+    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
+    VICTORY_TEXTURE_STAGE_MS = '32'; VICTORY_LEVELS_ON_DEMAND = '0'
+    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '1'; VICTORY_TABLED_REREAD = '1'
+    VICTORY_QUEUE_HOST_TEXTURES = '0'
+    # Descriptor heaps' records
+    VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
+    VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
+    # On upstream's recorded walk (d7c2d8a7), 262,144 dynamic slots dropped up to 1,900 draws in
+    # 5 s; 393,216 dropped none. A capped heap leaves 606,783 view slots for the title, down from 737,855.
+    VICTORY_DYNAMIC_SLOTS = '393216'
+    # Light without the title's ray tracing: an estimate of indirect light and of reflections
+    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Pixel programs keep the console's early depth test
+    VICTORY_EARLY_DEPTH = '1'
+    # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
+    # Left out: the face-relocation compute and the heat-haze pass
+    VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+    # Pipelines the title makes are written down, so `victory warm` can make them ahead
+    VICTORY_PIPELINE_BOOK = '1'
+    # Pipelines the library cannot hold are made again every start: 12 makers at normal priority and no slow limit
+    # finish them before the world (38-46 s, not 170 s). Intro cutscene 18.5 -> 26-27 FPS, no half-second stalls.
+    # The wait stays at 500 ms: at 50 ms a pass a face needs is dropped.
+    VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0'
+    # Slot eviction off: its walk over every texture was the texture part of a 26-57 ms sweep on the
+    # submit thread about once a second, and this base has the lock-order inversion (texture registry
+    # against a slot's stripe) that upstream fixed in cf338eab. With the next line, RTX 4070 12 GB,
+    # Series S, standing in the cell: frames over 50 ms a minute 36, 4, 1.5 against 66, 48, 42 (three
+    # pairs of runs), the sweep's mean 13-14 ms against 35 ms, fps rendered the same.
+    VICTORY_SLOT_EVICT = '0'
+    # The idle texture sweep by the card's need, not by the host rule: the card at 8.6-9.0 GB of a
+    # 10.5 GB budget and never over (with the host rule 10.4-10.7 GB, over for 1-8 s in a camera turn),
+    # the process flat at 24.6 GB private over 8 minutes against 26.8-27.0 GB. In 11 minutes of play
+    # no "Exceeded VRAM budget" warning from Streamline (7,616 in the 10 minutes played before).
+    VICTORY_HOST_TEXTURE_SWEEP = '0'
+    # Memory stack (skornuta): old allocators taken anew, small buffers packed
+    VICTORY_ALLOCATOR_TRIM = '1'
+    VICTORY_BUDGET_PACK = '1'
+    # The first stable version (30 Nov): an R32_UINT alias of an R9G9B9E5 texture copied in one copy, not two
+    # through a buffer (upstream 1ef976c3; 59 of 59 alias views of the cell run and of the owner's play are such).
+    VICTORY_ALIAS_DIRECT = '1'
+    # Windows the CPU fills put in card memory it maps (up to 1 GB) gave about +1.4 fps standing in the cell,
+    # but they come on top of the card room the windows already have, about 0.4-0.8 GB at the peak, and the
+    # 12 GB card sits that close to its budget: in one of four runs (card-wbar1t, 30 Nov 06:30) card memory went
+    # past the budget while the world loaded and DLSS frame generation showed no frame for the rest of the run
+    # (about 31 fps shown in place of 62). Off until the windows give up the same room elsewhere.
+    VICTORY_WINDOWS_BAR_MB = '0'
+    # The list of pipelines to make at load is saved every 60 s in a file of its own, so a crash or a forced
+    # close no longer loses up to ten minutes of it. On the owner's save (30 Nov; a cutscene's camera cuts) one
+    # minute made 16 pipelines on first sight instead of 62 and waited 66 ms for them instead of 861.
+    VICTORY_EARLY_SAVE_S = '60'
+    # v1.3: the next submission is prepared while the last is sent, on a thread of its own ('0' turns it off). Heavy
+    # test scene: frame median 36.1 -> 33.7 and 35.1 -> 35.0 ms; with the striped lock fps 29.1 -> 30.4, > 50 ms 43 -> 29.
+    VICTORY_SUBMIT_SPLIT = '1'
+    # v1.3: the guards' lock in stripes ('0' turns it off): heavy test scene, frame median -3.0 / -2.1 / +0.1 ms in
+    # three pairs; on the boat cutscene the refresh -0.6 / -0.9 ms.
+    VICTORY_GUARDS_SHARD = '1'
+    # v1.4: a guarded texture is hashed at most once a frame while nothing tells of a write to it ('0' turns it off).
+    # Heavy test scene, two pairs: texture hashing 3.48 -> 2.01 ms, refresh flush -0.53 ms, preparing -0.8 ms; boat
+    # cutscene with the owner's settings, one pair: hashing 6.00 -> 2.65 ms, preparing -1.6 ms, frame median -1.1 ms;
+    # no stale texture seen. The trade: one untold write to a texture that is not hot is found up to 8 frames later,
+    # once per texture.
+    VICTORY_HASH_ONCE = '1'
+    # v1.5: card memory under a second user of the card. Small textures from a pool of their own (POOL_SMALL with
+    # POOL_SMALL_APART above / here) and first uploads only while 512 MB of the budget stay free. With
+    # 1280 MB of the card held by another program: "past budget" warnings 512 -> 0, seconds over budget 30 % -> 0 %,
+    # longest frame 1,262 -> 253 ms, the card 1 GB lower, pictures sharp (one pair). Each '0' (or unset) turns it off.
+    # v1.7.3: the host's spare buffers back to the exe's defaults (VICTORY_BUFFERS_AHEAD, VICTORY_EXACT_POOL_MB,
+    # VICTORY_SEND_SPARE_MB unset, as in v1.4): with v1.5's caps a heavy scene's frames were less even.
+    VICTORY_POOL_SMALL_APART = '1'
+    VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB = '512'
+    # v1.6: the slots of the card's steps written under one hold of the heaps' lock, what they showed before let go
+    # together ('0' turns it off). Heavy test scene, VICTORY_AB in one run: the slots 0.254 -> 0.10-0.11 us a fill,
+    # about 0.8 ms a frame of preparing; again 0.104 in a second run. (On fps it was inside the spread on 29 Nov.)
+    VICTORY_SLOTS_TOGETHER = '1'
+    # v1.9: frame generation's rescue (VICTORY_FG_RESCUE) is in the exe, off; '1' turns it on.
+    # v1.8.3: one Streamline frame token per title frame, shared by DLSS and frame generation ('0' turns it off).
+    # Before, each asked with its own counter; every switch-on that entered the missing-tag mode had the two counters
+    # 0 apart modulo 6 (Streamline keeps 6 frames), no clean one did. Test starts with it: 0 missing-tag lines.
+    # v1.9.1: VICTORY_SL_ONE_TOKEN no longer set (off): in the owner's by-eye comparison of 2 Dec (window in front,
+    # frame generation at 2x both times) play stuttered with it on and not with it off. '1' through -More turns it on.
+    # v1.9.3: one Streamline token per frame again, with the simulation-start marker set where two counters set it
+    # (VICTORY_SL_TOKEN_AHEAD, lead110): the old missing-tag clash, provoked on Streamline's ring of 32, gives no tag
+    # line with it (24 without). It turns the one-token wiring on by itself, so VICTORY_SL_ONE_TOKEN stays unset.
+    # '0' or unset: off. VICTORY_SL_DLSS_STEER, VICTORY_SL_SIM_AT_PRESENT and VICTORY_SL_GAP_START stay unset.
+    # v1.9.4: VICTORY_SL_TOKEN_AHEAD no longer set: off since v1.9.4 by the owner's eye (2 Dec 07:05), so frame
+    # generation is back to v1.9.2's two frame numbers. The code stays as an off switch; '1' through -More turns it on.
+    # v1.8: a submission's one asking made first, what lands the direct way noted in the journal after its bytes are
+    # in ('0' turns it off). Heavy test scene, separate runs: the asking 2.73-2.85 -> 2.37-2.49 ms a frame (-0.24 to
+    # -0.42 in every window), nothing asked again after flights. VICTORY_ASK_AHEAD stays off.
+    VICTORY_ASK_FIRST = '1'
+    # v1.8.1: VICTORY_GPU_RO_SKIP (v1.8's read-only skip) is no longer set, so it is off: with it on the title drew a
+    # palm tree where the shore's dead tree stands (one pair, on vs off), and a run with it had 1-4 s frames while the
+    # PC paged hard. The code stays, off, for study ('1' through -More turns it on).
+    # v1.8.2: the freeze when the world is entered. Upload buffers of our own made resident with their creation, not
+    # waited for ('1' or unset waits, as before), and a submission's sends in reusable chunks ('0' or unset: off).
+    # Boat cutscene, one pair (both on vs both off): the world-entry frame 2,626 -> 1,861 ms, its longest wait for new
+    # memory 560 -> 11 ms; play the same within the spread (median 27.5 / 28.1 ms, longest 183 / 138 ms).
+    VICTORY_WAIT_RESIDENT_UPLOADS = '0'
+    VICTORY_SEND_CHUNKS = '1'
+    # v1.8.2 marks trial: write marks. Translated shaders mark the pieces their buffer stores touch, and the compare
+    # after a submission looks only at marked pieces ('0' or unset: off, as before; a new shader key). Honour lets the
+    # compare skip pieces the marks say are unchanged ('0' or unset: every declared range compared).
+    VICTORY_WRITE_MARKS = '1'
+    VICTORY_MARKS_HONOUR = '1'
+    # v1.8.3: where the card and the title both wrote the same bytes since the last landing, the title's bytes are
+    # kept when the card's copy lands (VICTORY_LAND_TITLE_WINS; '0' or unset: the card's, as before).
+    VICTORY_LAND_TITLE_WINS = '1'
+    # v1.8.3: title memory read-only for the card left out of the planner's read test for fills only, still compared
+    # and merged; the first difference found there turns it off for the run ('0' turns it off). In-run A/B: planning
+    # -36 %, 0 differences in 3 runs, pictures the same.
+    VICTORY_GPU_RO_PLAN = '1'
+    # v1.9: the picture fixes ('-NoPictureFixes' leaves the fixes unset). Rays miss every node while the structure
+    # builder is off (VICTORY_BVH_MISS: no garbage light from unbuilt structures, purple/magenta plants); NaN and
+    # infinity in written colours become 0 (VICTORY_NAN_SCRUB: no black blobs spread by blur and the temporal
+    # upscaler); and with the misses, shadow rays answered as occluded (VICTORY_BVH_MISS_SHADE: no regular grid of
+    # white dots in shade). All three are keys of the shader cache.
+    VICTORY_BVH_MISS = '1'
+    VICTORY_NAN_SCRUB = '1'
+    # The two near-terrain layers use infinity for a saturated colour channel.
+    VICTORY_NAN_SCRUB_ONE = '7684dd778f02c82f,768b3b09838ccf17'
+    VICTORY_NAN_SCRUB_ONE_AS = 'finite'
+    VICTORY_BVH_MISS_SHADE = '1'
+    # v1.9.1: VICTORY_KEEP_SHOWN unset again (kept unchecked, as before v1.9). With 'checked' a moved slot showed the
+    # neutral texture about 250 times a second in v1.9's check runs, where earlier versions kept the old texture until
+    # the upload landed. 'checked' through -More is still available (after upstream 4e77a5c5 by 101Leafy).
+    # v1.9: four DirectStorage workers at normal priority (unset: one per processor off the frame's half, below
+    # normal; after upstream PR #4639 by thatblend). Two pairs on the boat: the camera spin had fewer frames over
+    # 50 ms with it in both (91 vs 108, 54 vs 136).
+    VICTORY_DSTORAGE_WORKERS = '4'
+    VICTORY_DSTORAGE_PRIORITY = '0'
+    # v1.9: indirect argument and count ranges kept inside the buffers the call names, and the indirect window never
+    # clamping records past that end (from upstream #1321; '0' turns it off, as before). A call past its buffer's end
+    # is dropped instead of reading what lies after it.
+    VICTORY_INDIRECT_RANGE = '1'
+    # v1.9.1: a draw whose pipeline is still being made waits only in the first frame it is asked for, then is dropped
+    # until the pipeline is there (VICTORY_PIPELINE_WAIT_ONCE), and that wait is at most 33 ms a frame
+    # (VICTORY_PIPELINE_WAIT_MS; the exe's default is 500): no more frames of half a second, every frame, while a
+    # pipeline is made on a small library. Unset both (or '0' / '500' through -More) for the exe's defaults.
+    VICTORY_PIPELINE_WAIT_ONCE = '1'
+    VICTORY_PIPELINE_WAIT_MS = '33'
+    # v1.9.2: the trees' culling programs translated as the title means them (VICTORY_TREE_CULL, after upstream
+    # 24556e2b5): palms and mangroves that were missing are drawn. A new shader key: one re-translation at the first
+    # start (~1 min). Outdoor cutscenes cost a little more (30.1 vs 32.0 frames a second, +205 MB card memory); play
+    # the same. '0' turns it off.
+    VICTORY_TREE_CULL = '1'
+    # v1.9.7: the water's tile classification and the light probes' variance filter translated (VICTORY_LDS_PROOFS,
+    # after upstream 82221d1ac, PR #1773): before, they were refused on this card and their dispatches dropped. An
+    # exact proof, no barriers. A new shader key: one re-translation at the first start. '0' turns it off.
+    VICTORY_LDS_PROOFS = '1'
+    VICTORY_WATCH_SKIP_REFUSED = '1'
+    # v1.9.9: start the virtual texture writer pipeline at creation and wait at first use if it is still compiling.
+    # This keeps its page draw from being dropped. '0' turns it off.
+    VICTORY_VT_WRITE_WAIT = '1'
+    # Keep the original remap waits and record the cost of long frames.
+    VICTORY_REMAP_WAIT_TOUCHING = 'count'
+    VICTORY_LONG_FRAME_LINES = '1'
+    # v1.9.7: the in-scattering pass (731a39171b568298, left out above through VICTORY_LEAVE_OUT) runs while the camera is
+    # under water only (VICTORY_SCATTER_UNDER_WATER): without it the water was almost black there. Above water as before.
+    # Nothing when the pass is not left out (the F1 menu's RUN). Anything but '1' turns it off.
+    VICTORY_SCATTER_UNDER_WATER = '1'
+    # v1.9.4: the game window's focus state is the system's foreground window (VICTORY_FOCUS_REAL, lead110), read at each
+    # focus message and checked once a second: the log's focus lines are true from the window's start (a window activated
+    # inside its own thread while another program keeps the foreground was said to have "gained" it), and they, the
+    # caption and the "frame generation paused" notice name the program in front (its file name and its window's class,
+    # never a window's title). Input and the notice's rule as before. '0' turns it off.
+    VICTORY_FOCUS_REAL = '1'
+    # v1.9.4: the game window brought in front once at its start (VICTORY_FRONT_AT_START, lead110) when the launch's
+    # console, a terminal, the desktop, the taskbar or no window is in front: the one in front as the game started, or any
+    # of them with no keyboard or mouse input since (after an F1 restart); never from another program. Started behind the
+    # console, frame generation showed no frame of its own until a click. '0' turns it off.
+    VICTORY_FRONT_AT_START = '1'
+    # A preload (-Preload, F1's PRELOAD SHADERS) builds only the pipelines earlier runs drew with into the driver's
+    # cache, not all ~88k known ones: minutes instead of half an hour after a shader change. '0' for all.
+    VICTORY_PRELOAD_USED = '1'
+}
+# The 8 GB profile: switches that go over the ones above on a card with less than $card8BelowMB MB of its own
+# (dedicated) memory (the limit is in scripts\launch-checks.ps1), or with -Card8GB. What the F1 menu saved and -More
+# still go over these. The same table is CARD8 in apps\victory\src\play.rs (a test there reads this file: one
+# NAME = 'value' a line).
+$card8 = [ordered]@{
+    # v1.9.5, the low spec mode: textures get 80 % of the card's budget (about 1 GB less texture memory, a little
+    # softer), and the layer's memory windows stay in system memory instead of card memory (about 1 GB).
+    VICTORY_TEXTURE_ROOM_PERCENT = '80'
+    VICTORY_WINDOWS_BAR_MB = '0'
+}
+# The card the game will take: the one the menu file names, else -More, else this window (VICTORY_ADAPTER, kept
+# for the game below).
+$adapter = if ($menu['VICTORY_ADAPTER']) { $menu['VICTORY_ADAPTER'] } elseif ($More.VICTORY_ADAPTER) { $More.VICTORY_ADAPTER } else { $env:VICTORY_ADAPTER }
+$gpuName = if ($checks) { Get-CardOwnMB $adapter -NameOnly }
+$noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
+if ($checks) {
+    $fx = Get-FsrDir $repo
+    if ($FrameGen -or $FrameGenReady -or $noDlss) { Initialize-FsrFiles $gpuName $FgType $fx }
+}
+if ($noDlss) {
+    if ($reportDetails) { $launchReasons += 'Card without DLSS: Series S upscaling, frame generation off.' }
+    if (-not $SeriesS) { Write-Host 'Series X modes 1, 2, 4 and 6 need DLSS. Switching this run to Series S.' }
+    Write-Host "$gpuName uses the game's Series S upscaling. DLSS and frame generation are off."
+    $SeriesS = $true
+    $Dlss = 'off'
+    $FrameGen = $false
+    $FrameGenReady = $false
+    if ($gpuName -match 'Radeon|\bAMD\b') { $settings.VICTORY_AMD_SIZE_HANDLE = '1' }
+}
+if (-not $SeriesS) {
+    if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
+    elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
+}
+if ($Dlss -ne 'off') {
+    # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them.
+    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
+    if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
+        # Absolute: the title is started from the repository's folder, where a relative path is not found.
+        $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
+        $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
+        # Upscalings DLSS answers "out of VRAM" (a warning; 0-214 a run in mode 3) kept, not thrown away for a stale frame
+        $settings.VICTORY_DLSS_VRAM_WARNING_KEPT = '1'
+        if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
+        elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
+        # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
+        # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
+        # is left a fifth of the budget; ready but off, a little less is held back.
+        # With the idle sweep by the card's need (VICTORY_HOST_TEXTURE_SWEEP=0, above) 2x needs only a tenth: at 80
+        # the card held 2.9-3.1 GB of textures and left 1 to 1.8 GB of its budget unused (the owner: "textures a
+        # bit off"); at 90 it holds 3.9-4.2 GB, stays 1 GB under a 10.6 GB budget over 7 minutes (RTX 4070 12 GB,
+        # Series S, his save), 2.00 frames shown per rendered throughout, fps and long frames the same.
+        if ($settings.VICTORY_FRAMEGEN -eq '1') {
+            # Frame generation kept on while a movie plays inside an upscaled scene: without it mode 3 had 0 presents
+            # of the world with frame generation (an in-world movie kept it shut); with it 2x, 62-66 fps shown.
+            $settings.VICTORY_MOVIE_GATE_SCENE = '1'
+            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '90' } else { '86' }
+        }
+    } else {
+        if ($reportDetails) { $launchReasons += 'Missing NVIDIA files: running without DLSS and frame generation.' }
+        Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
+        Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
+    }
+}
+# AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
+# auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
+if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
+    if (-not $checks) {
+        $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else { Join-Path $repo 'amd-sdk\FidelityFX\bin' }
+    }
+    if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
+    # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
+    # its first 30 s, and in this window) reports whether it runs. FSR 3 needs DLSS upscaling on both consoles.
+    $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
+    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+        if ($reportDetails) { $launchReasons += 'AMD FSR 3 frame generation files missing.' }
+        Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
+        Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
+    }
+    if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
+    if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
+    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' } }
+}
+if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
+elseif ($fpsWanted -ge 1000) {
+    # No wait of ours, and the title told 59 (not its "no limit", which halves a per-frame scale of its own):
+    # real speed from 15 to 59 rendered frames a second, measured 0.985x at 30-36.
+    $settings.VICTORY_FRAME_INTERVAL_MS = '0'; $settings.VICTORY_TITLE_FPS = '59'
+}
+else { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
+if ($NoPictureFixes) { foreach ($k in 'VICTORY_BVH_MISS', 'VICTORY_NAN_SCRUB', 'VICTORY_NAN_SCRUB_ONE', 'VICTORY_NAN_SCRUB_ONE_AS', 'VICTORY_BVH_MISS_SHADE') { $settings.Remove($k) } }
+elseif ($PictureFixes) {
+    $settings.VICTORY_BVH_MISS = '1'
+    $settings.VICTORY_NAN_SCRUB = '1'
+    $settings.VICTORY_NAN_SCRUB_ONE = '7684dd778f02c82f,768b3b09838ccf17'
+    $settings.VICTORY_NAN_SCRUB_ONE_AS = 'finite'
+    $settings.VICTORY_BVH_MISS_SHADE = '1'
+}
+if ($LowWaterLight) { $settings.VICTORY_WATER_LIGHT = '0' }
+$cardMB = if ($NoCard8GB -or -not $checks) { [int64]0 } else { Get-CardOwnMB $adapter }
+$cardSmall = $cardMB -gt 0 -and $cardMB -lt $card8BelowMB
+$card8On = -not $NoCard8GB -and ($Card8GB -or $cardSmall)
+$card8How = if ($NoCard8GB) { '(-NoCard8GB)' } elseif ($Card8GB) { '(asked with -Card8GB)' } else { '(-NoCard8GB turns it off)' }
+if ($card8On -and $card8.Count -eq 0) { $card8How += '; no switches in it yet' }
+if ($card8On) { foreach ($k in $card8.Keys) { $settings[$k] = $card8[$k] } }
+# Asked on a card not under the limit (or not read): said here; under it, the checks below say it.
+if ($card8On -and -not $cardSmall) { Write-Host "The 8 GB profile is on $card8How." }
+# The checks before the game loads (scripts\launch-checks.ps1): a line for each thing wrong, none when all is well.
+$checkLines = @()
+$checkRead = ''
+if ($checks) {
+    $gameDir = try { Split-Path -Parent (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).ProviderPath } catch { '' }
+    $cacheNamed = if ($menu['VICTORY_CACHE_DIR']) { $menu['VICTORY_CACHE_DIR'] } elseif ($More.VICTORY_CACHE_DIR) { $More.VICTORY_CACHE_DIR } else { $env:VICTORY_CACHE_DIR }
+    try {
+        $readings = Get-LaunchReadings $gameDir (Get-CacheDir $cacheNamed $repo)
+        $checkLines = @(Format-LaunchChecks $readings ($FrameGen -and $FgType -ne 'fsr') $cardMB $card8On $card8How)
+        # For the log: what was read (0 or empty: not read).
+        $checkRead = 'ram_mb={0} commit_mb={1} card_mb={2} hags={3} battery={4} power_saver={5} cold={6}' -f $readings.RamMB, $readings.CommitMB, $cardMB, $readings.Hags, [int]$readings.OnBattery, [int]$readings.PowerSaver, $(if ($null -eq $readings.Cold) { '' } else { [int]$readings.Cold })
+    }
+    catch { }
+}
+foreach ($line in $checkLines) { Write-Host $line }
+Set-WindowsReadDefaults $settings ([Environment]::OSVersion.Version.Build)
+Join-Settings $settings $menu $More
+if ($noDlss) {
+    foreach ($key in 'VICTORY_DLSS', 'VICTORY_FRAMEGEN', 'VICTORY_FSR_FRAMEGEN', 'VICTORY_NATIVE_1440P', 'VICTORY_RENDER_1080P') {
+        $settings.Remove($key)
+    }
+}
+$console = if ($SeriesS) { 'series-s' } else { 'series-x' }
+# For the menu: what it shows as the current choices, where it saves, and how it starts the game again
+# (VICTORY_MENU_ARGS below, once the game's path is whole).
+$settings.VICTORY_MENU_CONSOLE = $console
+$settings.VICTORY_MENU_RES = $Res
+$settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
+$settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
+$settings.VICTORY_MENU_FG_TYPE = $FgType
+$settings.VICTORY_MENU_FPS = [string]$fpsWanted
+$settings.VICTORY_MENU_FILE = $menuFile
+$settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
+
+# Before anything starts the exe (the preload too): a processor without AVX2 is told why, instead of a crash.
+& (Join-Path $PSScriptRoot 'cpu-check.ps1'); if ($LASTEXITCODE -eq 3) { exit 3 }
+$victory = Join-Path $repo "target\$Build\victory.exe"
+if (-not (Test-Path $victory)) {
+    # Not built yet: built here, once.
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
+    Write-Host 'Building the layer (a few minutes the first time) ...'
+    Push-Location $repo
+    try {
+        if ($Build -eq 'diag') { cargo build --locked --profile diag -p victory --features diagnostics }
+        else { cargo build --release --locked -p victory }
+    } finally { Pop-Location }
+    if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
+}
+if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
+function Initialize-D3D12Runtime([int]$WindowsBuild, [string]$ExeDir) {
+    if ($WindowsBuild -ge 22000) { return }
+    try {
+        $dir = Join-Path $ExeDir 'D3D12'
+        $dll = Join-Path $dir 'D3D12Core.dll'
+        if (Test-Path -LiteralPath $dll -PathType Leaf) { return }
+        Write-Host "Windows 10 needs Microsoft's newer Direct3D 12 runtime. Fetching it once from Microsoft's NuGet (about 22 MB)."
+        & (Join-Path $PSScriptRoot 'get-d3d12.ps1') -To $dir
+        if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'D3D12Core.dll is missing.' }
+    } catch {
+        Write-Host "Continuing without the newer Direct3D 12 runtime: $_"
+        Write-Host "To get it manually, run Get-D3D12.cmd -To ""$dir""."
+    }
+}
+if (-not $NoD3D12) {
+    Initialize-D3D12Runtime ([Environment]::OSVersion.Version.Build) (Split-Path -Parent $victory)
+}
+# Absolute before the folder changes below: the title is started from the repository's folder, where a
+# relative path would not be found (the check above looks from the folder the launcher was started in).
+$Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
+# Whole, as the restart starts from the repository's folder too.
+$given.Exe = $Exe
+$settings.VICTORY_MENU_ARGS = Format-RestartArgs $given $More
+# Switches left over in this window are cleared; path settings and the named card stay (victory.toml gives the paths otherwise).
+$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
+Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+if ($menuRestart) { $env:VICTORY_MENU_RESTART = $menuRestart }
+
+$logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
+$log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+$writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
+$writer.WriteLine("# console=$console build=$Build preload=$preload card_mb=$cardMB card8=$(if ($card8On) { 'on' } else { 'off' }) switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+if ($reportDetails) {
+    if ($card8On) { $launchReasons += "8 GB profile on $card8How." }
+    foreach ($reason in $launchReasons) { $writer.WriteLine("# launcher: $reason") }
+}
+if ($checkRead) { $writer.WriteLine("# check: $checkRead") }
+foreach ($line in $checkLines) { $writer.WriteLine("# check: $line") }
+Write-Host "Log: $log"
+Push-Location $repo   # victory.toml is read from here
+try {
+    if ($preload) {
+        # With this start's switches (the translations depend on them); its lines go to the log too.
+        Write-Host 'Preloading shaders before the game starts. This takes a while (see the lines below).'
+        $began = Get-Date
+        # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
+        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
+        $how = if ($LASTEXITCODE -eq 0) { 'done' } else { "ended with code $LASTEXITCODE" }
+        $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, ((Get-Date) - $began).TotalMinutes
+        $writer.WriteLine("# $said"); Write-Host $said
+        if ($preloadThen) { Write-Host $preloadThen }
+    }
+}
+finally { Pop-Location }
+Push-Location $repo
+try {
+    & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line }
+    $code = $LASTEXITCODE
+    if ($reportDetails) { $writer.WriteLine("# victory exit code: $code") }
+}
+finally { Pop-Location; $writer.Dispose() }
+# Only a line (scripts\report.ps1 reads the log when asked).
+Write-Host 'A short report of this run (no names or paths, for whoever helps you): double-click REPORT.cmd (or PLAY_FRAMEGEN.cmd report)'
+# What `victory run` returned: a title that failed is a failed start for whoever called this script.
+exit $code
