@@ -7,10 +7,8 @@
 //!
 //! shortcut: the fourth vertex is computed from vertex inputs, not from
 //! vertex shader outputs as the hardware does; that is the same for vertex
-//! shaders linear in their inputs (blits, 2D quads). Inputs in formats
-//! [`components`] does not know keep the first vertex's value, and so do
-//! components past the end of the vertex (an element that reaches into the
-//! next one, which the layout allows).
+//! shaders linear in their inputs (blits, 2D quads). Unsupported formats
+//! and fields past the end of the vertex retain the first vertex's bytes.
 //!
 //! A pipeline the title makes for rectangles completes them on the GPU
 //! instead, in a geometry stage (`victory_shader::emit::rect_list_gs`):
@@ -18,10 +16,20 @@
 //! direct, indexed and indirect draws alike. This expansion is what is
 //! left for a pipeline that could not get that stage.
 
+pub(crate) static PACKED_RECT_FIELDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Expands `rects` rectangles of `stride`-byte vertices from `src` into six
 /// vertices each in `dst`: `(v0, v1, v2)` and `(v0, v2, v3)`, so both
 /// triangles turn the same way. `elements` are (byte offset, format).
 pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: &[(u32, u32)]) {
+    static PACKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let packed = *PACKED.get_or_init(|| crate::switch::on("VICTORY_RECT_FOURTH_CORNER"));
+    expand_rects_with_packed(src, dst, stride, elements, packed);
+}
+
+fn expand_rects_with_packed(
+    src: &[u8], dst: &mut [u8], stride: usize, elements: &[(u32, u32)], packed: bool,
+) {
     if stride == 0 {
         return;
     }
@@ -40,6 +48,19 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
         fourth.copy_from_slice(v(0));
         for &(offset, format) in elements {
             let at = offset as usize;
+            if packed && format == 24 {
+                // DXGI_FORMAT_R10G10B10A2_UNORM. All four fields share one
+                // little-endian word. Keep the original bytes if it straddles
+                // the stride, as there is no complete packed vertex element.
+                if stride.saturating_sub(at) >= 4 {
+                    let word = |i| u32::from_le_bytes(v(i)[at..at + 4].try_into().unwrap());
+                    let first = word(0);
+                    let value = fourth_rgb10a2(first, word(1), word(2));
+                    fourth[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                    PACKED_RECT_FIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                continue;
+            }
             let Some((n, kind)) = components(format) else {
                 continue;
             };
@@ -53,6 +74,17 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
             }
         }
     }
+}
+
+/// UNORM is linear within each field, so extrapolate the codes exactly and
+/// saturate each result before packing. A carry must not cross channel boundaries.
+fn fourth_rgb10a2(a: u32, corner: u32, b: u32) -> u32 {
+    let channel = |shift: u32, mask: u32| {
+        let code = |word: u32| ((word >> shift) & mask) as i32;
+        let fourth = (code(a) + code(b) - code(corner)).clamp(0, mask as i32);
+        (fourth as u32) << shift
+    };
+    channel(0, 1023) | channel(10, 1023) | channel(20, 1023) | channel(30, 3)
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +239,29 @@ mod tests {
         assert_eq!(f32_to_half(1.5), 0x3e00);
         assert_eq!(half_to_f32(0x3e00), 1.5);
         assert_eq!(half_to_f32(0xc000), -2.0);
+    }
+
+    #[test]
+    fn fourth_corner_extrapolates_packed_unorm_channels() {
+        let pack = |r: u32, g: u32, b: u32, a: u32| r | (g << 10) | (b << 20) | (a << 30);
+        let src: Vec<u8> = [
+            pack(100, 800, 300, 2),
+            pack(800, 100, 150, 0),
+            pack(200, 700, 400, 3),
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let mut dst = [0; 24];
+        expand_rects_with_packed(&src, &mut dst, 4, &[(0, 24)], false);
+        assert_eq!(dst[20..], src[..4]);
+        expand_rects_with_packed(&src, &mut dst, 4, &[(0, 24)], true);
+        // Lower and upper saturation, an interior 10-bit sum, and 2-bit alpha.
+        assert_eq!(dst[20..], pack(0, 1023, 550, 3).to_le_bytes());
+
+        // A field spanning two vertices must not borrow bytes from its neighbour.
+        expand_rects_with_packed(&src, &mut dst, 4, &[(1, 24)], true);
+        assert_eq!(dst[20..], src[..4]);
     }
 
     /// A rounding that carries out of the mantissa raises the exponent

@@ -237,6 +237,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // after upstream 82221d1ac, PR #1773): before, they were refused on this card and their dispatches dropped. An
     // exact proof, no barriers. A new shader key: one re-translation at the first start. '0' turns it off.
     ("VICTORY_LDS_PROOFS", "1"),
+    ("VICTORY_FILE_BUFFERED", "1"),
     ("VICTORY_WATCH_SKIP_REFUSED", "1"),
     // v1.9.9: start the virtual texture writer pipeline at creation and wait at first use if it is still compiling.
     // This keeps its page draw from being dropped. '0' turns it off.
@@ -1018,14 +1019,22 @@ fn d3d12_dir() -> Result<PathBuf> {
     Ok(program.parent().map(Path::to_path_buf).unwrap_or_default().join("D3D12"))
 }
 
-/// The highest shader model the default GPU runs, asked by a process of our
+/// Give each probe process the game adapter override, preserving the inherited choice when absent.
+fn shader_model_command(program: &Path, adapter: Option<&str>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.arg("shader-model").env_remove("VICTORY_LOG_FILE");
+    if let Some(name) = adapter {
+        command.env("VICTORY_ADAPTER", name);
+    }
+    command
+}
+
+/// The highest shader model the selected game GPU runs, asked by a process of our
 /// own (`victory shader-model`: a process keeps the first Direct3D 12 runtime
 /// it loads, and this one is yet to choose). `None`: no answer.
-fn shader_model() -> Option<(u32, u32)> {
+fn shader_model(adapter: Option<&str>) -> Option<(u32, u32)> {
     let program = std::env::current_exe().ok()?;
-    let out = std::process::Command::new(program)
-        .arg("shader-model")
-        .env_remove("VICTORY_LOG_FILE")
+    let out = shader_model_command(&program, adapter)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -1077,12 +1086,12 @@ pub(crate) fn get_d3d12() -> Result<()> {
 /// but its Direct3D 12 is vkd3d-proton, which never loads Microsoft's
 /// D3D12Core.dll and takes those root signatures (and the fetcher needs a
 /// PowerShell that Proton does not have, so it asked at every start).
-fn check_shader_model() -> Result<()> {
+fn check_shader_model(adapter: Option<&str>) -> Result<()> {
     if crate::on_wine() {
         return Ok(());
     }
     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
-    let Some(found) = shader_model() else { return Ok(()) };
+    let Some(found) = shader_model(adapter) else { return Ok(()) };
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
     let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
@@ -1115,7 +1124,7 @@ fn check_shader_model() -> Result<()> {
                 Ok(()) => {
                     // This process is yet to load Direct3D 12: it asks for the file now there.
                     crate::match_d3d12_core();
-                    match shader_model() {
+                    match shader_model(adapter) {
                         Some(now) if now >= needed => {
                             println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
                             return Ok(());
@@ -1135,7 +1144,7 @@ fn check_shader_model() -> Result<()> {
         println!("`victory get-d3d12` fetches Microsoft's newer runtime later.");
         return Ok(());
     }
-    let now = shader_model().unwrap_or(found);
+    let now = shader_model(adapter).unwrap_or(found);
     anyhow::bail!(
         "this PC's Direct3D 12 runs shader model {}.{}, and the game needs 6.6: every shader would be \
          refused and the game would close at once. {}",
@@ -1216,12 +1225,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let exe =
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
-    check_shader_model()?;
-
     let home = home()?;
-    std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    check_shader_model(named_adapter(o, &menu).as_deref())?;
+    std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
@@ -1692,6 +1700,32 @@ mod tests {
     }
 
     #[test]
+    fn shader_model_probe_inherits_or_overrides_the_adapter_even_when_card8_is_disabled() {
+        let mut o = options();
+        o.no_card_8gb = true;
+        let adapter = |o: &Play, menu| {
+            let named = named_adapter(o, &parse_menu(menu));
+            let command = shader_model_command(Path::new("victory"), named.as_deref());
+            command.get_envs().find(|(k, _)| *k == "VICTORY_ADAPTER")
+                .and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(adapter(&o, ""), None);
+        assert_eq!(adapter(&o, "VICTORY_ADAPTER=RTX"), Some("RTX".into()));
+        o.more.push("VICTORY_ADAPTER=Intel".into());
+        assert_eq!(adapter(&o, "VICTORY_ADAPTER=RTX"), Some("Intel".into()));
+        o.more.push("VICTORY_ADAPTER=".into());
+        assert_eq!(adapter(&o, "VICTORY_ADAPTER=RTX"), Some(String::new()));
+    }
+
+    #[test]
+    fn small_ram_windows_include_the_boundary_and_exclude_unknown_ram() {
+        let checks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/launch-checks.ps1");
+        let path = checks.to_string_lossy().replace('\'', "''");
+        let got = powershell(&format!(". '{path}'; (0, 16, 16.5, 16.51, 32 | ForEach-Object {{ Test-SmallRamWindows $_ }}) -join ','"));
+        assert_eq!(got, "False,True,True,False,False");
+    }
+
+    #[test]
     fn the_powershell_launchers_restart_keeps_its_options() {
         let ps = include_str!("../../../scripts/play-foxhound.ps1");
         let function = foxhound_functions();
@@ -1717,7 +1751,7 @@ mod tests {
             r"VICTORY_THIN_THREADS='12'; VICTORY_PLACED_ORDER='1'; VICTORY_X='it''s a b; c'",
         );
         let plain = made(
-            r"Exe='C:\g.exe'; Build='diag'; Res='1440'; Dlss='quality'; FrameGenX=2; FrameGenReady=$true; NoFrameGenReady=$false; FgType='auto'; Fps=1000; FixedStep=$true; PictureFixes=$true; NoPictureFixes=$true; NoCard8GB=$true; Card8GB=$true",
+            r"Exe='C:\g.exe'; Build='diag'; Res='1440'; Dlss='quality'; FrameGenX=2; FrameGenReady=$true; NoFrameGenReady=$false; FgType='auto'; Fps=1000; FixedStep=$true; PictureFixes=$true; NoPictureFixes=$true; NoCard8GB=$true; Card8GB=$true; NoSmallRamWindows=$true",
             "",
         );
         let got = (restarted(&full), restarted(&plain));
@@ -1728,6 +1762,7 @@ mod tests {
             "{full}"
         );
         assert_eq!(got.1, r"C:\g.exe|diag|False|1440|quality|False|2|True|auto|1000|True|False|True|False|False|True|", "{plain}");
+        assert!(plain.contains("-NoSmallRamWindows"));
         assert!(!plain.contains("-More"));
     }
 
@@ -1808,6 +1843,8 @@ mod tests {
         // v1.9.2: the tree culling on.
         assert_eq!(get("VICTORY_TREE_CULL"), Some("1"));
         // v1.9.7: the LDS analysis' further proofs on, in both launchers.
+        assert_eq!(get("VICTORY_FILE_BUFFERED"), Some("1"));
+        assert!(ps.lines().any(|l| l.trim() == "VICTORY_FILE_BUFFERED = '1'"));
         assert_eq!(get("VICTORY_LDS_PROOFS"), Some("1"));
         assert!(ps.lines().any(|l| l.trim() == "VICTORY_LDS_PROOFS = '1'"));
         assert_eq!(get("VICTORY_WATCH_SKIP_REFUSED"), Some("1"));

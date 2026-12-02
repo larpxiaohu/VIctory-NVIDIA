@@ -879,7 +879,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    if handle == 0 {
+    if handle == 0 || super::skip_empty_depth_clear(flags, handle) {
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
@@ -1141,6 +1141,29 @@ mod tests {
             }
         }
         (calls, closed)
+    }
+
+    #[test]
+    fn thin_depth_clear_records_only_permitted_masks() {
+        let _exclusive = held(&LIVE_TESTS);
+        let null = std::ptr::null();
+        let mut list = super::super::boxed(0, null, true);
+        list.thin.begin(0, null);
+        let view = [0u64; RECORD];
+        let handle = view.as_ptr() as u64;
+        let enabled = crate::switch::on("VICTORY_CLEAR_MASK_EMPTY");
+        for flags in [0, 4, 1, 2, 3, 5, 6, 7] {
+            let before = list.thin.words.len();
+            let this = (&raw mut *list).cast();
+            clear_dsv(this, handle, flags, 0.5, 0, 0, null.cast());
+            let added = &list.thin.words[before..];
+            if enabled && flags & 3 == 0 {
+                assert!(added.is_empty());
+            } else {
+                assert_eq!(added[0] & 0xffff, CLEAR_DSV);
+                assert_eq!(added[2], u64::from(flags));
+            }
+        }
     }
 
     /// A list that binds a pipeline of the bake is translated at the

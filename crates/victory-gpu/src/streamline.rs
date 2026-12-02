@@ -755,11 +755,10 @@ pub fn dlss_framegen_card(name: &str) -> bool {
 }
 
 /// The card the host device is made on (`hardware_adapter`; else the first
-/// adapter, where a device made with no adapter named is), its name and LUID.
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+/// adapter, where a device made with no adapter named is), and its name.
+fn game_adapter() -> Option<(IDXGIAdapter1, String)> {
     if let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() {
-        // SAFETY: a plain DXGI query.
-        return unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid));
+        return Some((adapter, name));
     }
     // SAFETY: plain DXGI queries.
     unsafe {
@@ -767,8 +766,15 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
         let adapter = factory.EnumAdapters1(0).ok()?;
         let desc = adapter.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        Some((adapter, String::from_utf16_lossy(&desc.Description[..len])))
     }
+}
+
+/// [`game_adapter`]'s name and LUID.
+fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    let (adapter, name) = game_adapter()?;
+    // SAFETY: a plain DXGI query.
+    unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid))
 }
 
 /// The translated shaders' shader model (6.6, `ResourceDescriptorHeap[]`).
@@ -796,16 +802,43 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
 /// beside the program, which victory.exe asks for) runs 6.6. Made in a process of
 /// its own (`victory shader-model`), since a process keeps the first runtime it loads.
 pub fn highest_shader_model() -> Option<(u32, u32)> {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-    // SAFETY: plain DXGI and D3D12 calls with owned results.
-    let device = unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
-        device?
-    };
+    let device = shader_model_device()?;
     device_shader_model(&device)
+}
+
+/// Mirror host::create: the preferred hardware at FL 12_0, then D3D12's default
+/// if selecting it or creating its device failed. Only the probe uses this device.
+pub fn shader_model_device() -> Option<ID3D12Device> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    let adapter = game_adapter();
+    probe_with_default(adapter.as_ref().map(|(a, _)| a), |candidate| {
+        let mut device = None;
+        // SAFETY: the optional adapter is borrowed and the output is owned.
+        unsafe {
+            match candidate {
+                Some(a) => D3D12CreateDevice(a, D3D_FEATURE_LEVEL_12_0, &mut device),
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device),
+            }
+        }.ok()?;
+        device
+    })
+}
+
+fn probe_with_default<A, D>(selected: Option<&A>, mut create: impl FnMut(Option<&A>) -> Option<D>) -> Option<D> {
+    selected.and_then(|a| create(Some(a))).or_else(|| create(None))
+}
+
+/// Identify the device that answered the probe, including a successful default-device retry.
+pub fn shader_model_card(device: &ID3D12Device) -> Option<String> {
+    // SAFETY: the LUID belongs to this device and the DXGI results are owned.
+    unsafe {
+        let luid = device.GetAdapterLuid();
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+        let desc = factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid).ok()?.GetDesc1().ok()?;
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]);
+        Some(format!("{name} (LUID {:08x}:{:08x})", luid.HighPart as u32, luid.LowPart))
+    }
 }
 
 /// The file of the Direct3D 12 runtime this process loaded (`D3D12Core.dll`:
@@ -3236,6 +3269,23 @@ mod tests {
     use super::*;
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn shader_probe_tries_the_selected_device_then_the_default_only_if_needed() {
+        let run = |selected: Option<&'static str>, preferred_ok: bool, default_ok: bool| {
+            let mut tried = Vec::new();
+            let result = probe_with_default(selected.as_ref(), |adapter| {
+                let card = adapter.copied().unwrap_or("default");
+                tried.push(card);
+                (if adapter.is_some() { preferred_ok } else { default_ok }).then_some(card)
+            });
+            (result, tried)
+        };
+        assert_eq!(run(Some("RTX"), true, true), (Some("RTX"), vec!["RTX"]));
+        assert_eq!(run(Some("RTX"), false, true), (Some("default"), vec!["RTX", "default"]));
+        assert_eq!(run(None, false, true), (Some("default"), vec!["default"]));
+        assert_eq!(run(Some("RTX"), false, false), (None, vec!["RTX", "default"]));
+    }
 
     fn reset_gate() {
         MOVIE_PLANE_UNTIL_FRAME.store(0, Relaxed);

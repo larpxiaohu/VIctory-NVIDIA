@@ -8,7 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
@@ -1031,6 +1031,74 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+/// The last time an exhausted texture queue asked for idle reclamation.
+static LAST_IDLE_RECLAIM: AtomicU64 = AtomicU64::new(0);
+static IDLE_RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn idle_reclaim_due(now: u64, last: u64) -> bool {
+    now.saturating_sub(last) >= 250
+}
+
+pub(crate) fn sweep_on_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_SWEEP_ON_FULL").is_some_and(|v| v == "1"))
+}
+
+fn request_idle_reclaim() {
+    request_reclaim_at(crate::host::now_ms(), &LAST_IDLE_RECLAIM, &IDLE_RECLAIM_REQUESTED);
+}
+
+fn request_reclaim_at(now: u64, stamp: &AtomicU64, pending: &AtomicBool) {
+    let last = stamp.load(Ordering::Relaxed);
+    if idle_reclaim_due(now, last)
+        && stamp
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        pending.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn take_idle_reclaim_request() -> bool {
+    IDLE_RECLAIM_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod idle_reclaim_tests {
+    use super::*;
+
+    #[test]
+    fn requests_coalesce_until_submission() {
+        let last = AtomicU64::new(0);
+        let pending = AtomicBool::new(false);
+        request_reclaim_at(250, &last, &pending);
+        request_reclaim_at(500, &last, &pending);
+        assert!(pending.swap(false, Ordering::Relaxed));
+        request_reclaim_at(501, &last, &pending);
+        assert!(!pending.load(Ordering::Relaxed));
+        request_reclaim_at(750, &last, &pending);
+        assert!(pending.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn idle_reclaim_is_throttled_for_250_ms() {
+        assert!(!idle_reclaim_due(249, 0));
+        assert!(idle_reclaim_due(250, 0));
+        assert!(idle_reclaim_due(500, 250));
+        assert!(!idle_reclaim_due(200, 250));
+    }
+}
+
+/// Textures a pass makes from their small levels for want of room at most
+/// (`crate::resource::make_small`; 256 KiB each at most by default).
+const SMALL_PER_PASS: u32 = 512;
+
+/// Bytes (whole console layouts) of textures made small that a pass with room
+/// lets grow to their levels at most (`crate::resource::grow_small`).
+const GROW_PER_PASS: u64 = 64 << 20;
+/// Free bytes of the texture pool kept when copies made small grow there with
+/// the card short of room (`grow_small`).
+const GROW_KEEP_FREE: u64 = 512 << 20;
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
@@ -3139,7 +3207,10 @@ impl State {
                     let placed = crate::descriptor::host::placed_texture(&view);
                     if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
                         let resource = resource as This;
-                        let texture = crate::resource::host_resource(resource);
+                        let Ok(texture) = crate::resource::host_resource_for_upload(resource) else {
+                            host.restore_pending_list_flip(item);
+                            continue;
+                        };
                         let title_fills = texture.is_some_and(crate::texture::title_written);
                         let first = match (&placed, &view) {
                             (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
@@ -3705,6 +3776,9 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        if !room && sweep_on_full() {
+            request_idle_reclaim();
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3715,12 +3789,22 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        let small_enabled = crate::resource::small_when_full();
+        let mut small_made = 0u32;
         let baking = crate::texture::BAKING.get();
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
             if room {
                 host.texture_slots_room(frame);
+            }
+            if small_enabled && crate::resource::small_pending() {
+                let available = if room { GROW_PER_PASS } else {
+                    crate::pool::texture_room().saturating_sub(GROW_KEEP_FREE).min(GROW_PER_PASS)
+                };
+                if available > 0 {
+                    crate::resource::grow_small(available);
+                }
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
@@ -3952,8 +4036,12 @@ impl State {
             // texture (not a buffer), which alone is weighed against the room.
             let mut is_texture = !first_upload_sized();
             let mut first_upload = false;
+            let mut pressure_upload = false;
             // The view the slot holds now, read once for the looks below.
-            let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view_held));
+            let (held, held_key) = rest(1, || {
+                heap.handle(index).and_then(|handle| host.deferred_texture_source(index, handle))
+                    .map_or((None, None), |(view, key)| (Some(view), key))
+            });
             if let Some((View::Placed(false, resource, desc), _)) = &held
                 && (!first_upload_sized() || resource[0] != 1)
             {
@@ -4084,7 +4172,22 @@ impl State {
                         // while hundreds of MiB were still under the hard
                         // ceiling. The window bounds the total per 5 s.
                         && first_upload_reserve(reserve, memory, reserve, fit);
-                    if !first_upload {
+                    let small = !first_upload
+                        && small_enabled
+                        && small_made < SMALL_PER_PASS
+                        && crate::resource::small_room(memory)
+                        && rest(1, || match &held {
+                            Some((View::Shader(object, _), _)) => crate::resource::make_small(*object as This),
+                            Some((View::Placed(false, resource, desc), _)) if resource[0] != 1 => {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::texture_at(address, resource).is_some_and(crate::resource::make_small)
+                            }
+                            _ => false,
+                        });
+                    if small {
+                        pressure_upload = true;
+                        small_made += 1;
+                    } else if !first_upload {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
@@ -4100,8 +4203,8 @@ impl State {
                         }
                         continue;
                     }
-                    let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n.is_multiple_of(250) {
+                    let n = if first_upload { HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+                    if n == 1 || n > 0 && n.is_multiple_of(250) {
                         tracing::info!(
                             so_far = n,
                             slot = index,
@@ -4142,7 +4245,7 @@ impl State {
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
-            let (view, bake_key) = timed(6, || {
+            let (view, upload_key) = timed(6, || {
                 if sync_bake {
                     match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
                         Some((view, key)) => (Some(view), Some(key)),
@@ -4151,11 +4254,12 @@ impl State {
                 } else if shows_other || late {
                     // The view read at the start of this slot's turn (read
                     // again, the views' table was asked twice a slot).
-                    (held, None)
+                    (held, held_key)
                 } else {
                     (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
                 }
             });
+            let bake_key = if sync_bake { upload_key } else { None };
             let view = view.as_ref().map(|(view, _)| view);
             // (`nothing`: the slot has nothing to bring up to date.)
             let at_once = |nothing: bool| {
@@ -4181,7 +4285,10 @@ impl State {
                     continue;
                 }
             };
-            let texture = timed(5, || crate::resource::host_resource(resource));
+            let Ok(texture) = timed(5, || crate::resource::host_resource_for_upload(resource)) else {
+                served = false;
+                break;
+            };
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -4222,7 +4329,7 @@ impl State {
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                         if let Some(handle) = heap.handle(index) {
-                            shown(1, || host.texture_slot_show_after(list, index, handle));
+                            shown(1, || host.texture_slot_show_after(list, index, handle, upload_key));
                         }
                     } else {
                         at_once(false);
@@ -4253,7 +4360,7 @@ impl State {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
                     if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle);
+                        host.texture_slot_show_ahead(job, index, handle, upload_key);
                     }
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);
@@ -4291,10 +4398,10 @@ impl State {
                 sync.publish.push((index, handle, key));
             }
             if shows_other && let Some(handle) = heap.handle(index) {
-                shown(2, || host.texture_slot_flip(list, index, handle));
+                shown(2, || host.texture_slot_flip(list, index, handle, upload_key));
             }
             if late && let Some(handle) = heap.handle(index) {
-                shown(1, || host.texture_slot_show_after(list, index, handle));
+                shown(1, || host.texture_slot_show_after(list, index, handle, upload_key));
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -4359,11 +4466,11 @@ impl State {
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if first_upload || (room && since_asked >= 32 << 20) {
+            if first_upload || ((room || pressure_upload) && since_asked >= 32 << 20) {
                 since_asked = 0;
                 // With `VICTORY_FIRST_UPLOAD_FRESH=1` (upstream #1805) the next
                 // first-upload decision of this pass weighs this same sample.
-                if first_upload_fresh() {
+                if pressure_upload || first_upload_fresh() {
                     (memory, room) = rest(6, || {
                         let current = crate::host::host().and_then(|h| h.video_memory());
                         (current, crate::resource::room(current))

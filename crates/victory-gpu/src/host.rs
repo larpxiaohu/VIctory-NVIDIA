@@ -295,6 +295,8 @@ fn wait_resident_uploads_with(buffers: bool, uploads: bool) -> bool {
     buffers && uploads
 }
 
+static DETILE_ONLY_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Upload buffers of their own made with their creation's residency
 /// (`VICTORY_WAIT_RESIDENT_UPLOADS=0`) since the start, and their bytes.
 static UPLOADS_UNWAITED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -601,6 +603,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+static REQUESTED_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -611,6 +615,11 @@ fn sweep() {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
+    }
+    let requested = crate::draw::sweep_on_full() && crate::draw::take_idle_reclaim_request();
+    if requested {
+        crate::resource::let_go_idle();
+        REQUESTED_SWEEPS.fetch_add(1, Ordering::Relaxed);
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
@@ -639,11 +648,17 @@ fn sweep() {
             send::trim();
         }
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let memory = host().and_then(|h| h.video_memory());
+    if crate::asked_for!("VICTORY_DETILE_TRIM_ON_PRESSURE") {
+        crate::texture::trim_spare_linear(crate::resource::room(memory));
+    }
+    crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    if !requested {
+        crate::resource::let_go_idle();
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -7701,6 +7716,21 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 text.push_str(&crate::book::at_loss(va));
             }
+            // DRED can classify a removal even without a reported fault address.
+            match dred.cast::<ID3D12DeviceRemovedExtendedData2>() {
+                Ok(dred2) => {
+                    let state = dred2.GetDeviceState();
+                    let name = match state {
+                        D3D12_DRED_DEVICE_STATE_HUNG => "hung",
+                        D3D12_DRED_DEVICE_STATE_FAULT => "fault",
+                        D3D12_DRED_DEVICE_STATE_PAGEFAULT => "page fault",
+                        D3D12_DRED_DEVICE_STATE_UNKNOWN => "unknown",
+                        _ => "unrecognized",
+                    };
+                    text.push_str(&format!("; DRED device state {name} ({})", state.0));
+                }
+                Err(e) => text.push_str(&format!("; DRED device state unavailable ({:#010X})", e.code().0)),
+            }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
             if dred_faults() {
@@ -8664,10 +8694,14 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let detiles = crate::asked_for!("VICTORY_DETILE_ONLY_LISTS").then(|| self.deferred().detiles.clone());
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         if twins.is_empty() && uploads.is_empty() && states.is_empty() {
-            return None;
+            if detiles.as_ref().is_none_or(Vec::is_empty) {
+                return None;
+            }
+            DETILE_ONLY_LISTS.fetch_add(1, Ordering::Relaxed);
         }
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
@@ -8756,7 +8790,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        let detiles: Vec<_> = self.deferred().detiles.clone();
+        let detiles = detiles.unwrap_or_else(|| self.deferred().detiles.clone());
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() {
             return None;
         }
@@ -10726,18 +10760,18 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// reads). What the runtime's record says is mapped is read in one go each,
 /// and by pieces where that fails; memory it has no record of by pieces.
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
+    read_there_with(src, dst, crate::texture::mixed_gaps())
+}
+
+pub(crate) fn read_there_with(src: *const u8, dst: &mut [u8], mixed: bool) -> usize {
     dst.fill(0);
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
-    let mut runs = crate::inplace::shown_runs(start, len);
-    if runs.is_empty() {
-        runs.push((start, len));
-    }
-    for (at, n) in runs {
+    let mut read_part = |at: usize, n: usize| {
         let piece = &mut dst[at - start..at - start + n];
         if read_into(at as *const u8, piece) {
             got += n;
-            continue;
+            return;
         }
         // (What failed may have written its first pages.)
         piece.fill(0);
@@ -10757,6 +10791,26 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
                 }
             });
         });
+    };
+    let mut next = start;
+    let runs = crate::inplace::shown_runs(start, len);
+    if runs.is_empty() {
+        read_part(start, len);
+        return got;
+    }
+    for (at, n) in runs {
+        // The view map only covers physical views. Ordinary committed
+        // memory may occupy any gap, including before the first view.
+        if mixed && at > next {
+            crate::texture::MIXED_GAPS.fetch_add(1, Ordering::Relaxed);
+            read_part(next, at - next);
+        }
+        read_part(at, n);
+        next = at + n;
+    }
+    if mixed && next - start < len {
+        crate::texture::MIXED_GAPS.fetch_add(1, Ordering::Relaxed);
+        read_part(next, len - (next - start));
     }
     got
 }
@@ -11561,6 +11615,45 @@ impl Meter {
                      (VICTORY_EXACT_NO_WAIT=0: all wait)"
                 );
             }
+            let [small, grown, gone] = [0, 1, 2].map(|i| crate::resource::SMALL_COUNTS[i].load(Ordering::Relaxed));
+            let whole = crate::resource::SMALL_COUNTS_WHOLE.load(Ordering::Relaxed);
+            let reused = crate::resource::SMALL_REUSED.load(Ordering::Relaxed);
+            if small + whole + reused > 0 {
+                let waiting = crate::resource::small_waiting();
+                tracing::info!("VICTORY_SMALL_WHEN_FULL total small={small} grown={grown} gone={gone} waiting={waiting} small_whole={whole} reused={reused}");
+            }
+            let hits = crate::resource::UPLOAD_RETRIES.load(Ordering::Relaxed);
+            if hits != 0 {
+                tracing::info!("VICTORY_TEX_RETRY_AFTER_OOM allocation retries total={hits}");
+            }
+            let bytes = crate::texture::DETILE_TRIMMED.load(Ordering::Relaxed);
+            if bytes != 0 {
+                tracing::info!("VICTORY_DETILE_TRIM_ON_PRESSURE spare bytes released total={bytes}");
+            }
+            let hits = REQUESTED_SWEEPS.load(Ordering::Relaxed);
+            if hits != 0 {
+                tracing::info!("VICTORY_TEX_SWEEP_ON_FULL requested sweeps total={hits}");
+            }
+            let hits = crate::texture::MIXED_GAPS.load(Ordering::Relaxed);
+            if hits != 0 {
+                tracing::info!("VICTORY_TEX_MIXED_GAPS gap probes total={hits}");
+            }
+            let hits = crate::descriptor::host::PARTIAL_FORGOTTEN.load(Ordering::Relaxed);
+            if hits != 0 {
+                tracing::info!("VICTORY_TEX_PARTIAL_FORGET invalidated fingerprints total={hits}");
+            }
+            let hits = DETILE_ONLY_LISTS.load(Ordering::Relaxed);
+            if hits != 0 {
+                tracing::info!("VICTORY_DETILE_ONLY_LISTS detile-only preludes total={hits}");
+            }
+            let hits = crate::resource::COPY_LAYOUT_HITS.load(Ordering::Relaxed);
+            if hits != 0 {
+                tracing::info!("VICTORY_TEX_COPY_OFFSETS affected layout operations total={hits}");
+            }
+            let hits = crate::descriptor::host::PINNED_UPLOADS.load(Ordering::Relaxed);
+            if hits != 0 {
+                tracing::info!("VICTORY_UPLOAD_IDENTITY pinned flips total={hits}");
+            }
             let [early, bytes, changed, deferred] =
                 [0, 1, 2, 3].map(|i| crate::texture::PARTIAL_SEEN[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if early + deferred > 0.0 {
@@ -11871,6 +11964,8 @@ impl Meter {
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
+                packed_rect_fields = crate::primitive::PACKED_RECT_FIELDS.load(Ordering::Relaxed),
+                empty_depth_clears = crate::list::EMPTY_DEPTH_CLEARS.load(Ordering::Relaxed),
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \

@@ -1046,7 +1046,14 @@ extern "system" fn present(
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
-            tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            tracing::info!(
+                hits,
+                misses,
+                reader_indexes = victory_shader::emit::reader_indexes(),
+                live_set_walks = victory_shader::ir::live_set_walks(),
+                irradiance_promotions = victory_shader::emit::irradiance_promotions(),
+                "shaders from the cache and translated so far"
+            );
             // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
             // test in the pixel programs translated so far.
             let [given, off, exports] = victory_shader::emit::early_depth_counts();

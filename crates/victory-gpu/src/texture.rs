@@ -118,8 +118,10 @@ struct Gpu {
     recorded: std::sync::atomic::AtomicU64,
 }
 
+type LinearPool = (std::collections::BTreeMap<u64, Vec<SpareLinear>>, u64);
+
 /// Device-local buffers of [`Gpu::linear`] nothing holds, by size.
-static SPARE_LINEAR: Mutex<(std::collections::BTreeMap<u64, Vec<SpareLinear>>, u64)> =
+static SPARE_LINEAR: Mutex<LinearPool> =
     Mutex::new((std::collections::BTreeMap::new(), 0));
 
 const LINEAR_ITEM_MOST: u64 = 64 << 20;
@@ -128,6 +130,35 @@ const LINEAR_POOL_MOST: u64 = 256 << 20;
 struct SpareLinear(ID3D12Resource);
 // SAFETY: a device-local buffer only lists name.
 unsafe impl Send for SpareLinear {}
+
+pub(crate) static DETILE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The spare detile targets, all gone: every sibling spare pool trims when
+/// the card's memory is under pressure, and this one did not — up to
+/// `LINEAR_POOL_MOST` of idle device-local bytes stayed committed while
+/// the texture queue refused uploads at the budget line. The buffers
+/// re-make on demand ([`linear_buffer`]).
+pub(crate) fn trim_spare_linear(has_room: bool) {
+    let released = drain_spare_linear(&SPARE_LINEAR, has_room);
+    if released != 0 {
+        DETILE_TRIMMED.fetch_add(released, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn drain_spare_linear(pool: &Mutex<LinearPool>, has_room: bool) -> u64 {
+    if has_room {
+        return 0;
+    }
+    let mut all = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if all.1 == 0 {
+        return 0;
+    }
+    let spare = std::mem::take(&mut all.0);
+    let released = std::mem::take(&mut all.1);
+    drop(all);
+    drop(spare); // The D3D12 objects go outside the lock.
+    released
+}
 
 /// A device-local buffer of `total` bytes shaders may write, in the common
 /// state, and its pool size (0: not pooled). Its contents are whatever the
@@ -2638,12 +2669,26 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     Some((s.read as u64, whole))
 }
 
-/// Whether all of `[at, at + len)` is mapped: by the runtime's views of
-/// physical pages where any lies there (as [`mapped_bytes`] asks), else by
-/// asking Windows ([`committed`]).
+pub(crate) static MIXED_GAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn mixed_gaps() -> bool {
+    crate::asked_for!("VICTORY_TEX_MIXED_GAPS")
+}
+
+/// Physical views can prove full coverage. Check ordinary committed
+/// memory as well when the views do not cover the range.
 fn all_there(at: *const u8, len: usize) -> bool {
+    all_there_with(at, len, mixed_gaps())
+}
+
+fn all_there_with(at: *const u8, len: usize, mixed: bool) -> bool {
     match by_views().then(|| crate::inplace::shown_bytes(at as usize, len)).flatten() {
-        Some(there) => there >= len as u64,
+        Some(there) if there >= len as u64 => true,
+        Some(_) if !mixed => false,
+        Some(_) => {
+            MIXED_GAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            committed(at, len)
+        }
         None => committed(at, len),
     }
 }
@@ -3011,6 +3056,38 @@ mod title_memory_tests {
         crate::inplace::views_gone(at, 4 * BLOCK);
         // SAFETY: our reservation, released whole.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn sparse_read_keeps_committed_bytes_outside_registered_views() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: this test owns the reservation and only writes committed blocks.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 5 * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!at.is_null());
+            for (block, value) in [(0, 0x11), (2, 0x22), (3, 0x33), (4, 0x44)] {
+                let page = at.add(block * BLOCK);
+                assert_eq!(VirtualAlloc(page.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), page.cast());
+                page.write_bytes(value, BLOCK);
+            }
+            crate::title_memory_view(at as usize + 2 * BLOCK, BLOCK, at as usize, 0);
+            crate::title_memory_view(at as usize + 4 * BLOCK, BLOCK, at as usize, BLOCK as u64);
+            let mut out = vec![0xee; 5 * BLOCK];
+            assert_eq!(crate::host::read_there_with(at, &mut out, false), 2 * BLOCK);
+            let got = crate::host::read_there_with(at, &mut out, true);
+            let all_there = super::all_there_with(at.add(2 * BLOCK), 3 * BLOCK, true);
+            let with_hole = super::all_there_with(at, 5 * BLOCK, true);
+            crate::inplace::views_gone(at as usize, 5 * BLOCK);
+            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
+
+            assert_eq!(got, 4 * BLOCK);
+            for (part, value) in out.chunks_exact(BLOCK).zip([0x11, 0, 0x22, 0x33, 0x44]) {
+                assert!(part.iter().all(|&byte| byte == value));
+            }
+            assert!(all_there);
+            assert!(!with_hole);
+        }
     }
 
     /// Title memory whose tail is reserved and not committed reads through
@@ -3771,5 +3848,35 @@ mod partial_tests {
         assert!(!partial_due(Some(100), 101, false));
         assert!(!partial_due(Some(100), 129, false));
         assert!(partial_due(Some(100), 130, false));
+    }
+}
+
+#[cfg(test)]
+mod spare_linear_tests {
+    use super::*;
+
+    /// The spare detile pool empties when the pressure sweep trims it:
+    /// a pooled buffer of its own making goes in, and nothing stays.
+    #[test]
+    fn the_spare_detile_pool_trims_whole() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let Some((buffer, pooled)) = linear_buffer(host, 1 << 20) else {
+            return;
+        };
+        assert!(pooled != 0, "a 1 MiB detile target is pooled");
+        let pool = Mutex::new(LinearPool::default());
+        {
+            let mut all = pool.lock().unwrap_or_else(|e| e.into_inner());
+            all.1 += pooled;
+            all.0.entry(pooled).or_default().push(SpareLinear(buffer));
+        }
+        assert_eq!(drain_spare_linear(&pool, true), 0, "room available");
+        assert_eq!(drain_spare_linear(&pool, false), pooled);
+        assert_eq!(drain_spare_linear(&pool, false), 0, "already drained");
+        let all = pool.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(all.1, 0, "bytes stayed after the trim");
+        assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
     }
 }

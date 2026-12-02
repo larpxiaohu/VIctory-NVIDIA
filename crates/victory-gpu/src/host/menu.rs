@@ -163,7 +163,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
-    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: &[("", "OFF"), ("1", "ON"), ("foxhound", "FOXHOUND")], live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
@@ -858,16 +858,25 @@ impl Menu {
     /// The list KEY BINDINGS opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
         let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
-        let total = binds::ROWS.len() + 1;
-        let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let total = b.rows() + 1;
+        let first =
+            b.at.saturating_sub(ROWS / 2)
+                .min(total.saturating_sub(ROWS));
         for row in first..(first + ROWS).min(total) {
             let cursor = if row == b.at { '>' } else { ' ' };
-            let line = match binds::ROWS.get(row) {
-                Some((name, label)) => {
-                    let value = b.value(name);
-                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+            let line = if let Some((label, value)) = b.fox_row(row) {
+                format!("{cursor} {label:<27} {value}")
+            } else {
+                match binds::ROWS.get(row) {
+                    Some((name, label)) => {
+                        let value = b.value(name);
+                        format!(
+                            "{cursor} {label:<27} {}",
+                            if value.is_empty() { "NONE" } else { &value }
+                        )
+                    }
+                    None => format!("{cursor} {BINDS_BACK}"),
                 }
-                None => format!("{cursor} {BINDS_BACK}"),
             };
             out.push(line.chars().take(COLUMNS as usize).collect());
         }
@@ -875,8 +884,23 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        if b.fox.is_some() {
+            out.extend(
+                [
+                    "LEFT/RIGHT CHANGE MOUSE SETTINGS",
+                    "ENTER ASSIGNS A KEY OR MOUSE BUTTON",
+                    "LEFT CLEARS THE SELECTED KEY SLOT",
+                ]
+                .map(str::to_owned),
+            );
+        } else {
+            out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
+        }
+        out.push(if self.note.is_empty() {
+            "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned()
+        } else {
+            self.note.clone()
+        });
         out.push(REPO.to_owned());
         out
     }
@@ -885,6 +909,11 @@ impl Menu {
     fn hear_binding(&mut self) {
         let Some(b) = self.binds.as_mut() else { return };
         let Some(vk) = b.heard() else { return };
+        if b.fox.is_some() {
+            self.note = b.fox_edit(Some(vk),0);
+            self.changed = true;
+            return;
+        }
         let (name, label) = binds::ROWS[b.at];
         let key = binds::name(vk);
         self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
@@ -1194,6 +1223,11 @@ impl Menu {
             let open = Self::open();
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
+                if b.fox.is_some() && b.waiting.take().is_some() {
+                    self.note = b.fox_edit(Some(VK_ESCAPE as u8), 0);
+                    self.changed = true;
+                    continue;
+                }
                 if b.waiting.take().is_none() {
                     self.binds = None;
                 }
@@ -1241,13 +1275,23 @@ impl Menu {
                 continue;
             }
             if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
+                let n = b.rows() + 1;
                 let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
                 if b.waiting.is_none() {
                     match vk {
                         VK_UP => b.at = (b.at + n - 1) % n,
                         VK_DOWN => b.at = (b.at + 1) % n,
-                        VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
+                        VK_RETURN if b.at + 1 == n => self.binds = None,
+                        VK_LEFT | VK_RIGHT | VK_RETURN if b.fox.is_some() && b.at + 1 < n => {
+                            if b.at < binds::FOX_KEYS && vk == VK_RETURN {
+                                b.listen();
+                                self.note = "PRESS A KEY OR MOUSE BUTTON".into();
+                            } else if b.at >= binds::FOX_KEYS {
+                                self.note = b.fox_edit(None, if vk == VK_LEFT { -1 } else { 1 });
+                            } else if vk == VK_LEFT {
+                                self.note = b.fox_edit(Some(0),0);
+                            }
+                        }
                         VK_LEFT | VK_RIGHT if sensitivity => {
                             self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
                                 Some(v) => format!("MOUSE SENSITIVITY: {v}"),
@@ -1411,7 +1455,11 @@ mod binds {
         (SENSITIVITY, "MOUSE SENSITIVITY"),
     ];
 
+    use crate::foxhound::{self, Controls, FUNCTIONS};
+    pub(super) const FOX_KEYS: usize = FUNCTIONS.len()*2;
+    const OPTIONS: [&str;6] = ["MOUSE LOOK","SENSITIVITY","INVERT Y","DEADZONE","RESPONSE CURVE","FULL SPEED POINT"];
     pub(super) struct Binds {
+        pub(super) fox: Option<Controls>,
         file: PathBuf,
         text: String,
         pub(super) at: usize,
@@ -1422,6 +1470,11 @@ mod binds {
     impl Binds {
         /// The file the game was started with (VICTORY_MNK_BINDINGS), if any.
         pub(super) fn open() -> Option<Binds> {
+            if foxhound::enabled() {
+                let mut b = Self::read(foxhound::file().ok()?)?;
+                b.fox = Some(Controls::parse(&b.text));
+                return Some(b);
+            }
             Self::read(PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?))
         }
 
@@ -1431,12 +1484,12 @@ mod binds {
         pub(super) fn read(file: PathBuf) -> Option<Binds> {
             let text = std::fs::read_to_string(&file).ok()?;
             let text = text.strip_prefix('\u{FEFF}').map(str::to_owned).unwrap_or(text);
-            Some(Binds { file, text, at: 0, waiting: None })
+            Some(Binds { fox: None, file, text, at: 0, waiting: None })
         }
 
         #[cfg(test)]
         pub(super) fn of(text: &str) -> Binds {
-            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
+            Binds { fox: None, file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
         }
 
         /// What the file sets `name` to, upper case ("" if nothing).
@@ -1459,6 +1512,77 @@ mod binds {
             let now = self.value(SENSITIVITY).parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.135);
             let next = format!("{:.3}", (now + 0.015 * step as f32).clamp(0.015, 1.5));
             self.set(SENSITIVITY, &next).then_some(next)
+        }
+
+        pub(super) fn rows(&self) -> usize {
+            if self.fox.is_some() {
+                FOX_KEYS + OPTIONS.len()
+            } else {
+                ROWS.len()
+            }
+        }
+
+        pub(super) fn fox_row(&self, row: usize) -> Option<(String, String)> {
+            let c = self.fox.as_ref()?;
+            if row < FOX_KEYS {
+                let key = c.keys[row / 2][row % 2];
+                let label = FUNCTIONS[row / 2].0.replace('_', " ").to_ascii_uppercase();
+                return Some((
+                    format!("{label} KEY {}", row % 2 + 1),
+                    if key == 0 {
+                        "NONE".into()
+                    } else {
+                        name(key).to_ascii_uppercase()
+                    },
+                ));
+            }
+            let index = row - FOX_KEYS;
+            let toggle = |v| if v { "ON".to_owned() } else { "OFF".to_owned() };
+            let value = match index {
+                0 => toggle(c.mouse),
+                1 => format!("{:.2}", c.sensitivity),
+                2 => toggle(c.invert_y),
+                3 => format!("{:.2}", c.deadzone),
+                4 => format!("{:.2}", c.curve),
+                5 => format!("{:.0} COUNTS/S", c.full_at),
+                _ => return None,
+            };
+            Some((OPTIONS[index].into(), value))
+        }
+
+        pub(super) fn fox_edit(&mut self, key: Option<u8>, step: i32) -> String {
+            let Ok(text) = std::fs::read_to_string(&self.file) else {
+                return "COULD NOT READ CONTROLS FILE".into();
+            };
+            let mut c = Controls::parse(&text);
+            if let Some(key) = key {
+                c.keys[self.at / 2][self.at % 2] = key;
+            } else {
+                let adjust = |v: f32, by: f32, min: f32, max: f32| {
+                    (((v + step as f32 * by) * 100.).round() / 100.).clamp(min, max)
+                };
+                match self.at - FOX_KEYS {
+                    0 => c.mouse = !c.mouse,
+                    1 => c.sensitivity = adjust(c.sensitivity, 0.05, 0.05, 20.),
+                    2 => c.invert_y = !c.invert_y,
+                    3 => c.deadzone = adjust(c.deadzone, 0.01, 0., 0.9),
+                    4 => c.curve = adjust(c.curve, 0.1, 0.3, 3.),
+                    5 => c.full_at = adjust(c.full_at, 100., 200., 20000.),
+                    _ => return String::new(),
+                }
+            }
+            let temp = self
+                .file
+                .with_extension(format!("{}.tmp", std::process::id()));
+            if std::fs::write(&temp, c.text())
+                .and_then(|_| std::fs::rename(&temp, &self.file))
+                .is_err()
+            {
+                return "COULD NOT SAVE CONTROLS FILE".into();
+            }
+            self.fox = Some(c);
+            crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
+            "SAVED. ON NOW".into()
         }
 
         pub(super) fn listen(&mut self) {
@@ -1535,6 +1659,26 @@ mod binds {
             40 => "Down".into(),
             _ => format!("0x{vk:02X}"),
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn fox_editor_changes_one_slot_and_preserves_external_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        std::fs::write(&path, "a 20 0D\ncurve 2\n").unwrap();
+        let mut b = Binds::read(path.clone()).unwrap();
+        b.fox = Some(Controls::parse(&b.text));
+        b.at = 5; // A, second slot
+        assert_eq!(b.fox_edit(Some(1), 0), "SAVED. ON NOW");
+        let updated = Controls::parse(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(updated.keys[2], [32, 1]);
+        assert_eq!(updated.curve, 2.0);
+        std::fs::write(&path, "a 20 01\ncurve 2.5").unwrap();
+        b.at = FOX_KEYS + 4;
+        b.fox_edit(None, 1);
+        assert_eq!(b.fox_row(b.at).unwrap().1, "2.60");
+        assert_eq!(Controls::parse(&std::fs::read_to_string(path).unwrap()).curve, 2.6);
     }
 
     #[cfg(test)]

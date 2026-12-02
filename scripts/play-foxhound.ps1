@@ -61,6 +61,8 @@ param(
     # -Card8GB turns it on on any card, -NoCard8GB off on any card (and wins over -Card8GB).
     [switch]$Card8GB,
     [switch]$NoCard8GB,
+    # Skip the VICTORY_SMALL_RAM_WINDOWS=1 profile, including on F1 restarts.
+    [switch]$NoSmallRamWindows,
     # Skip the one-time Direct3D 12 runtime download on Windows 10.
     [switch]$NoD3D12,
     [hashtable]$More = @{}
@@ -77,6 +79,7 @@ function Format-RestartArgs([hashtable]$Given, [hashtable]$More) {
     $q = { param($t) "'" + ("$t" -replace "'", "''") + "'" }
     $a = @("-Exe $(& $q $Given.Exe)", "-Build $($Given.Build)")
     if ($Given.SeriesS) { $a += '-SeriesS' }
+    if ($Given.NoSmallRamWindows) { $a += '-NoSmallRamWindows' }
     if ($Given.NoD3D12) { $a += '-NoD3D12' }
     $a += "-Res $(& $q $Given.Res)", "-Dlss $(& $q $Given.Dlss)"
     if ($Given.FrameGen) { $a += '-FrameGen' }
@@ -108,6 +111,7 @@ function Join-Settings([hashtable]$Settings, $Menu, [hashtable]$More) {
 # End of Format-RestartArgs.
 # As given, before the menu's saved choices stand in for them below.
 $given = @{
+    NoSmallRamWindows = [bool]$NoSmallRamWindows
     NoD3D12 = [bool]$NoD3D12
     Build = $Build; SeriesS = [bool]$SeriesS; Res = $Res; Dlss = $Dlss; FrameGen = [bool]$FrameGen; FrameGenX = $FrameGenX
     FrameGenReady = [bool]$FrameGenReady; NoFrameGenReady = [bool]$NoFrameGenReady; FgType = $FgType; Fps = $Fps
@@ -309,6 +313,7 @@ $settings = @{
     # after upstream 82221d1ac, PR #1773): before, they were refused on this card and their dispatches dropped. An
     # exact proof, no barriers. A new shader key: one re-translation at the first start. '0' turns it off.
     VICTORY_LDS_PROOFS = '1'
+    VICTORY_FILE_BUFFERED = '1'
     VICTORY_WATCH_SKIP_REFUSED = '1'
     # v1.9.9: start the virtual texture writer pipeline at creation and wait at first use if it is still compiling.
     # This keeps its page draw from being dropped. '0' turns it off.
@@ -455,9 +460,27 @@ if ($checks) {
     }
     catch { }
 }
-foreach ($line in $checkLines) { Write-Host $line }
 Set-WindowsReadDefaults $settings ([Environment]::OSVersion.Version.Build)
+$smallRamWindows = $false
+if ($checks -and -not $NoSmallRamWindows -and $env:VICTORY_SMALL_RAM_WINDOWS -eq '1') {
+    $ramGiB = $readings.RamMB / 1024
+    if (-not $ramGiB) {
+        try { $ramGiB = (Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 -ErrorAction Stop).TotalPhysicalMemory / 1GB } catch { }
+    }
+    $smallRamWindows = Test-SmallRamWindows $ramGiB
+    if ($smallRamWindows) {
+        $settings.VICTORY_WINDOW_KB = '1024'
+        $settings.VICTORY_WINDOW_TAILS = '1'
+    }
+}
 Join-Settings $settings $menu $More
+if ($smallRamWindows) {
+    $grid = if ($settings.VICTORY_WINDOW_KB) { $settings.VICTORY_WINDOW_KB } else { 'default' }
+    $tails = if ($settings.VICTORY_WINDOW_TAILS) { $settings.VICTORY_WINDOW_TAILS } else { 'default' }
+    $reach = if ($settings.VICTORY_WINDOW_REACH_KB) { $settings.VICTORY_WINDOW_REACH_KB } else { 'default' }
+    $checkLines += "Small-RAM windows selected for $([math]::Round($ramGiB, 2)) GiB RAM. Grid (KiB)=$grid, tails=$tails, extra mesh reach (KiB)=$reach. -NoSmallRamWindows skips this profile."
+}
+foreach ($line in $checkLines) { Write-Host $line }
 if ($noDlss) {
     foreach ($key in 'VICTORY_DLSS', 'VICTORY_FRAMEGEN', 'VICTORY_FSR_FRAMEGEN', 'VICTORY_NATIVE_1440P', 'VICTORY_RENDER_1080P') {
         $settings.Remove($key)
@@ -514,7 +537,7 @@ $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
 $given.Exe = $Exe
 $settings.VICTORY_MENU_ARGS = Format-RestartArgs $given $More
 # Switches left over in this window are cleared; path settings and the named card stay (victory.toml gives the paths otherwise).
-$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
+$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_SMALL_RAM_WINDOWS', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 if ($menuRestart) { $env:VICTORY_MENU_RESTART = $menuRestart }

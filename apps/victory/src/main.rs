@@ -563,7 +563,12 @@ fn main() -> Result<()> {
         Command::GetMfg => play::get_mfg(),
         #[cfg(windows)]
         Command::ShaderModel => {
-            let model = victory_hle::streamline::highest_shader_model();
+            use victory_hle::streamline::{device_shader_model, shader_model_card, shader_model_device};
+            let device = shader_model_device();
+            if let Some(card) = device.as_ref().and_then(shader_model_card) {
+                println!("card {card}");
+            }
+            let model = device.as_ref().and_then(device_shader_model);
             if let Some(core) = victory_hle::streamline::d3d12_core_path() {
                 println!("runtime {}", core.display());
             }

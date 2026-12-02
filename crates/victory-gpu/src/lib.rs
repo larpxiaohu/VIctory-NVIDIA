@@ -38,6 +38,7 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+pub mod foxhound;
 /// The window in front and its program, named for lines (`VICTORY_FOCUS_REAL`).
 #[cfg(windows)]
 pub mod front;

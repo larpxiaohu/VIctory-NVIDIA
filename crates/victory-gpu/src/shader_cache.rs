@@ -115,6 +115,9 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_TREE_CULL=1");
             bytes.push(0);
         }
+        if victory_shader::emit::irradiance_exact() {
+            bytes.extend_from_slice(b"VICTORY_IRRADIANCE_EXACT=1\0");
+        }
         // And the LDS analysis' three further proofs (`VICTORY_LDS_PROOFS=1`),
         // only while they are on, as above.
         if victory_shader::emit::lds_proofs() {

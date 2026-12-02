@@ -72,6 +72,9 @@ const RIGHT_STICK: u32 = 0x2000;
 #[cfg(windows)]
 #[path = "mnk.rs"]
 pub(super) mod mnk;
+#[cfg(windows)]
+#[path = "fox_input.rs"]
+pub(super) mod fox_input;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -213,6 +216,8 @@ trait Source: Send {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    #[cfg(windows)]
+    if victory_gpu::foxhound::enabled() { return fox_input::sample(keys); }
     #[cfg(windows)]
     if let Some(state) = mnk::sample() {
         return state;

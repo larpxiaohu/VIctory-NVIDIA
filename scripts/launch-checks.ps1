@@ -20,6 +20,10 @@ $checkFreeMB = 10240
 # times are from the new-user runs on a 32 GB PC with an RTX 4070.
 $coldStartLine = 'First start on this PC: the first load takes longer (here it took about 2 minutes to the world, with one pause of up to a minute while shaders and pipelines are made). Later starts are faster; brief pauses can still come the first time you see new places.'
 
+function Test-SmallRamWindows([double]$RamGiB) {
+    $RamGiB -gt 0 -and $RamGiB -le 16.5
+}
+
 # The folder the game keeps its caches in, as crates\victory-core\src\config.rs finds it: $Named (VICTORY_CACHE_DIR as
 # this start sets it), else cache_dir in the config file (VICTORY_CONFIG, else victory.toml in $Repo), else
 # VICTORY_HOME\cache, else %LOCALAPPDATA%\victory\cache. A relative path is taken from $Repo, the folder the game is

@@ -312,8 +312,34 @@ struct MouseCapture {
 static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
+fn mouse_input(hwnd: HWND) {
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    let device = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd };
+    // SAFETY: one device description of the size given.
+    if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+        tracing::warn!("raw mouse input could not be registered: no mouse look");
+    }
+}
+
+/// Movement of the mouse from a `WM_INPUT` message.
+fn raw_mouse(lparam: LPARAM) {
+    use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE};
+    // SAFETY: room for one input of the size given; the system fills it.
+    unsafe {
+        let mut input: RAWINPUT = std::mem::zeroed();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let got = GetRawInputData(lparam as HRAWINPUT, RID_INPUT, (&raw mut input).cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32);
+        // (0x1: MOUSE_MOVE_ABSOLUTE, a tablet or a remote desktop: left alone.)
+        if got != u32::MAX && input.header.dwType == RIM_TYPEMOUSE && input.data.mouse.usFlags & 0x1 == 0 {
+            crate::modules::gameinput::fox_input::mouse_moved(input.data.mouse.lLastX, input.data.mouse.lLastY);
+        }
+    }
+}
+
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    let fox = victory_gpu::foxhound::enabled();
+    if !fox && !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    let active = active && (!fox || super::gameinput::fox_input::fox_capture());
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
@@ -816,6 +842,20 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Refresh capture on the window thread when F1 or a live file edit changes mouse look.
+    const FOX_CAPTURE_TIMER: usize = 0x464F584D;
+    if victory_gpu::foxhound::enabled() {
+        match message {
+            wm::WM_INPUT => raw_mouse(lparam),
+            wm::WM_ACTIVATE if wparam & 0xffff != 0 => {
+                mouse_input(hwnd);
+                unsafe { wm::SetTimer(hwnd, FOX_CAPTURE_TIMER, 250, None); }
+            }
+            wm::WM_TIMER if wparam == FOX_CAPTURE_TIMER => { capture_mouse(hwnd, true); return 0; }
+            wm::WM_ACTIVATE | wm::WM_NCDESTROY => { unsafe { wm::KillTimer(hwnd, FOX_CAPTURE_TIMER); } }
+            _ => {}
+        }
+    }
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
         && super::gameinput::mnk::enabled()
