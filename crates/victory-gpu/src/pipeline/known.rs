@@ -80,7 +80,13 @@ fn book() -> Option<&'static Mutex<Book>> {
         let spawned = std::thread::Builder::new().name("victory-known".into()).spawn(|| {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
+                if crate::frame_trace::detailed() {
+                    crate::frame_trace::mark("timer.known", 0, 0);
+                }
                 flush();
+                if crate::frame_trace::detailed() {
+                    crate::frame_trace::mark("timer.known_end", 0, 0);
+                }
             }
         });
         spawned.ok()?;

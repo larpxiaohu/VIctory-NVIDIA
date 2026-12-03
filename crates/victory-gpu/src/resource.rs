@@ -2314,6 +2314,75 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
+fn parse_keep_free(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(8192) << 20
+}
+
+#[cfg(windows)]
+pub(crate) fn keep_free_bytes() -> u64 {
+    static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| parse_keep_free(std::env::var("VICTORY_TEXTURE_KEEP_FREE_MB").ok().as_deref()))
+}
+
+#[cfg(any(windows, test))]
+fn reserve_cap(keep: u64, memory: Option<[u64; 4]>, textures: u64) -> Option<u64> {
+    let [budget, used, ..] = memory?;
+    (keep > 0 && budget > 0).then(|| budget.saturating_sub(used.saturating_sub(textures)).saturating_sub(keep))
+}
+
+#[cfg(any(windows, test))]
+fn reserve_decision(prior: FirstUpload, keep: u64, memory: Option<[u64; 4]>, total: u64, upload: u64, limit: Option<u64>) -> FirstUpload {
+    if keep == 0 || prior != FirstUpload::Allow {
+        return prior;
+    }
+    let needed = total.saturating_add(upload);
+    if limit.is_some_and(|limit| needed > limit) {
+        FirstUpload::ExplicitBudget
+    } else if reserve_cap(keep, memory, total).is_some_and(|cap| needed > cap) {
+        FirstUpload::KeepFree
+    } else {
+        prior
+    }
+}
+
+#[cfg(windows)]
+static RESERVE_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static RESERVE_RECLAIMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Check the additional limits even when the queue still has ordinary
+/// room. An existing copy costs no new texture storage.
+#[cfg(windows)]
+pub(crate) fn reserve_refuses(memory: Option<[u64; 4]>, upload: u64, already_made: impl FnOnce() -> bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let keep = keep_free_bytes();
+    if keep == 0 {
+        return false;
+    }
+    let why = reserve_decision(FirstUpload::Allow, keep, memory, HOST_TEXTURES[1].load(Relaxed), upload, texture_budget_limit());
+    if why == FirstUpload::Allow || already_made() {
+        return false;
+    }
+    if why == FirstUpload::KeepFree {
+        RESERVE_REFUSED.fetch_add(1, Relaxed);
+    } else {
+        FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, Relaxed);
+    }
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn log_keep_free(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let keep = keep_free_bytes();
+    if keep > 0 {
+        let others = memory.filter(|m| m[0] > 0).map(|m| m[1].saturating_sub(HOST_TEXTURES[1].load(Relaxed)));
+        tracing::info!(reserve_bytes = keep, nontexture_bytes = ?others, admissions_refused = RESERVE_REFUSED.load(Relaxed),
+            reclaimed_bytes = RESERVE_RECLAIMED.load(Relaxed), "texture keep-free since start");
+    }
+}
+
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
 /// allowance over the normal 72% line for slots that draw black until they
 /// have a host texture. 0 keeps the old strict line.
@@ -2498,6 +2567,7 @@ pub(crate) enum FirstUpload {
     /// The title's whole card use, including render targets and buffer
     /// copies, plus this upload, reached the card's budget.
     WholeCard,
+    KeepFree,
 }
 
 /// Counters for the first-upload decisions since the last frame-rate line.
@@ -3224,6 +3294,14 @@ pub(crate) fn let_go_idle() {
         }
         None => (idle_ms, most),
     };
+    let prior = (idle_ms, most);
+    let keep_free = keep_free_bytes();
+    let (idle_ms, most) = if keep_free > 0 {
+        let total = HOST_TEXTURES[1].load(Relaxed);
+        reserve_cap(keep_free, memory, total).map_or(prior, |cap| soft_keep(total, cap, prior))
+    } else {
+        prior
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -3317,6 +3395,11 @@ pub(crate) fn let_go_idle() {
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
+            // Count only copies outside the previous age or byte quota.
+            if prior != (idle_ms, most)
+                && (bytes >= prior.1 || !crate::host::long_ago(used, prior.0, IDLE_FRAMES)) {
+                RESERVE_RECLAIMED.fetch_add(host.bytes, Relaxed);
+            }
             bytes += host.bytes;
             if first.is_none() {
                 first = Some(at);
@@ -6652,6 +6735,28 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[test]
+    fn reserve_tracks_budget_and_bounds_first_uploads() {
+        use FirstUpload::*;
+        let memory = Some([100, 80, 0, 0]);
+        assert_eq!(reserve_cap(10, memory, 30), Some(40));
+        assert_eq!(reserve_cap(10, Some([55, 80, 0, 0]), 30), Some(0));
+        assert_eq!(reserve_cap(10, None, 30), None);
+        assert_eq!(reserve_cap(10, Some([0; 4]), 30), None);
+        let face = first_upload_decision_with(Some([1000, 740, 0, 0]), 10, false, false, 128, 450, || 0);
+        assert_eq!(face, Allow);
+        assert_eq!(reserve_decision(face, 10, memory, 30, 10, Some(50)), Allow);
+        assert_eq!(reserve_decision(face, 10, memory, 30, 11, Some(50)), KeepFree);
+        assert_eq!(reserve_decision(face, 10, memory, 30, 10, Some(39)), ExplicitBudget);
+        for value in [None, Some("0")] {
+            let keep = parse_keep_free(value);
+            assert_eq!(reserve_cap(keep, memory, 30), None);
+            for prior in [Allow, ExplicitBudget, NoMemory, AllowanceOff, FilledCeiling, WholeCard] {
+                assert_eq!(reserve_decision(prior, keep, memory, 30, 100, Some(20)), prior);
+            }
+        }
     }
 
     #[test]

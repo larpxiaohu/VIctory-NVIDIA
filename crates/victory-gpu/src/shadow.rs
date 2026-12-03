@@ -15,6 +15,7 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
+use crate::frame_trace::refresh_probe::{self as probe, Phase};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -2137,6 +2138,7 @@ fn wide_timed(jobs: Vec<Job>, timed: bool) -> Option<[u64; 2]> {
         }
     }
     let own = began.map(|began| began.elapsed());
+    let _wall = crate::cpu_counts::wall::span("wide join");
     spin_for(wait_spin(), || undone.load(Ordering::Acquire) == 0);
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -2450,6 +2452,7 @@ fn wide_long(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     // piece done last, and at most 200 us between two looks. (A wake-up
     // before the sleep is kept, and the sleep then ends at once.)
     let mut turns = 0u32;
+    let _wall = crate::cpu_counts::wall::span("long join");
     while long.done.load(Ordering::Acquire) < n {
         if turns < 1 << 10 {
             turns += 1;
@@ -4929,7 +4932,7 @@ impl Shadow {
         if !keeps() || from >= to {
             return;
         }
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = probe::measure(Phase::KeptLock, 0, || self.kept.lock()).unwrap_or_else(|e| e.into_inner());
         if kept.0.is_empty() {
             return;
         }
@@ -5279,9 +5282,9 @@ impl Shadow {
         if hot && !self.has_pending.load(Ordering::Acquire) {
             return self.update_free(from, to, hot);
         }
-        let mut busy: Vec<(usize, usize)> = self
+        let mut busy: Vec<(usize, usize)> = probe::measure(Phase::Pending, 0, || self
             .pending
-            .lock()
+            .lock())
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .copied()
@@ -5311,6 +5314,20 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        if !crate::cpu_counts::enabled() {
+            return self.check_unchanged(address, len);
+        }
+        let start = std::time::Instant::now();
+        let same = self.check_unchanged(address, len);
+        crate::cpu_counts::CHECK_NS.elapsed(start);
+        crate::cpu_counts::CHECKS.add(1);
+        if !same {
+            crate::cpu_counts::DIRTY.add(1);
+        }
+        same
+    }
+
+    fn check_unchanged(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -5342,7 +5359,7 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = probe::measure(Phase::Ranged, 0, || self.ranged.lock()).unwrap_or_else(|e| e.into_inner());
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 
@@ -5352,7 +5369,7 @@ impl Shadow {
         let split = crate::refresh_split::clock();
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            if let Some((now, written)) = probe::measure(Phase::Watch, to-from, || crate::watch::writes(from, to, true)) {
                 let asked = split.map(|began| (began, began.elapsed()));
                 // (A range whose blocks rest after a write has no guard now.)
                 if hot {
@@ -5398,7 +5415,7 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let asked = split.map(|began| (began, began.elapsed()));
-        self.copy(from, to);
+        probe::measure(Phase::Untracked, to-from, || self.copy(from, to));
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         if let Some((began, asked)) = asked {
@@ -5476,7 +5493,7 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], hot: bool) -> usize {
         let base = self.start as usize / PAGE;
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copied = probe::measure(Phase::Copied, 0, || self.copied.lock()).unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -5544,21 +5561,21 @@ impl Shadow {
             crate::refresh_split::again_taken(again_pages, again_bytes);
         }
         let bytes = if !hot {
-            let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-            self.take_all(runs, hot)
+            let runs = by_parts(runs, &again_at, &probe::measure(Phase::Parts, 0, || crate::watch::parts_written(&again_at)));
+            probe::measure(Phase::Take, 0, || self.take_all(runs, hot))
         } else if runs.is_empty() {
             // ([`shadow_hot`]: nothing to take, and no journal to read for it.)
             0
         } else if again_at.is_empty() {
             // (`by_parts` of no pages is `runs` as they are.)
-            self.take_all(runs, hot)
+            probe::measure(Phase::Take, 0, || self.take_all(runs, hot))
         } else {
-            let parts = crate::watch::parts_written(&again_at);
-            self.take_all(by_parts(runs, &again_at, &parts), hot)
+            let parts = probe::measure(Phase::Parts, 0, || crate::watch::parts_written(&again_at));
+            probe::measure(Phase::Take, 0, || self.take_all(by_parts(runs, &again_at, &parts), hot))
         };
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ranged = probe::measure(Phase::Ranged, 0, || self.ranged.lock()).unwrap_or_else(|e| e.into_inner());
             ranged[0] = (from, to, now);
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
@@ -5576,7 +5593,7 @@ impl Shadow {
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
-                self.take(from, to, known, hot);
+                probe::measure(if known { Phase::Known } else { Phase::Untracked }, to-from, || self.take(from, to, known, hot));
             }
             return bytes;
         }
@@ -5592,12 +5609,17 @@ impl Shadow {
         }
         let this = std::ptr::from_ref(self) as usize;
         let n = parts.len();
+        let totals = probe::active().then(|| Arc::new(Mutex::new(probe::Stats::default())));
+        let worker = totals.clone();
         let part = move |i: usize| {
             // SAFETY: `wide_each` and `wide_long` return when every part is
             // done, before the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
-            this.take(from, to, known, hot);
+            if let Some(totals) = &worker {
+                let (_, stats) = probe::collect(|| probe::measure(if known { Phase::Known } else { Phase::Untracked }, to-from, || this.take(from, to, known, hot)));
+                totals.lock().unwrap().merge(stats);
+            } else { this.take(from, to, known, hot); }
         };
         // (`VICTORY_REFRESH_SPLIT_LONG`: the same parts, where every kept
         // thread looks between two pieces of its own work.)
@@ -5608,6 +5630,7 @@ impl Shadow {
         } else {
             wide_each(n, part);
         }
+        if let Some(totals) = totals { totals.lock().unwrap().include(); }
         bytes
     }
 
@@ -5639,7 +5662,7 @@ impl Shadow {
         // Runs of pages noted, and not noted (any more).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut bits = probe::measure(Phase::LandingLock, 0, || self.landings.lock()).unwrap_or_else(|e| e.into_inner());
             let mut at = from;
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
@@ -5925,13 +5948,13 @@ impl Shadow {
         if runs.peek().is_none() {
             return;
         }
-        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dirty = probe::measure(Phase::DirtyLock, 0, || card.dirty.lock()).unwrap_or_else(|e| e.into_inner());
         push_dirty_runs(&mut dirty, runs);
         // (Under the lock: what takes the list sees it or finds it set.)
         if !card.touched.swap(true, Ordering::AcqRel)
             && let Some(me) = card.me.get()
         {
-            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+            probe::measure(Phase::TouchedLock, 0, || TOUCHED.lock()).unwrap_or_else(|e| e.into_inner()).push(me.clone());
         }
     }
 
@@ -6693,6 +6716,24 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::cpu_counts::enabled() {
+        use crate::cpu_counts::{probe, Probe};
+        let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+        let answer = FOUND.with_borrow(|f| {
+            let Some((a, n, generation, weak)) = f.get(found_at(address, len)) else { return Err(Probe::Empty) };
+            if *generation == 0 { return Err(Probe::Empty); }
+            if (*a, *n) != (address, len) { return Err(Probe::Collision); }
+            if *generation != changed { return Err(Probe::Stale); }
+            weak.upgrade().ok_or(Probe::Dead)
+        }).and_then(|shadow| {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow).ok_or(Probe::Stale)
+        });
+        return match answer {
+            Ok(shadow) => { probe(Probe::Hit); Some(shadow) }
+            Err(cause) => { probe(cause); None }
+        };
+    }
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();

@@ -217,18 +217,28 @@ trait Source: Send {
 
 fn fallback(keys: &[KeyState]) -> PadState {
     #[cfg(windows)]
-    if victory_gpu::foxhound::enabled() { return fox_input::sample(keys); }
+    if victory_gpu::foxhound::enabled() {
+        // The scripted pad drives menus and camera turns independently of
+        // physical keyboard capture and of the current gameplay profile.
+        if victory_gpu::foxhound::modes_enabled() && host::has_script() {
+            let physical: Vec<_> = keys.iter().copied().filter(|key| {
+                unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(key.virtual_key)) < 0 }
+            }).collect();
+            let pad = fox_input::sample(&physical);
+            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) { return pad; }
+            let script = host::scripted();
+            return merged(pad, fixed_pad(|vk| u8::from(script.contains(&vk)) as f32));
+        }
+        return fox_input::sample(keys);
+    }
     #[cfg(windows)]
     if let Some(state) = mnk::sample() {
         return state;
     }
-    let on = |vk: u8| {
-        if keys.iter().any(|k| pad_key(k) == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
+    fixed_pad(|vk| u8::from(keys.iter().any(|k| pad_key(k) == vk)) as f32)
+}
+
+fn fixed_pad(on: impl Fn(u8) -> f32) -> PadState {
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
@@ -1549,6 +1559,11 @@ mod host {
         }
     }
 
+    pub(super) fn has_script() -> bool {
+        static ACTIVE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_KEYS").is_some() || std::env::var_os("VICTORY_KEYS_FILE").is_some());
+        *ACTIVE
+    }
+
     /// A scripted key's virtual key: a letter, a digit, or `Enter`, `Esc`,
     /// `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
     fn key_code(name: &str) -> Option<u8> {
@@ -1571,7 +1586,7 @@ mod host {
     /// time), with or without focus. Keys as [`key_code`] names them (the
     /// stand-in pad's table maps them to buttons). Also the keys of
     /// [`live`] (`VICTORY_KEYS_FILE`).
-    fn scripted() -> Vec<u8> {
+    pub(super) fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {

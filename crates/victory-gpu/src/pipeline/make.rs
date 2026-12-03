@@ -37,6 +37,8 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    retry_at: AtomicU64,
+    retries: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
@@ -317,6 +319,11 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+fn oom_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PSO_OOM_RETRY").is_some_and(|v| v == "1"))
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         Self::new_with(shaders, graphics, DeadRtPolicy::current())
@@ -346,6 +353,8 @@ impl Pending {
             left_out,
             shaders,
             graphics,
+            retry_at: AtomicU64::new(0),
+            retries: AtomicU8::new(0),
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
@@ -361,7 +370,59 @@ impl Pending {
         &self.key
     }
 
+    // Enabled builds have one owner through the existing queue claim.
+    // A retry deadline leaves made empty and releases all current callers.
+    fn try_build(&self) {
+        self.try_with(&self.made, crate::host::now_ms, |oom| {
+            self.caught(|| {
+                let began = Instant::now();
+                let result = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(oom));
+                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                result
+            })
+        });
+    }
+
+    fn try_with<T>(&self, made: &OnceLock<Option<T>>, clock: impl FnOnce() -> u64,
+        build: impl FnOnce(&mut Option<bool>) -> Option<T>) {
+        static OOMS: AtomicU64 = AtomicU64::new(0);
+        static RETRIES: AtomicU64 = AtomicU64::new(0);
+        static RECOVERED: AtomicU64 = AtomicU64::new(0);
+        static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
+        let attempt = self.retries.load(Ordering::Relaxed);
+        if attempt > 0 {
+            RETRIES.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut live_oom = None;
+        let result = build(&mut live_oom);
+        let success = result.is_some();
+        if live_oom.is_some() {
+            OOMS.fetch_add(1, Ordering::Relaxed);
+        }
+        if !success && live_oom == Some(true) && attempt < 3 {
+            self.retries.store(attempt + 1, Ordering::Relaxed);
+            self.retry_at.store(clock().saturating_add(1000), Ordering::Release);
+        } else {
+            if success && attempt > 0 {
+                RECOVERED.fetch_add(1, Ordering::Relaxed);
+            } else if !success && (attempt > 0 || live_oom.is_some()) {
+                GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = made.set(result);
+        }
+        if attempt > 0 || live_oom.is_some() {
+            tracing::info!(key = %self.key, attempt, oom_seen = OOMS.load(Ordering::Relaxed),
+                retries_made = RETRIES.load(Ordering::Relaxed), recovered = RECOVERED.load(Ordering::Relaxed),
+                given_up = GIVEN_UP.load(Ordering::Relaxed), "pipeline allocation retry");
+        }
+        wake_waiters();
+    }
+
     fn make(&self) {
+        if oom_retry() {
+            self.try_build();
+            return;
+        }
         self.make_with(|| self.build());
     }
 
@@ -387,8 +448,34 @@ impl Pending {
         }
     }
 
+    fn retry_due(&self, priority: u8, clock: impl FnOnce() -> u64) -> bool {
+        let deadline = self.retry_at.load(Ordering::Acquire);
+        deadline == 0 || (priority == REQUESTED && clock() >= deadline)
+    }
+
+    fn release_deferred(&self) {
+        if self.retry_at.load(Ordering::Acquire) != 0 {
+            self.was_slow.store(false, Ordering::Relaxed);
+            self.queue_state.store(NOT_QUEUED, Ordering::Release);
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.made.get().is_none() && self.retry_at.load(Ordering::Acquire) == 0
+    }
+
+    fn wait_for_attempt<T>(&self, made: &OnceLock<Option<T>>) {
+        let (lock, done) = &DONE;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        drop(done.wait_while(held, |_| made.get().is_none() && self.retry_at.load(Ordering::Acquire) == 0)
+            .unwrap_or_else(|e| e.into_inner()));
+    }
+
     fn make_or_wait(self: &Arc<Self>) {
-        if guard::on() {
+        if oom_retry() {
+            start(self, REQUESTED);
+            self.wait_for_attempt(&self.made);
+        } else if guard::on() {
             start(self, REQUESTED);
             self.made.wait();
         } else {
@@ -614,7 +701,7 @@ impl Pending {
         if self.made.get().is_some() || self.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
             return false;
         }
-        if guard::on() {
+        if guard::on() || oom_retry() {
             return now(self);
         }
         let Ok(Some(made)) = catch_unwind(AssertUnwindSafe(|| self.build())) else { return false };
@@ -712,7 +799,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.waiting() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -871,22 +958,32 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    if p.queue_state.load(Ordering::Relaxed) >= priority || !p.retry_due(priority, crate::host::now_ms) {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if p.queue_state.compare_exchange(NOT_QUEUED, MAKING, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            if !p.retry_due(priority, crate::host::now_ms) {
+                p.queue_state.store(NOT_QUEUED, Ordering::Release);
+                return;
+            }
+            p.retry_at.store(0, Ordering::Release);
             if guard::on() {
                 let _ = p.made.set(None);
                 wake_waiters();
             } else {
                 p.make();
+                p.release_deferred();
             }
         }
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.retry_due(priority, crate::host::now_ms) {
+        return;
+    }
     if let Some(new) = queue.push(p, priority) {
+        p.retry_at.store(0, Ordering::Release);
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
@@ -995,6 +1092,7 @@ fn finish_job(p: &Pending) -> bool {
         queue.slow_now -= 1;
         AVAILABLE.notify_all();
     }
+    p.release_deferred();
     WAITING.fetch_sub(1, Ordering::Relaxed) == 1
 }
 
@@ -1050,6 +1148,56 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    #[test]
+    fn allocation_retry_releases_requesters_and_bounds_attempts() {
+        // None is a permanent failure; Some(false) is OOM on a removed device.
+        for (failure, succeed_on, attempts) in [
+            (Some(true), 2, 2), (Some(true), 0, 4), (None, 0, 1), (Some(false), 0, 1),
+        ] {
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            let made = OnceLock::new();
+            let queue = Mutex::new(Queue::new());
+            for n in 1..=attempts {
+                let time = n * 1000;
+                std::thread::scope(|threads| {
+                    let (sent, results) = std::sync::mpsc::channel();
+                    for _ in 0..4 {
+                        let sent = sent.clone();
+                        let (queue, p, made) = (&queue, &p, &made);
+                        threads.spawn(move || {
+                            let mut q = queue.lock().unwrap();
+                            if q.push_as(p, REQUESTED, false) == Some(true) {
+                                p.retry_at.store(0, Ordering::Release);
+                            }
+                            drop(q);
+                            p.wait_for_attempt(made);
+                            sent.send(()).unwrap();
+                        });
+                    }
+                    loop {
+                        if queue.lock().unwrap().pop(false, 1).is_some() { break; }
+                        std::thread::yield_now();
+                    }
+                    p.try_with(&made, || time, |oom| {
+                        if n == succeed_on { Some(7) } else { *oom = failure; None }
+                    });
+                    for _ in 0..4 {
+                        results.recv_timeout(Duration::from_secs(3)).expect("requester released");
+                    }
+                });
+                assert!(queue.lock().unwrap().pop(false, 1).is_none());
+                if n < attempts {
+                    assert!(made.get().is_none());
+                    assert!(!p.retry_due(REQUESTED, || time + 999));
+                    assert!(p.retry_due(REQUESTED, || time + 1000));
+                    p.release_deferred();
+                }
+            }
+            assert_eq!(made.get(), Some(&((succeed_on != 0).then_some(7))));
+            assert_eq!(u64::from(p.retries.load(Ordering::Relaxed)), attempts - 1);
+        }
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

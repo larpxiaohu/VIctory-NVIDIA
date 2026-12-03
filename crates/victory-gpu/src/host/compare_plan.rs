@@ -349,12 +349,13 @@ pub(super) fn card_plan(
 /// honoured piece whose mark is 0 is not read.
 pub(super) const SKIP: u32 = 2;
 /// The compare's `kind` bit: CHECK, a state word per piece is written
-/// [`STATES_AT`] above its result (bit 0 written, 1 its mark, 2 changed, 3
+/// `states_at` above its result (bit 0 written, 1 its mark, 2 changed, 3
 /// honoured if honouring were on).
 pub(super) const COUNT: u32 = 4;
 /// Where the state words are, in dwords above the results (1 MiB; the
 /// shader has it as a number).
-pub(super) const STATES_AT: usize = 1 << 18;
+#[cfg(test)]
+const STATES_AT: usize = 1 << 18;
 
 /// The `missed` buffer (`crate::write_marks::MISSED`, its layout) as the
 /// card would have written it: counters since the start (wrapping) and a
@@ -367,12 +368,12 @@ static MISSED_SO_FAR: std::sync::Mutex<[u32; crate::write_marks::MISSED]> = std:
 /// the relay's): the state words of those counted (CHECK) go into the
 /// `missed` counts, which CHECK then reads (`crate::write_marks::check`'s
 /// `read_back`). `results`: the results' mapping, with the state words
-/// [`STATES_AT`] dwords above.
+/// `states_at` dwords above.
 ///
 /// # Safety
-/// `results` is the mapping of the compare's results, `2 * STATES_AT`
+/// `results` is the mapping of the compare's results, `2 * states_at`
 /// dwords, and the compares of `plans` have run.
-pub(super) unsafe fn count_back<'a>(plans: impl Iterator<Item = &'a super::CardPlan>, results: *const u32) {
+pub(super) unsafe fn count_back<'a>(plans: impl Iterator<Item = &'a super::CardPlan>, results: *const u32, states_at: usize) {
     let mut missed = MISSED_SO_FAR.lock().unwrap_or_else(|e| e.into_inner());
     for plan in plans.filter(|p| p.counted) {
         for run in &plan.runs {
@@ -388,7 +389,7 @@ pub(super) unsafe fn count_back<'a>(plans: impl Iterator<Item = &'a super::CardP
             };
             // SAFETY: the caller's; `run.at + pieces` is within the
             // results' room (`card_plan`), the state words as far above.
-            unsafe { count_run(&mut missed, &counted, results) };
+            unsafe { count_run(&mut missed, &counted, results, states_at) };
         }
     }
     // SAFETY: MISSED dwords, ours.
@@ -410,14 +411,14 @@ struct CountedRun {
 /// One run's state words into `missed`.
 ///
 /// # Safety
-/// `results` holds `STATES_AT + run.at + run.pieces` dwords.
-unsafe fn count_run(missed: &mut [u32; crate::write_marks::MISSED], run: &CountedRun, results: *const u32) {
+/// `results` holds `states_at + run.at + run.pieces` dwords.
+unsafe fn count_run(missed: &mut [u32; crate::write_marks::MISSED], run: &CountedRun, results: *const u32, states_at: usize) {
     if !run.told {
         return;
     }
     for p in 0..run.pieces {
         // SAFETY: the caller's.
-        let state = unsafe { results.add(STATES_AT + (run.at + p) as usize).read_volatile() };
+        let state = unsafe { results.add(states_at + (run.at + p) as usize).read_volatile() };
         tally(missed, state, run.mode, run.copy, run.first + p);
     }
 }
@@ -696,6 +697,95 @@ mod tests {
         assert_eq!(planned.end, 2);
     }
 
+    #[test]
+    fn larger_room_drains_then_reuses_slots() {
+        use crate::host::{compare_low, compare_plane_bytes, compare_source, retire_compare_plan};
+        for setting in [None, Some("0"), Some("bad"), Some("512")] {
+            assert_eq!(compare_plane_bytes(setting), 1 << 20);
+        }
+        assert_eq!(compare_plane_bytes(Some("9000")), 16 << 20);
+        let capacity = compare_plane_bytes(Some("1024"));
+        assert_eq!(capacity, 2 << 20);
+        assert!(compare_source(capacity).starts_with("#define CHECK_BASE 2097152u"));
+        let room = (capacity / 4) as u32;
+        let mut at = room / 2;
+        assert!(!compare_low(u64::from(at) * 4, capacity));
+        let ranges = [range(0, 0, room / 2, false)];
+        at = plan_apart(&ranges, at, room, true).end;
+        assert_eq!(at, room);
+        assert!(compare_low(u64::from(at) * 4, capacity));
+        let mut out = 2;
+        retire_compare_plan(&mut out, &mut at, true);
+        assert_eq!(at, room);
+        retire_compare_plan(&mut out, &mut at, true);
+        assert_eq!(at, 0);
+        assert!(!compare_low(u64::from(at) * 4, capacity));
+        assert_eq!(plan_apart(&ranges, at, room, true).end, room / 2);
+    }
+
+    #[test]
+    fn compare_plane_bytes_trims_and_clamps_values() {
+        use crate::host::compare_plane_bytes;
+        for setting in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("bad"),
+            Some("-512"),
+            Some("1024kb"),
+            Some("0"),
+            Some("511"),
+            Some("512"),
+            Some(" 512 \r\n"),
+        ] {
+            assert_eq!(compare_plane_bytes(setting), 1 << 20, "setting {setting:?}");
+        }
+        assert_eq!(compare_plane_bytes(Some("1024 ")), 2 << 20);
+        assert_eq!(compare_plane_bytes(Some(" 1024")), 2 << 20);
+        assert_eq!(compare_plane_bytes(Some("\t2048\r\n")), 4 << 20);
+        assert_eq!(compare_plane_bytes(Some("8192")), 16 << 20);
+        assert_eq!(compare_plane_bytes(Some(" 8193 ")), 16 << 20);
+        assert_eq!(compare_plane_bytes(Some("9000")), 16 << 20);
+    }
+
+    #[test]
+    fn compare_buffer_allocation_falls_back_to_default_plane_size() {
+        use crate::host::{allocate_compare_buffer, compare_source};
+
+        let mut seen = Vec::new();
+        let got = allocate_compare_buffer(2 << 20, |size| {
+            seen.push(size);
+            Some(size)
+        });
+        assert_eq!(got, Some((2 << 20, 4 << 20)));
+        assert_eq!(seen, [4 << 20]);
+
+        let mut seen = Vec::new();
+        let got = allocate_compare_buffer(2 << 20, |size| {
+            seen.push(size);
+            (size <= (2 << 20)).then_some(size)
+        });
+        assert_eq!(got, Some((1 << 20, 2 << 20)));
+        assert_eq!(seen, [4 << 20, 2 << 20]);
+        assert!(!compare_source(got.unwrap().0).starts_with("#define CHECK_BASE"));
+
+        let mut seen = Vec::new();
+        let got: Option<(u64, u64)> = allocate_compare_buffer(4 << 20, |size| {
+            seen.push(size);
+            None
+        });
+        assert_eq!(got, None);
+        assert_eq!(seen, [8 << 20, 2 << 20]);
+
+        let mut seen = Vec::new();
+        let got: Option<(u64, u64)> = allocate_compare_buffer(1 << 20, |size| {
+            seen.push(size);
+            None
+        });
+        assert_eq!(got, None);
+        assert_eq!(seen, [2 << 20]);
+    }
+
     /// Random plans: every property of `check`, and no piece of a compared
     /// range left out.
     #[test]
@@ -742,7 +832,7 @@ mod tests {
         let last = victory_shader::emit::MARK_SINK + victory_shader::emit::MARK_SINK_DWORDS - 1;
         assert_eq!(last, victory_shader::emit::MARK_BUFFER_DWORDS - 1);
         assert!(source.contains(&format!("min(mark_base + piece, {last}u)")));
-        assert!(source.contains(&format!("differs.Store({}u + out_at", STATES_AT * 4)));
+        assert!(source.contains(&format!("#define CHECK_BASE {}u", STATES_AT * 4)));
         assert!(source.contains("num32BitConstants=8") && source.contains("UAV(u2)"));
         assert_eq!((KIND_HONOURED, SKIP, COUNT), (1, 2, 4));
     }
@@ -803,13 +893,14 @@ mod tests {
     #[test]
     fn runs_not_told_to_count_are_not_read() {
         use crate::write_marks::*;
-        let mut results = vec![0u32; STATES_AT + 64];
+        let states_at = (crate::host::compare_plane_bytes(Some("1024")) / 4) as usize;
+        let mut results = vec![0u32; states_at + 64];
         // An earlier plan's words at dwords 40-41: honoured missed.
-        results[STATES_AT + 40] = 13;
-        results[STATES_AT + 41] = 13;
+        results[states_at + 40] = 13;
+        results[states_at + 41] = 13;
         // This plan's copy with marks at dwords 10-11.
-        results[STATES_AT + 10] = 9;
-        results[STATES_AT + 11] = 3;
+        results[states_at + 10] = 9;
+        results[states_at + 11] = 3;
         let run = |told, at| CountedRun {
             told,
             mode: 2,
@@ -821,8 +912,8 @@ mod tests {
         let mut missed = [0u32; MISSED];
         // SAFETY: inside `results`.
         unsafe {
-            count_run(&mut missed, &run(false, 40), results.as_ptr());
-            count_run(&mut missed, &run(true, 10), results.as_ptr());
+            count_run(&mut missed, &run(false, 40), results.as_ptr(), states_at);
+            count_run(&mut missed, &run(true, 10), results.as_ptr(), states_at);
         }
         assert_eq!(missed[MISSED_HONOURED], 0);
         assert_eq!((missed[MISSED_SKIPPABLE], missed[MISSED_MARKED_EQUAL]), (1, 1));

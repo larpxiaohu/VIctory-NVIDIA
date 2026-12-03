@@ -629,6 +629,8 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    #[cfg(windows)]
+    if crate::cpu_counts::enabled() { crate::cpu_counts::wall::arrival(); }
     if lists.is_null() {
         return;
     }
@@ -1022,6 +1024,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    let _returned = crate::cpu_counts::enabled().then(|| crate::cpu_counts::wall::TitleReturn(frame));
     crate::frame_trace::mark("title.numbered", frame, 0);
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1053,6 +1057,7 @@ extern "system" fn present(
                 misses,
                 reader_indexes = victory_shader::emit::reader_indexes(),
                 live_set_walks = victory_shader::ir::live_set_walks(),
+                meshlet_dispatch_calls = crate::draw::MESHLET_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed),
                 irradiance_promotions = victory_shader::emit::irradiance_promotions(),
                 "shaders from the cache and translated so far"
             );

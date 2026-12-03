@@ -337,6 +337,7 @@ struct Inner {
     translated: u64,
     /// Threads waiting in [`Recording::caught_up`].
     waiters: u32,
+    timing: Option<Box<crate::cpu_counts::Recording>>,
 }
 
 impl Recording {
@@ -367,22 +368,34 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    pub(crate) fn report_workers(&self) {
+        if let Some(record) = held(&self.inner).timing.take() {
+            crate::cpu_counts::submitted(*record);
+        }
+    }
+
     /// Translates what there is.
-    fn run(&self) {
+    fn run(&self, worker: usize) {
+        let measured = crate::cpu_counts::enabled();
         loop {
-            let (chunk, back) = {
+            let (chunk, back, start) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
                 };
+                let start = measured.then(std::time::Instant::now);
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, start)
             };
-            let closed = self.translate_on(back, &chunk);
-            self.translated(chunk, closed, true);
+            let (closed, draws) = if measured {
+                self.translate_on::<true>(back, &chunk)
+            } else {
+                self.translate_on::<false>(back, &chunk)
+            };
+            self.translated(chunk, closed, true, start.map(|t| (t, worker, draws)));
         }
     }
 
@@ -407,25 +420,37 @@ impl Recording {
             }
             inner.back as This
         };
-        let closed = self.translate_on(back, &words);
-        self.translated(words, closed, false);
+        let closed = self.translate_on::<false>(back, &words).0;
+        self.translated(words, closed, false, None);
     }
 
     /// [`translate`] of a stream, counted; whether it closed the list.
-    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+    fn translate_on<const COUNT: bool>(&self, back: This, stream: &[u64]) -> (bool, u64) {
         let began = std::time::Instant::now();
         #[cfg(not(test))]
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        let (calls, closed, draws) = translate::<COUNT>(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
+        #[cfg(test)]
+        let draws = 0;
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        closed
+        (closed, draws)
     }
 
     /// A stream is translated (`handed`: one that was handed over).
-    fn translated(&self, chunk: Vec<u64>, closed: bool, handed: bool) {
+    fn translated(&self, chunk: Vec<u64>, closed: bool, handed: bool, timing: Option<(std::time::Instant, usize, u64)>) {
         let mut inner = held(&self.inner);
+        if let Some((start, slot, draws)) = timing {
+            let end = std::time::Instant::now();
+            let record = inner.timing.get_or_insert_with(Default::default);
+            let first_chunk = record.span.is_none();
+            record.extend(start, end);
+            let worker = record.worker(slot);
+            worker.busy += (end - start).as_nanos() as u64;
+            worker.draws += draws;
+            worker.lists += u64::from(first_chunk);
+        }
         inner.kept.push(chunk);
         if handed {
             inner.translated += 1;
@@ -520,6 +545,7 @@ fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
+            if crate::cpu_counts::enabled() { crate::cpu_counts::WORKERS.add(1); }
             crate::host::long_frames::list_worker();
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
@@ -533,7 +559,7 @@ fn start() {
                         }
                     }
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(i))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -925,8 +951,9 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+fn translate<const COUNT: bool>(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
+    let mut draws = 0;
     let mut skip = left();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
@@ -955,6 +982,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        if COUNT && (op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 || op == Plain::EXECUTE_INDIRECT as u64) {
+            draws += 1;
         }
         if run_plain(op, list, w) {
             continue;
@@ -1036,7 +1066,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
-    (calls, closed)
+    (calls, closed, draws)
 }
 
 /// The table of a list whose calls are written down: that of the others with
@@ -1190,7 +1220,7 @@ mod tests {
                     match next {
                         Some(r) => {
                             std::thread::sleep(std::time::Duration::from_millis(20));
-                            r.run();
+                            r.run(0);
                         }
                         None if stop.load(Acquire) => break,
                         None => {}
@@ -1342,13 +1372,13 @@ mod tests {
         f.put(Plain::TOPOLOGY as u64, &[4]);
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        let (calls, closed) = super::translate(std::ptr::null(), &s, || true);
+        let (calls, closed, _) = super::translate::<false>(std::ptr::null(), &s, || true);
         assert_eq!((calls, closed), (3, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
         // Not let go of, but without a host list behind it: dropped unrun.
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false));
+        assert_eq!(super::translate::<false>(std::ptr::null(), &s, || false), (1, false, 0));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         // One queued but untranslated closure, and one in the front's tail.
         let queued = Box::into_raw(Box::new(make()));

@@ -130,7 +130,20 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    build_with_bases(code, wave64, vgprs, &[])
+}
+
+pub(crate) fn build_with_bases(
+    code: &[u8], wave64: bool, vgprs: u16, bases: &[(usize, (u16, u16))],
+) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    if !bases.is_empty() {
+        for inst in &mut list {
+            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
+                inst.vgpr_base = bases[k].1;
+            }
+        }
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -1514,6 +1527,13 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .ok()
         .flatten()
         .map_or_else(Vec::new, |e| e.0)
+}
+
+/// The registers a decoded machine instruction reads and writes, one per
+/// dword (`None`: the IR drops it, or cannot express it).
+pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<(Vec<Reg>, Vec<Reg>)> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
 }
 
 /// Registers an instruction reads and writes, one per dword, or `None` if

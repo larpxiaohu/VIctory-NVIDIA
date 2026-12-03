@@ -436,6 +436,12 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        Self::build(shaders, g, None)
+    }
+
+    pub(super) fn build(
+        shaders: &[Arc<Shader>], g: Option<&GraphicsState>, mut oom: Option<&mut Option<bool>>,
+    ) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -501,6 +507,15 @@ impl HostPipeline {
             crate::write_marks::INCOMPLETE_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let host = host()?;
+        let retry_enabled = oom.is_some();
+        let mut classify = |error: &windows::core::Error| {
+            if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+                && let Some(result) = oom.as_deref_mut()
+            {
+                // SAFETY: read-only query on the device used by this build.
+                *result = Some(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            }
+        };
 
         let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
@@ -632,6 +647,7 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
+                classify(&e);
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
                 return None;
             }
@@ -675,6 +691,7 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    classify(&e);
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
                     return None;
@@ -729,6 +746,7 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
+                    classify(&e);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
                     return None;
@@ -825,7 +843,9 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() {
+        if rect_gs.is_some() && made.as_ref().is_err_and(|e| {
+            !retry_enabled || e.code() != windows::Win32::Foundation::E_OUTOFMEMORY
+        }) {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
@@ -836,6 +856,7 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                classify(&e);
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
                 return None;

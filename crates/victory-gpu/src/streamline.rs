@@ -2149,6 +2149,7 @@ unsafe impl Send for Presenting {}
 /// The present's own latency marker, where [`present_begins`] was asked to
 /// leave it to the thread that calls the present.
 pub(crate) fn present_start(presenting: &Option<Presenting>) {
+    let _wall = crate::cpu_counts::wall::span("Streamline");
     let Some(Presenting { token, .. }) = presenting else {
         return;
     };
@@ -2177,6 +2178,7 @@ pub(crate) fn present_begins(
     video: bool,
     list: Option<&ID3D12GraphicsCommandList>,
 ) -> Option<Presenting> {
+    let _wall = crate::cpu_counts::wall::span("Streamline");
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
@@ -2697,6 +2699,7 @@ fn newer_scene<'a, N>(latest: Option<&'a N>, id: impl Fn(&N) -> u64, presented: 
 /// When the present call of a frame [`present_begins`] began begins: `None`
 /// without frame generation (nothing is timed then).
 pub(crate) fn present_called(presenting: &Option<Presenting>) -> Option<std::time::Instant> {
+    let _wall = crate::cpu_counts::wall::span("Streamline");
     crate::host::last_file::presenting(true);
     if presenting.is_some() {
         untagged::present_in(true);
@@ -2706,6 +2709,7 @@ pub(crate) fn present_called(presenting: &Option<Presenting>) -> Option<std::tim
 
 /// The present call that began at `called` returned.
 pub(crate) fn present_returned(called: Option<std::time::Instant>) {
+    let _wall = crate::cpu_counts::wall::span("Streamline");
     crate::host::last_file::presenting(false);
     if let Some(called) = called {
         untagged::present_in(false);
@@ -2850,6 +2854,7 @@ fn foreground_is_ours() -> bool {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
+    let _wall = crate::cpu_counts::wall::span("Streamline");
     let Some(Presenting { token, frame, path }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };

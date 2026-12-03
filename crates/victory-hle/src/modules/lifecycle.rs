@@ -845,8 +845,14 @@ extern "system" fn window_proc(
     // Refresh capture on the window thread when F1 or a live file edit changes mouse look.
     const FOX_CAPTURE_TIMER: usize = 0x464F584D;
     if victory_gpu::foxhound::enabled() {
+        if matches!(message, wm::WM_KILLFOCUS | wm::WM_NCDESTROY) && victory_gpu::foxhound::modes_enabled() {
+            victory_gpu::foxhound::rearm();
+        }
         match message {
             wm::WM_INPUT => raw_mouse(lparam),
+            wm::WM_MOUSEWHEEL if victory_gpu::foxhound::modes_enabled() => {
+                super::gameinput::fox_input::wheel((wparam >> 16) as i16);
+            }
             wm::WM_ACTIVATE if wparam & 0xffff != 0 => {
                 mouse_input(hwnd);
                 unsafe { wm::SetTimer(hwnd, FOX_CAPTURE_TIMER, 250, None); }

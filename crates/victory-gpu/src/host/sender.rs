@@ -372,8 +372,14 @@ pub(super) fn publish(handoff: Box<Handoff>) {
         );
     });
     SEND_STATS[PUBLISHED].fetch_add(1, Ordering::Relaxed);
+    let fence = handoff.fence;
     match SENDS.publish(handoff) {
-        Ok(unsent) => SEND_STATS[DEEPEST].fetch_max(unsent, Ordering::Relaxed),
+        Ok(unsent) => {
+            if crate::frame_trace::detailed() {
+                crate::frame_trace::mark("send.enqueue", fence, unsent);
+            }
+            SEND_STATS[DEEPEST].fetch_max(unsent, Ordering::Relaxed)
+        }
         Err(stuck) => sender_stuck(stuck),
     };
 }
@@ -395,6 +401,7 @@ fn wait_all_sent() {
     if SENDS.unsent() == 0 {
         return;
     }
+    let _wall = crate::cpu_counts::wall::span("sender sent");
     let _waiting = crate::timeline::span("waiting for published submissions to be sent");
     match SENDS.wait_sent(sends_patience(), card_moving, sender_slow) {
         Ok(waited) => SEND_STATS[WAITED_SENT].fetch_add(waited.as_micros() as u64, Ordering::Relaxed),
@@ -409,9 +416,16 @@ pub(super) fn wait_room() -> Duration {
     if SENDS.unsent() < sends_most() {
         return Duration::ZERO;
     }
+    let _wall = crate::cpu_counts::wall::span("sender room");
+    if crate::frame_trace::detailed() {
+        crate::frame_trace::mark("room.full", 0, 0);
+    }
     let _waiting = crate::timeline::span("waiting for room among published submissions");
     match SENDS.wait_room(sends_most(), sends_patience(), card_moving, sender_slow) {
         Ok(waited) => {
+            if crate::frame_trace::detailed() {
+                crate::frame_trace::mark("room.ready", 0, 0);
+            }
             SEND_STATS[WAITED_ROOM].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
             waited
         }
@@ -436,8 +450,12 @@ fn sender() {
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         loop {
             let handoff = sends.take();
+            let fence = handoff.fence;
             host.send_published(*handoff);
             sends.sent();
+            if crate::frame_trace::detailed() {
+                crate::frame_trace::mark("send.end", fence, 0);
+            }
         }
     }));
     if ended.is_err() {
@@ -459,6 +477,7 @@ fn sender_wait(done: impl Fn(&Line) -> bool) {
     if done(&line) {
         return;
     }
+    let _wall = crate::cpu_counts::wall::span("sender drain");
     let _waiting = crate::timeline::span("waiting for landings: lists in the air");
     let waiting = std::time::Instant::now();
     let mut said = false;
@@ -507,7 +526,9 @@ impl Host {
         }
         wait_all_sent();
         if flown && self.card_results_low() {
+            let began = std::time::Instant::now();
             self.settle(submitted, WHY_MOST);
+            super::compare_waited(began.elapsed());
         }
         take.and_then(|take| self.card_record(take, None, flown))
     }
@@ -516,6 +537,23 @@ impl Host {
     /// ([`split_send`]), without the submission lock.
     fn send_published(&self, mut h: Handoff) {
         let began = std::time::Instant::now();
+        let detailed = crate::frame_trace::detailed();
+        let fence = h.fence;
+        let trace = |event, value| {
+            if detailed {
+                crate::frame_trace::mark(event, fence, value);
+            }
+        };
+        if detailed {
+            #[cfg(feature = "diagnostics")]
+            let kind = if h.compute { "send.compute" } else { "send.direct" };
+            #[cfg(not(feature = "diagnostics"))]
+            let kind = "send.job";
+            trace(kind, h.lists.len() as u64);
+            let bytes = h.take.as_ref().map_or(0, |take| take.dirty.iter()
+                .flat_map(|(_, ranges)| ranges).map(|&(a, b)| (b - a) as u64).sum());
+            trace("send.dirty", bytes);
+        }
         let split = Split::begin_sending();
         let mut stage = crate::timeline::span("sending: copies in the card's memory");
         // The compare's results start from the beginning only when no plan
@@ -529,12 +567,18 @@ impl Host {
         // switched on) was on the queue before the lock was let go, which is
         // before this one was published. Those hold plans too: left out,
         // their plans stayed out and the results never started again.
+        trace("send.results", 0);
         if h.flown && self.card_results_low() {
             let waiting = std::time::Instant::now();
+            trace("send.land", 0);
             sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence)));
-            SEND_STATS[SENDER_WAITED].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let elapsed = waiting.elapsed();
+            super::compare_waited(elapsed);
+            SEND_STATS[SENDER_WAITED].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
         }
+        trace("send.record", 0);
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        trace("send.held", 0);
         let check_list = card.as_ref().and_then(|c| c.check.clone());
         let mut held = super::last_file::held(0, h.firsts.len(), card.as_ref());
         if let Some(check) = check_list.clone() {
@@ -542,6 +586,7 @@ impl Host {
         }
         // The plan goes with its flight before the card can reach it.
         if let Some(card) = card {
+            trace("send.line", 0);
             let mut line = line();
             match line.line.iter_mut().find_map(|l| match l {
                 Late::Run(f) if f.number == h.number => Some(f),
@@ -553,11 +598,11 @@ impl Host {
         }
         split.part(4);
         stage.next("sending: waiting for the heaps' records");
+        trace("send.heaps", 0);
         let heaps_began = std::time::Instant::now();
         // As [`sender_wait`]: the wait has no end of its own (whoever waits
         // for this thread ends the run, [`sender_stuck`], or the thread
         // that lands flights does), and a long one is named in the log.
-        let fence = h.fence;
         h.heaps.wait_saying(Duration::from_secs(10), || {
             tracing::warn!(
                 fence,
@@ -571,7 +616,9 @@ impl Host {
         }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
+        trace("send.slots", 0);
         crate::descriptor::make_waiting();
+        trace("send.prepare", 0);
         split.part(15);
         stage.next("sending: the lists");
         // When it runs on the card, for the timeline.
@@ -598,22 +645,28 @@ impl Host {
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
+                trace("send.execute", (to - from) as u64);
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
                 from = to;
             }
+            trace("send.signal", 0);
             self.queue.Signal(&self.fence, h.fence)
         };
+        trace("send.journal", 0);
         if signalled.is_ok() {
             held.lists = h.lists.len();
             super::last_file::sent(super::last_file::Queue::Direct, super::last_file::Fence::Host, &self.fence, h.fence, held);
         }
+        trace("send.awake", 0);
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp, h.compute);
+        trace("send.clock", 0);
         self.card_sent();
         if let Err(e) = signalled {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
+        trace("send.release", 0);
         split.part(5);
         SEND_STATS[SENT].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[SENDER_WORKED].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);

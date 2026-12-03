@@ -2267,6 +2267,14 @@ fn twinned(view: &View) -> bool {
     matches!(view, View::Constant(..)) || view_elements(view).is_some()
 }
 
+pub(super) fn twin_clear() -> bool {
+    crate::asked_for!("VICTORY_TWIN_CLEAR")
+}
+
+// Unwritten listed twins copied and copies prevented, per log interval.
+pub(super) static LIST_TWIN_COPIES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether views off their copy's elements get a copy of their own bytes. On by
 /// default; `VICTORY_VIEW_BYTES=0` leaves them null, as before.
 fn view_bytes() -> bool {
@@ -4451,7 +4459,8 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let mut twin_written = false;
+        let kept = make_twinned_recorded(view, self.at(index), self.twin(index), &mut twin_written);
         let entries = made_entries();
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
@@ -4459,7 +4468,7 @@ impl HostHeap {
             None
         };
         self.put(index, entries[0]);
-        self.twin_made(index, kept.is_some() && twinned(view), entries[1]);
+        self.twin_made(index, kept.is_some() && twinned(view) && (twin_written || !twin_clear()), entries[1]);
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep(index, kept.flatten().or(stand_in));
     }
@@ -4469,7 +4478,14 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    pub(crate) fn make_listed(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        batch: Option<&mut TableBatch>,
+        counts: &mut crate::cpu_counts::Table,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -4483,21 +4499,8 @@ impl HostHeap {
                 views.recording = recording;
                 views.made.clear();
             }
-            let twins = self.twins.get(index as usize).is_some();
-            let emit = |made: &ListView, views: &ListViews| -> Listed {
-                self.copy_from(index, views.slot(made.at), made.entry);
-                if made.twin && twins {
-                    self.copy_from(self.raw + index, views.slot(made.at + 1), made.twin_entry);
-                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    self.clear_twin(index);
-                }
-                self.write_stride(index, made.stride_word);
-                self.keep_ref(index, made.kept.as_ref());
-                made.listed
-            };
             if let Some(made) = views.made.get(&words) {
-                return Some(emit(made, views));
+                return Some(self.emit_listed(index, made, views, twin_clear(), batch, counts));
             }
             let (view, _refs) = view_held_at(words[1], words[2])?;
             let at = 2 * views.made.len() as u32;
@@ -4506,7 +4509,10 @@ impl HostHeap {
                 return None;
             }
             let twin = twinned(&view);
-            let kept = views.with_slots(at, || make_twinned(&view, views.slot(at), Some(views.slot(at + 1))))?;
+            let mut twin_written = false;
+            let kept = views.with_slots(at, || {
+                make_twinned_recorded(&view, views.slot(at), Some(views.slot(at + 1)), &mut twin_written)
+            })?;
             // The mark entries of the two descriptors just made there (the
             // twin's moved and raw: its own).
             let [mark, twin_mark] = made_entries();
@@ -4517,16 +4523,49 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, kept, listed, entry: mark, twin_entry: twin_mark };
-            let result = emit(&entry, views);
+            let entry = ListView { view, at, twin, twin_written, stride_word, kept, listed, entry: mark, twin_entry: twin_mark };
+            let result = self.emit_listed(index, &entry, views, twin_clear(), batch, counts);
             views.made.insert(words, entry);
             Some(result)
         })
     }
 
+    fn emit_listed(&self, index: u32, made: &ListView, views: &ListViews, clear: bool,
+        batch: Option<&mut TableBatch>, counts: &mut crate::cpu_counts::Table,
+    ) -> Listed {
+        let twins = self.twins.get(index as usize).is_some();
+        // Without a hold or an initialized expected twin, copy the entry immediately.
+        let mut copies = batch.filter(|_| made.kept.is_some() && (!made.twin || made.twin_written));
+        self.copy_from(index, views.slot(made.at), made.entry, copies.as_deref_mut(), counts);
+        let missing = twins && made.twin && !made.twin_written;
+        let prevent = missing && clear;
+        if missing && (clear || crate::cpu_counts::enabled()) {
+            LIST_TWIN_COPIES[usize::from(prevent)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if made.twin && twins && !prevent {
+            if missing && crate::cpu_counts::enabled() {
+                counts.unwritten_twins += 1;
+            }
+            self.copy_from(self.raw + index, views.slot(made.at + 1), made.twin_entry, copies, counts);
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.clear_twin(index);
+        }
+        self.write_stride(index, made.stride_word);
+        self.keep_ref(index, made.kept.as_ref());
+        made.listed
+    }
+
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
-    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE, entry: [u32; 2]) {
+    fn copy_from(
+        &self,
+        to: u32,
+        from: D3D12_CPU_DESCRIPTOR_HANDLE,
+        entry: [u32; 2],
+        batch: Option<&mut TableBatch>,
+        counts: &mut crate::cpu_counts::Table,
+    ) {
         if let Some(table) = &self.mark_views {
             table.write(to, entry);
         }
@@ -4534,9 +4573,20 @@ impl HostHeap {
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some(batch) = batch {
+            batch.destinations.push(self.cpu(to));
+            batch.sources.push(from);
+            return;
+        }
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
+        let start = crate::cpu_counts::enabled().then(std::time::Instant::now);
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        if let Some(start) = start {
+            counts.ns += start.elapsed().as_nanos() as u64;
+            counts.calls += 1;
+            counts.singles += 1;
+        }
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -5109,10 +5159,11 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            let mut twin_written = false;
             let (kept, entries) = if later {
                 (None, [victory_shader::emit::MARK_SINK_ENTRY; 2])
             } else {
-                (make_twinned(&view, self.at(index), self.twin(index)), made_entries())
+                (make_twinned_recorded(&view, self.at(index), self.twin(index), &mut twin_written), made_entries())
             };
             let stand_in = if kept.is_none() && !self.sampler {
                 neutral_for(&view, self.at(index))
@@ -5122,7 +5173,7 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index, entries[0]);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view), entries[1]);
+            self.twin_made(index, kept.is_some() && twinned(&view) && (twin_written || !twin_clear()), entries[1]);
             self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -6101,6 +6152,15 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    make_twinned_recorded(view, at, twin, &mut false)
+}
+
+fn make_twinned_recorded(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    twin_written: &mut bool,
+) -> Option<Kept> {
     MADE_ENTRIES.set([victory_shader::emit::MARK_SINK_ENTRY; 2]);
     let host = host()?;
     let device = &host.device;
@@ -6132,6 +6192,7 @@ fn make_twinned(
                 device.CreateConstantBufferView(Some(&desc), at);
                 if let Some(twin) = twin {
                     device.CreateConstantBufferView(Some(&desc), twin);
+                    *twin_written = true;
                 }
             }
             Some(Some(shadow.buffer.clone()))
@@ -6217,7 +6278,7 @@ fn make_twinned(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin).inspect(|_| *twin_written = twin.is_some())
             } else {
                 None
             }
@@ -6227,7 +6288,7 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin).inspect(|_| *twin_written = twin.is_some())
                     }
                     _ => None,
                 };
@@ -6340,9 +6401,9 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin).inspect(|_| *twin_written = twin.is_some())
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin).inspect(|_| *twin_written = twin.is_some())
             }
         }
     }
@@ -7505,6 +7566,58 @@ mod tests {
                 assert!(!buffer_view_ok(format, 0, 0, 0, false, 4096, uav));
             }
         }
+    }
+
+    #[test]
+    fn listed_texture_reuse_clears_only_an_unwritten_twin() {
+        let Some(_) = host() else { return };
+        let mut heap = HostHeap::new_with(false, 4, Some(4095), Some(128)).unwrap();
+        heap.raw = 2048;
+        heap.twins = (0..128).map(|_| false.into()).collect();
+        let mut views = ListViews::new().unwrap();
+        let index = heap.dynamic(1).unwrap();
+        let memory = vec![0u64; 2048];
+        let addr = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let words = [42, 1, 5768, 0, 0, 0, 32, 0, 0, 0];
+        let buffer = |views: &ListViews| {
+            buffer_srv(addr, 4096, srv_desc(&words), views.slot(0), Some(views.slot(1))).unwrap()
+        };
+        let entry = |kept, twin_written| {
+            let view = View::Shader(0, Some(words));
+            ListView {
+                twin: twinned(&view), view, at: 0, twin_written, stride_word: 0, kept,
+                listed: Listed { kind: None, texture: false, ready: (0, 0, false), tabled: None },
+                entry: victory_shader::emit::MARK_SINK_ENTRY,
+                twin_entry: victory_shader::emit::MARK_SINK_ENTRY,
+            }
+        };
+        let key = [0; 3];
+        let original = buffer(&views);
+        views.made.insert(key, entry(original.clone(), true));
+        heap.emit_listed(index, &views.made[&key], &views, true, None, &mut Default::default());
+        views.made.clear();
+        // Model the texture producer's result with a valid primary and keep
+        // the original backing alive throughout both policy checks.
+        let texture = View::Shader(0, Some([98, 4, 5768, 0, 0, 1, 0, 1, 0, 0]));
+        let kept = neutral_for(&texture, views.slot(0)).unwrap();
+        views.made.insert(key, entry(Some(kept), false));
+        let shown = || heap.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let counts_now = || LIST_TWIN_COPIES.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+        let before = counts_now();
+        heap.emit_listed(index, &views.made[&key], &views, false, None, &mut Default::default());
+        assert!(shown());
+        if !crate::cpu_counts::enabled() {
+            assert_eq!(counts_now(), before);
+        }
+        let before_clear = counts_now();
+        heap.emit_listed(index, &views.made[&key], &views, true, None, &mut Default::default());
+        assert!(!shown());
+        assert_eq!(counts_now(), [before_clear[0], before_clear[1] + 1]);
+        let restored = buffer(&views);
+        views.made.insert(key, entry(restored, true));
+        heap.emit_listed(index, &views.made[&key], &views, true, None, &mut Default::default());
+        assert!(shown());
+        drop(original);
     }
 
     /// The raw twin of a view shows the same bytes: typed and structured ones
@@ -8993,6 +9106,101 @@ mod tests {
     }
 
     #[test]
+    fn batched_listed_tables_match_immediate_copies_on_the_card() {
+        use crate::indirect::tests::WarpHarness;
+        use windows::core::s;
+
+        if host().is_none() {
+            eprintln!("no host device for descriptor readback");
+            return;
+        }
+        let mut heap = HostHeap::new_with(false, 4, Some(4095), Some(128)).unwrap();
+        // Reserve a small twin region for the fixture even on portable heaps.
+        heap.raw = 2048;
+        heap.twins = (0..128).map(|_| false.into()).collect();
+        let mut h = WarpHarness::on(false).expect("hardware descriptor fixture");
+        let shader = r#"
+            Buffer<uint> primary : register(t0);
+            ByteAddressBuffer twin : register(t1);
+            RWByteAddressBuffer result : register(u0);
+            [RootSignature("DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), UAV(u0)")]
+            [numthreads(1,1,1)] void main() {
+                uint elements, bytes;
+                primary.GetDimensions(elements);
+                twin.GetDimensions(bytes);
+                result.Store2(0, uint2(elements, bytes));
+            }
+        "#;
+        let code = crate::host::compile(shader, s!("main"), s!("cs_5_1")).unwrap();
+        let memory = vec![0u64; 2048];
+        let address = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let mut counts = crate::cpu_counts::Table::default();
+        let mut batch = TableBatch::default();
+        // SAFETY: on the host adapter, live descriptors and buffers through
+        // submit_and_wait. Read the shader's output only after its fence.
+        unsafe {
+            assert_eq!(h.device.GetAdapterLuid().LowPart, host().unwrap().device.GetAdapterLuid().LowPart);
+            let root: ID3D12RootSignature = h.device.CreateRootSignature(0, &code).unwrap();
+            let mut pipeline = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = h.device.CreateComputePipelineState(&pipeline).unwrap();
+            std::mem::ManuallyDrop::drop(&mut pipeline.pRootSignature);
+            let output = h.default_uav(4096);
+            let readback = host().unwrap().read_back_buffer(4096).unwrap();
+            let gpu = output.GetGPUVirtualAddress();
+            for n in [1u32, 2, 17] {
+                let first = heap.dynamic(n * 2).unwrap();
+                for k in 0..n {
+                    let resource = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+                    let mut desc = [0u32; 16];
+                    desc[..7].copy_from_slice(&[42, 1, 5768, 0, 0, 0, 4 * (k + 1)]);
+                    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+                    let mut record = [0u32; 8];
+                    crate::descriptor::record(record.as_mut_ptr() as u64, View::Placed(false, resource, desc));
+                    let words = [record[0], record[1], record[2]];
+                    heap.make_listed(9821, words, first + k, None, &mut counts).unwrap();
+                    heap.make_listed(9821, words, first + n + k, Some(&mut batch), &mut counts).unwrap();
+                    let old_slot = heap.dynamic(1).unwrap();
+                    heap.make_listed(9821, words, old_slot, None, &mut counts).unwrap();
+                    heap.release(heap.id(), old_slot, 1, true);
+                    assert!(heap.kept_in(old_slot).is_none());
+                    assert!(heap.twins[(first + k) as usize].load(std::sync::atomic::Ordering::Relaxed));
+                }
+                assert_eq!(batch.sources.len(), 2 * n as usize);
+                batch.flush(&mut counts);
+                h.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                h.list.SetComputeRootSignature(&root);
+                h.list.SetPipelineState(&pso);
+                for k in 0..2 * n {
+                    h.list.SetComputeRootDescriptorTable(0, heap.gpu_handle(first + k));
+                    h.list.SetComputeRootDescriptorTable(1, heap.gpu_handle(heap.raw + first + k));
+                    h.list.SetComputeRootUnorderedAccessView(2, gpu + u64::from(k) * 8);
+                    h.list.Dispatch(1, 1, 1);
+                }
+                h.list.ResourceBarrier(&[crate::host::transition(
+                    &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                h.list.CopyBufferRegion(&readback, 0, &output, 0, u64::from(n) * 16);
+                h.list.ResourceBarrier(&[crate::host::transition(
+                    &output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                h.submit_and_wait();
+                let mut mapped = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut mapped)).unwrap();
+                let got = std::slice::from_raw_parts(mapped.cast::<[u32; 2]>(), 2 * n as usize);
+                let expected: Vec<_> = (0..n).map(|k| [4 * (k + 1), 16 * (k + 1)]).collect();
+                assert_eq!(&got[..n as usize], expected);
+                assert_eq!(&got[n as usize..], expected);
+                readback.Unmap(0, None);
+                heap.release(heap.id(), first, 2 * n, true);
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_slots_populate_and_clear_stride_table() {
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -9049,11 +9257,11 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0, None, &mut Default::default()).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0 + 3, None, &mut Default::default()).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
     }
 
@@ -9135,7 +9343,7 @@ mod tests {
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u32s);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
         for at in [s0 + 2, s0 + 3] {
-            assert!(heap.make_listed(0x5678, rec, at).is_some());
+            assert!(heap.make_listed(0x5678, rec, at, None, &mut Default::default()).is_some());
             assert_eq!(table.read(at), main, "a list's view at {at}");
             assert_eq!(table.read(at)[1] >> 16, 4, "copied in from the list's views");
             if twins {
@@ -9681,11 +9889,50 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
+/// Matching single-descriptor ranges for one newly allocated table.
+#[derive(Default)]
+pub(crate) struct TableBatch {
+    sources: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    destinations: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+}
+
+impl TableBatch {
+    pub(crate) fn flush(&mut self, counts: &mut crate::cpu_counts::Table) {
+        let n = self.sources.len() as u32;
+        if n == 0 {
+            return;
+        }
+        let device = &host().expect("staged descriptors have a host device").device;
+        let start = crate::cpu_counts::enabled().then(std::time::Instant::now);
+        // SAFETY: sources are this recording's live private descriptors.
+        // Destinations are reserved until table retirement. Each range has one slot.
+        unsafe {
+            if n == 1 {
+                device.CopyDescriptorsSimple(1, self.destinations[0], self.sources[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            } else {
+                device.CopyDescriptors(
+                    n, self.destinations.as_ptr(), None,
+                    n, self.sources.as_ptr(), None,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+        if let Some(start) = start {
+            counts.ns += start.elapsed().as_nanos() as u64;
+            counts.calls += 1;
+            counts.batched += u64::from(n);
+        }
+        self.sources.clear();
+        self.destinations.clear();
+    }
+}
+
 struct ListView {
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
+    twin_written: bool,
     stride_word: u32,
     kept: Kept,
     /// Write marks: the mark entry of the view (`crate::write_marks::mark_entry`)

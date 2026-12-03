@@ -510,6 +510,7 @@ impl Drop for SyncedHeaps {
         let began = std::time::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
+            let _wall = crate::cpu_counts::wall::span("heap join");
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
         drop(rounds);
@@ -542,6 +543,7 @@ fn wait_round(rounds: &(std::sync::Mutex<(u64, u64)>, std::sync::Condvar), mine:
     let mut long = Some(long);
     let mut now = rounds.0.lock().unwrap_or_else(|e| e.into_inner());
     while now.1 < mine {
+        let _wall = crate::cpu_counts::wall::span("heap join");
         if long.is_none() {
             now = rounds.1.wait(now).unwrap_or_else(|e| e.into_inner());
             continue;
@@ -884,6 +886,11 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    if host::twin_clear() || crate::cpu_counts::enabled() {
+        let [copied, prevented] = host::LIST_TWIN_COPIES.each_ref()
+            .map(|v| v.swap(0, std::sync::atomic::Ordering::Relaxed));
+        tracing::info!(unwritten_twins = copied, prevented, "listed raw twin copies this interval");
+    }
     let [twins, unaligned, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let list_moved = host::LIST_TWINS_MOVED.swap(0, std::sync::atomic::Ordering::Relaxed);
     if twins > 0 || list_moved > 0 {

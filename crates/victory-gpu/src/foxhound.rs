@@ -5,13 +5,74 @@ use std::{
     sync::OnceLock,
 };
 
+pub mod options;
+pub mod profiles;
+
 fn selected(value: Option<&str>) -> bool {
     value == Some("foxhound")
 }
 
 pub fn enabled() -> bool {
     static MODE: OnceLock<bool> = OnceLock::new();
-    *MODE.get_or_init(|| selected(std::env::var("VICTORY_MNK").ok().as_deref()))
+    modes_enabled() || *MODE.get_or_init(|| selected(std::env::var("VICTORY_MNK").ok().as_deref()))
+}
+
+pub fn modes_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VICTORY_KBM_MODES").as_deref() == Ok("1"))
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Profile {
+    #[default]
+    OnFoot,
+    Driving,
+}
+
+// Low bit selects the layout. A manual selection locks it for the session.
+static PROFILE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+static CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn capturing() -> bool {
+    CAPTURE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static INPUT_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn input_epoch() -> u32 {
+    INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+pub fn rearm() {
+    INPUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+pub fn set_capture(value: bool) {
+    if CAPTURE.swap(value, std::sync::atomic::Ordering::Relaxed) != value {
+        rearm();
+    }
+}
+
+impl Profile {
+    pub fn current() -> Self {
+        if PROFILE.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0 {
+            Self::Driving
+        } else {
+            Self::OnFoot
+        }
+    }
+
+    pub fn select(self) {
+        PROFILE.store(
+            2 | (self == Self::Driving) as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn suggest(self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = PROFILE.fetch_update(Relaxed, Relaxed, |state| {
+            (state < 2).then_some((self == Self::Driving) as u8)
+        });
+    }
 }
 
 pub const FUNCTIONS: [(&str, [u8; 2]); 24] = [
@@ -44,6 +105,7 @@ pub const FUNCTIONS: [(&str, [u8; 2]); 24] = [
 #[derive(Clone, Debug, PartialEq)]
 pub struct Controls {
     pub keys: [[u8; 2]; 24],
+    pub layout: Option<std::sync::Arc<profiles::Layout>>,
     /// The mouse turns the camera (the right stick), and the cursor is
     /// hidden and kept in the window while the title is in front.
     pub mouse: bool,
@@ -69,6 +131,7 @@ pub struct Controls {
 impl Default for Controls {
     fn default() -> Self {
         Controls {
+            layout: None,
             keys: FUNCTIONS.map(|(_, keys)| keys),
             mouse: true,
             sensitivity: 1.0,
@@ -163,9 +226,37 @@ pub fn file() -> io::Result<PathBuf> {
             std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("victory/controls.txt"))
         })
         .ok_or_else(|| io::Error::other("no controls directory"))?;
+    if modes_enabled() {
+        return ensure_file(path.with_file_name("controller-mapper-v2.ini"), true);
+    }
+    ensure_file(path, false)
+}
+
+fn ensure_file(path: PathBuf, modes: bool) -> io::Result<PathBuf> {
     if !path.exists() {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        if modes {
+            use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+            static ATTEMPT: AtomicUsize = AtomicUsize::new(0);
+            let temp = path.with_extension(format!(
+                "{}.{}.tmp",
+                std::process::id(),
+                ATTEMPT.fetch_add(1, Relaxed)
+            ));
+            let mut file = std::fs::File::create_new(&temp)?;
+            let created = file.write_all(profiles::DEFAULTS.as_bytes()).and_then(|_| {
+                drop(file);
+                std::fs::hard_link(&temp, &path)
+            });
+            let _ = std::fs::remove_file(temp);
+            if let Err(e) = created
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e);
+            }
+            return Ok(path);
         }
         match std::fs::File::create_new(&path) {
             Ok(mut f) => f.write_all(Controls::default().text().as_bytes())?,
@@ -188,6 +279,33 @@ mod tests {
         assert_eq!(Controls::parse(&c.text()), c);
         assert!(!selected(None) && !selected(Some("1")) && selected(Some("foxhound")));
     }
+    #[test]
+    fn profile_defaults_persist_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("controls.txt");
+        std::fs::write(&legacy, "legacy").unwrap();
+        let path = ensure_file(legacy.with_file_name("controller-mapper-v2.ini"), true).unwrap();
+        let doc = std::fs::read_to_string(&path).unwrap();
+        let foot = Profile::OnFoot.parse(&doc).unwrap();
+        let mut ground = Profile::Driving.parse(&doc).unwrap();
+        assert_eq!(foot.keys[15], [1, 0]);
+        assert_eq!(ground.keys[15], [b'W', 0]);
+        ground.keys[15][0] = b'N';
+        let edited = profiles::edit(Profile::Driving, &doc, 30, &ground).unwrap();
+        std::fs::write(&path, &edited).unwrap();
+        ensure_file(path.clone(), true).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+        assert_eq!(Profile::Driving.parse(&edited).unwrap().keys[15], [b'N', 0]);
+        assert_eq!(Profile::OnFoot.parse(&edited).unwrap(), foot);
+        assert_eq!(std::fs::read_to_string(legacy).unwrap(), "legacy");
+        Profile::Driving.select();
+        assert_eq!(Profile::current(), Profile::Driving);
+        Profile::OnFoot.suggest();
+        assert_eq!(Profile::current(), Profile::Driving);
+        Profile::OnFoot.select();
+        assert_eq!(Profile::current(), Profile::OnFoot);
+    }
+
     #[test]
     fn response() {
         let c = Controls::default();

@@ -11,6 +11,14 @@ use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging as wm,
 };
 
+#[path = "seat.rs"]
+mod seat;
+
+fn auto_enabled() -> bool {
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    *AUTO.get_or_init(|| std::env::var("VICTORY_KBM_AUTO_MODE").as_deref() == Ok("1"))
+}
+
 static MOUSE_MOVED: [std::sync::atomic::AtomicI32; 2] =
     [const { std::sync::atomic::AtomicI32::new(0) }; 2];
 
@@ -28,6 +36,7 @@ fn controls() -> Controls {
         stamp: Option<std::time::SystemTime>,
         revision: u32,
         reads: u64,
+        profile: Option<fox::Profile>,
         controls: Controls,
     }
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -36,6 +45,13 @@ fn controls() -> Controls {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let revision = victory_gpu::MNK_BINDINGS_CHANGED.load(Relaxed);
+    let profile = fox::modes_enabled().then(fox::Profile::current);
+    if profile != cache.profile {
+        *cache = Cache {
+            profile,
+            ..Default::default()
+        };
+    }
     if revision != cache.revision
         || cache
             .checked
@@ -47,7 +63,17 @@ fn controls() -> Controls {
             if (cache.reads == 0 || revision != cache.revision || stamp != cache.stamp)
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
-                cache.controls = Controls::parse(&text);
+                cache.controls = if let Some(profile) = profile {
+                    if cache.reads > 0 {
+                        fox::set_capture(false);
+                    }
+                    profile.parse(&text).unwrap_or_else(|error| {
+                        tracing::warn!(%error, "KBM profile rejected");
+                        Controls::default()
+                    })
+                } else {
+                    Controls::parse(&text)
+                };
                 cache.stamp = stamp;
                 cache.revision = revision;
                 cache.reads += 1;
@@ -58,8 +84,22 @@ fn controls() -> Controls {
     cache.controls.clone()
 }
 
+static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub(crate) fn wheel(delta: i16) {
+    if fox::capturing() && !victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
+        WHEEL.fetch_add(i32::from(delta), Relaxed);
+    }
+}
+
 pub(crate) fn fox_capture() -> bool {
-    !victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) && controls().mouse
+    if fox::modes_enabled() && !fox::capturing() {
+        return false;
+    }
+    if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
+        return false;
+    }
+    let c = controls();
+    c.mouse && (!fox::modes_enabled() || c.layout.is_some())
 }
 
 fn fox_pad(c: &Controls, held: impl Fn(u8) -> bool, stick: (f32, f32)) -> PadState {
@@ -104,12 +144,26 @@ fn fox_pad(c: &Controls, held: impl Fn(u8) -> bool, stick: (f32, f32)) -> PadSta
     }
 }
 
+#[path = "profile_input.rs"]
+mod profile_input;
+use profile_input::ProfileInput;
+
 pub(super) fn sample(keys: &[KeyState]) -> PadState {
+    if fox::modes_enabled() && auto_enabled() {
+        static OBSERVER: OnceLock<Mutex<seat::Observer>> = OnceLock::new();
+        OBSERVER
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .poll();
+    }
     let c = controls();
     let [dx, dy] = MOUSE_MOVED.each_ref().map(|v| v.swap(0, Relaxed));
     #[derive(Default)]
     struct Motion {
         velocity: [f32; 2],
+        input: Option<ProfileInput>,
+        input_epoch: u32,
         last: Option<Instant>,
     }
     static MOTION: OnceLock<Mutex<Motion>> = OnceLock::new();
@@ -120,7 +174,13 @@ pub(super) fn sample(keys: &[KeyState]) -> PadState {
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
-    if pid != std::process::id() || victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
+    if pid != std::process::id()
+        || victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed)
+        || (fox::modes_enabled() && !fox::capturing())
+    {
+        if fox::modes_enabled() {
+            WHEEL.store(0, Relaxed);
+        }
         *m = Motion::default();
         return PadState::default();
     }
@@ -132,13 +192,54 @@ pub(super) fn sample(keys: &[KeyState]) -> PadState {
         .clamp(0.001, 0.1);
     let stick = if c.mouse {
         for (v, d) in m.velocity.iter_mut().zip([dx, dy]) {
-            *v += (d as f32 / dt - *v) * (dt / 0.025).min(1.);
+            let seconds = c.layout.as_ref().map_or(0.025, |l| {
+                if d == 0 {
+                    l.mouse_return / 1000.
+                } else {
+                    l.mouse_smooth / 1000.
+                }
+            });
+            *v += (d as f32 / dt - *v) * (dt / seconds.max(f32::EPSILON)).min(1.);
         }
-        fox::mouse_stick(m.velocity[0], m.velocity[1], &c)
+        if let Some(layout) = &c.layout {
+            let (x, y) = fox::mouse_stick(m.velocity[0], m.velocity[1] * layout.mouse_y_ratio, &c);
+            (x * layout.mouse_max, y * layout.mouse_max)
+        } else {
+            fox::mouse_stick(m.velocity[0], m.velocity[1], &c)
+        }
     } else {
         m.velocity = [0.; 2];
         (0., 0.)
     };
+    if fox::modes_enabled() {
+        let Some(layout) = &c.layout else {
+            return PadState::default();
+        };
+        let mut held = [false; 256];
+        for key in keys {
+            held[key.virtual_key as usize] = true;
+        }
+        for vk in [1, 2, 4, 5, 6] {
+            held[vk] = (unsafe { GetAsyncKeyState(vk as i32) }) < 0;
+        }
+        for vk in 0..3 {
+            held[0x10 + vk] = held[0xa0 + vk * 2] || held[0xa1 + vk * 2];
+        }
+        let profile = fox::Profile::current();
+        let epoch = fox::input_epoch();
+        if m.input_epoch != epoch || m.input.as_ref().is_none_or(|p| !p.matches(profile, layout)) {
+            m.input_epoch = epoch;
+            m.input = Some(ProfileInput::new(profile, layout.clone(), held, now));
+            m.velocity = [0.; 2];
+            WHEEL.store(0, Relaxed);
+            return PadState::default();
+        }
+        return m
+            .input
+            .as_mut()
+            .unwrap()
+            .sample(&held, stick, now, WHEEL.swap(0, Relaxed));
+    }
     sampled_pad(&c, keys, stick, |vk| {
         (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0
     })

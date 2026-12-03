@@ -165,6 +165,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: &[("", "OFF"), ("1", "ON"), ("foxhound", "FOXHOUND")], live: false },
+    Item { var: "VICTORY_KBM_MODES", label: "ON FOOT / DRIVING CONTROLS", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_KBM_AUTO_MODE", label: "AUTO ON FOOT / IN VEHICLE", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
@@ -188,6 +190,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_BAKE_SETTLE", label: "FACE FLICKER FIX", values: &[("", "OFF"), ("1", "ON")], live: false },
     // A mesh's vertex block read past its window's end reads zeros: a van or truck drawn as one flat,
     // unlit colour (`crate::shadow::reach`). ON makes every root view's window 8 MiB instead of 6.
+    Item { var: "VICTORY_MESHLET_FOLDED", label: "INDOOR LIGHT BLOCKS FIX (TEST)", values: &[("", "OFF"), ("1", "ON")], live: false },
     Item { var: "VICTORY_WINDOW_REACH_KB", label: "WHOLE VEHICLE MESHES", values: &[("", "OFF"), ("4096", "ON (MORE MEMORY)")], live: false },
     // 32-lane cards refuse projected decal tile classification unless the last-resort rule in victory_shader::emit::lds is on.
     // Switching selects a different cache key. The first start with a fresh key translates every shader once.
@@ -223,6 +226,11 @@ const ACTIONS: [&str; 7] = [
 ];
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
 /// a setting of one value, never saved.
+const ABOUT_KBM: [&str; 3] = [
+    "F1 ON FOOT   F2 DRIVING   F11 CAPTURE",
+    "SHIFT F2 EDITS THE CURRENT LAYOUT",
+    "CTRL F1 OPENS SETTINGS   F12 RELEASES",
+];
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
 const BINDS_TITLE: &str = "KEY BINDINGS                      ESC GOES BACK";
 const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
@@ -620,7 +628,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 10] = [0x7a, 0x7b, 0x71, VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
@@ -632,7 +640,20 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down && !was[i] {
-                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        if vk == 0x7a || vk == 0x7b {
+                            if crate::foxhound::modes_enabled() && !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                                crate::foxhound::set_capture(vk == 0x7a && !crate::foxhound::capturing());
+                            }
+                        } else if crate::foxhound::modes_enabled() && vk == 0x71 && unsafe { GetAsyncKeyState(0x10) } < 0 {
+                            keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        } else if crate::foxhound::modes_enabled() && !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+                            && (vk == 0x71 || (vk == VK_F1 && unsafe { GetAsyncKeyState(0x11) } >= 0))
+                        {
+                            let profile = if vk == VK_F1 { crate::foxhound::Profile::OnFoot } else { crate::foxhound::Profile::Driving };
+                            profile.select();
+                        } else if vk != 0x71 {
+                            keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        }
                     }
                     was[i] = down;
                 }
@@ -814,6 +835,14 @@ impl Menu {
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
             String::new(),
         ];
+        if crate::foxhound::modes_enabled() {
+            let profile = match crate::foxhound::Profile::current() {
+                crate::foxhound::Profile::OnFoot => "ON FOOT",
+                crate::foxhound::Profile::Driving => "DRIVING",
+            };
+            let capture = if crate::foxhound::capturing() { "ON" } else { "OFF" };
+            out[2] = format!("{profile}   CAPTURE {capture}");
+        }
         for &row in &rows[first..(first + ROWS).min(total)] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
@@ -836,6 +865,8 @@ impl Menu {
             ABOUT_EXPORT
         } else if self.at == ITEMS.len() + IMPORT {
             ABOUT_IMPORT
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_KBM_MODES") {
+            ABOUT_KBM
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             ABOUT_MFG
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
@@ -861,6 +892,12 @@ impl Menu {
     /// The list KEY BINDINGS opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
         let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
+        if crate::foxhound::modes_enabled() {
+            out[0] = match b.profile.unwrap_or_default() {
+                crate::foxhound::Profile::OnFoot => "ON FOOT KEY BINDINGS",
+                crate::foxhound::Profile::Driving => "DRIVING KEY BINDINGS",
+            }.into();
+        }
         let total = b.rows() + 1;
         let first =
             b.at.saturating_sub(ROWS / 2)
@@ -1234,6 +1271,15 @@ impl Menu {
         }
         for vk in pressed {
             let open = Self::open();
+            if vk == 0x71 && crate::foxhound::modes_enabled() {
+                crate::foxhound::rearm();
+                crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+                self.picking = false;
+                self.binds = binds::Binds::open();
+                self.note = if self.binds.is_none() { "COULD NOT READ MAPPER SETTINGS".into() } else { String::new() };
+                self.changed = true;
+                continue;
+            }
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
                 if b.fox.is_some() && b.waiting.take().is_some() {
@@ -1256,6 +1302,7 @@ impl Menu {
                 continue;
             }
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
+                if crate::foxhound::modes_enabled() { crate::foxhound::rearm(); }
                 crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
                 self.note.clear();
                 self.picking = false;
@@ -1473,6 +1520,7 @@ mod binds {
     const OPTIONS: [&str;6] = ["MOUSE LOOK","SENSITIVITY","INVERT Y","DEADZONE","RESPONSE CURVE","FULL SPEED POINT"];
     pub(super) struct Binds {
         pub(super) fox: Option<Controls>,
+        pub(super) profile: Option<foxhound::Profile>,
         file: PathBuf,
         text: String,
         pub(super) at: usize,
@@ -1485,7 +1533,8 @@ mod binds {
         pub(super) fn open() -> Option<Binds> {
             if foxhound::enabled() {
                 let mut b = Self::read(foxhound::file().ok()?)?;
-                b.fox = Some(Controls::parse(&b.text));
+                b.profile = foxhound::modes_enabled().then(foxhound::Profile::current);
+                b.fox = Some(if let Some(profile) = b.profile { profile.parse(&b.text).ok()? } else { Controls::parse(&b.text) });
                 return Some(b);
             }
             Self::read(PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?))
@@ -1497,12 +1546,12 @@ mod binds {
         pub(super) fn read(file: PathBuf) -> Option<Binds> {
             let text = std::fs::read_to_string(&file).ok()?;
             let text = text.strip_prefix('\u{FEFF}').map(str::to_owned).unwrap_or(text);
-            Some(Binds { fox: None, file, text, at: 0, waiting: None })
+            Some(Binds { profile: None, fox: None, file, text, at: 0, waiting: None })
         }
 
         #[cfg(test)]
         pub(super) fn of(text: &str) -> Binds {
-            Binds { fox: None, file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
+            Binds { profile: None, fox: None, file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
         }
 
         /// What the file sets `name` to, upper case ("" if nothing).
@@ -1529,7 +1578,7 @@ mod binds {
 
         pub(super) fn rows(&self) -> usize {
             if self.fox.is_some() {
-                FOX_KEYS + OPTIONS.len()
+                FOX_KEYS + OPTIONS.len() + self.profile.map_or(0, |_| foxhound::options::COUNT)
             } else {
                 ROWS.len()
             }
@@ -1550,6 +1599,9 @@ mod binds {
                 ));
             }
             let index = row - FOX_KEYS;
+            if let Some(profile) = self.profile && index >= OPTIONS.len() {
+                return foxhound::options::row(profile, &self.text, index - OPTIONS.len());
+            }
             let toggle = |v| if v { "ON".to_owned() } else { "OFF".to_owned() };
             let value = match index {
                 0 => toggle(c.mouse),
@@ -1567,7 +1619,11 @@ mod binds {
             let Ok(text) = std::fs::read_to_string(&self.file) else {
                 return "COULD NOT READ CONTROLS FILE".into();
             };
-            let mut c = Controls::parse(&text);
+            let profile = self.profile;
+            let mut c = if let Some(profile) = profile {
+                let Ok(c) = profile.parse(&text) else { return "INVALID PROFILE FILE".into(); };
+                c
+            } else { Controls::parse(&text) };
             if let Some(key) = key {
                 c.keys[self.at / 2][self.at % 2] = key;
             } else {
@@ -1581,18 +1637,30 @@ mod binds {
                     3 => c.deadzone = adjust(c.deadzone, 0.01, 0., 0.9),
                     4 => c.curve = adjust(c.curve, 0.1, 0.3, 3.),
                     5 => c.full_at = adjust(c.full_at, 100., 200., 20000.),
+                    _ if profile.is_some() => {},
                     _ => return String::new(),
                 }
             }
             let temp = self
                 .file
                 .with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&temp, c.text())
+            let updated = if let Some(profile) = profile {
+                let updated = if self.at >= FOX_KEYS + OPTIONS.len() {
+                    foxhound::options::adjust(profile,&text,self.at-FOX_KEYS-OPTIONS.len(),step)
+                } else { foxhound::profiles::edit(profile,&text,self.at,&c) };
+                let Ok(updated) = updated else { return "INVALID BINDING".into(); };
+                if std::fs::write(self.file.with_extension("ini.bak"), &text).is_err() { return "COULD NOT BACK UP BINDINGS".into(); }
+                let Ok(saved) = profile.parse(&updated) else { return "INVALID BINDING".into(); };
+                c = saved;
+                updated
+            } else { c.text() };
+            if std::fs::write(&temp, &updated)
                 .and_then(|_| std::fs::rename(&temp, &self.file))
                 .is_err()
             {
                 return "COULD NOT SAVE CONTROLS FILE".into();
             }
+            self.text = updated;
             self.fox = Some(c);
             crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
             "SAVED. ON NOW".into()
@@ -1781,6 +1849,8 @@ mod tests {
                     assert_eq!(about, ABOUT_EXPORT);
                 } else if at == ITEMS.len() + IMPORT {
                     assert_eq!(about, ABOUT_IMPORT);
+                } else if at < ITEMS.len() && ITEMS[at].var == "VICTORY_KBM_MODES" {
+                    assert_eq!(about, ABOUT_KBM);
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {

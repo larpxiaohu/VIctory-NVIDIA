@@ -26,6 +26,7 @@
 //! it has nothing). `VICTORY_VIEW_GUARD=0`: each address for itself, as
 //! before.
 
+use crate::frame_trace::refresh_probe::{self as probe, Phase};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
@@ -119,7 +120,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 }
 
 struct Journal {
-    /// Page number → the asking that last found it written.
+    /// Page number â†’ the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
@@ -158,6 +159,7 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
         return j;
     }
+    let _wall = crate::cpu_counts::wall::span("journal read");
     waited(1, || JOURNAL.read().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -165,6 +167,7 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_write() {
         return j;
     }
+    let _wall = crate::cpu_counts::wall::span("journal write");
     waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -174,8 +177,13 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
 #[cfg(feature = "diagnostics")]
 static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
 
-#[cfg(feature = "diagnostics")]
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
+    let phase = [Phase::RangeHold, Phase::JournalRead, Phase::JournalWrite, Phase::GuardLock][what];
+    probe::measure(phase, 0, || waited_inner(what, f))
+}
+
+#[cfg(feature = "diagnostics")]
+fn waited_inner<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
     let began = std::time::Instant::now();
     let got = f();
@@ -190,7 +198,7 @@ fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
 /// In a build without diagnostics: with `VICTORY_REFRESH_SPLIT=1`, the
 /// waits for the guards' lock (3) are counted; nothing else.
 #[cfg(not(feature = "diagnostics"))]
-fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
+fn waited_inner<T>(what: usize, f: impl FnOnce() -> T) -> T {
     if what == 3
         && let Some(began) = crate::refresh_split::clock()
     {
@@ -522,6 +530,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
+        let wall = crate::cpu_counts::wall::span("GetWriteWatch");
         let failed = unsafe {
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
@@ -532,6 +541,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        drop(wall);
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -971,6 +981,7 @@ pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
 impl AskedFirst {
     /// Until that asking is made (or has given up: [`ask_more`] finds out).
     pub(crate) fn wait(self) {
+        let _wall = crate::cpu_counts::wall::span("ask join");
         let done = &*self.0;
         let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
         while !*made {
@@ -1170,9 +1181,11 @@ pub(crate) fn missed(ranges: &[(usize, usize)], asked: u64) -> u64 {
         found.resize(count, 0);
         let mut granularity = 0;
         // SAFETY: the answer buffer holds `count` entries; flags 0: no reset.
+        let wall = crate::cpu_counts::wall::span("GetWriteWatch");
         let failed = unsafe {
             GetWriteWatch(0, (first * PAGE) as *const _, (last - first) * PAGE, found.as_mut_ptr().cast(), &mut count, &mut granularity)
         } != 0;
+        drop(wall);
         if failed {
             continue;
         }
@@ -1427,7 +1440,7 @@ fn writes_with<T>(
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
     if guarded && soft().is_none() {
-        materialize(start, end.saturating_sub(start));
+        probe::measure(Phase::Materialize, 0, || materialize(start, end.saturating_sub(start)));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| project(j.written.range(first..last));
@@ -1463,7 +1476,7 @@ fn writes_with<T>(
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let pages = match if refused { None } else { probe::measure(Phase::Kernel, 0, || kernel_written(first, last)) } {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -1472,7 +1485,7 @@ fn writes_with<T>(
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            let written = probe::measure(Phase::Guard, 0, || guard(first * PAGE, last * PAGE)).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1523,15 +1536,26 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
+    let begin = crate::cpu_counts::enabled().then(std::time::Instant::now);
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return false;
+    let acquired = begin.map(|_| std::time::Instant::now());
+    let answer = (|| {
+        if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        (ranged != 0 || taken.iter().all(|&at| at != 0))
+            && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    })();
+    drop(j);
+    if let (Some(start), Some(lock)) = (begin, acquired) {
+        crate::cpu_counts::HOLD_NS.elapsed(lock);
+        crate::cpu_counts::WAIT_NS.add(lock.duration_since(start).as_nanos() as u64);
+        crate::cpu_counts::LOCKS.add(1);
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    answer
 }
 
 impl Tracked {

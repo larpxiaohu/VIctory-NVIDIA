@@ -402,6 +402,8 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
+    every_lane: Option<Vec<bool>>,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -1615,6 +1617,8 @@ thread_local! {
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESHLET_HEADER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
@@ -1678,6 +1682,48 @@ pub(super) fn with_pair_meetings<R>(f: impl FnOnce() -> R) -> R {
 /// nanoseconds; the partner, in the same group on the same unit, is at most a memory
 /// fetch behind.
 const MEETING_POLLS: u32 = 1 << 12;
+
+/// Lowers a folded program (`crate::fold`): one host wave is one console wave, so a mask
+/// written in a block every lane runs is a ballot of every console lane's bit, whatever
+/// lanes it holds outside EXEC ([`Lower::mask_dword`]).
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FOLDED.set(self.0);
+        }
+    }
+    let _reset = Reset(FOLDED.replace(true));
+    f()
+}
+
+/// Verify the two folded reads and retry branch before relaxing the loop limit.
+pub(super) fn with_meshlet_allocator<R>(
+    p: &Program,
+    emit: impl FnOnce() -> Result<R, ShaderError>,
+) -> Result<R, ShaderError> {
+    const HEADER: usize = 0x7070;
+    let block = p.blocks.iter().find(|b| b.offset == HEADER);
+    // The SCC retry at 0x7164 branches to the mask restore at 0x7068.
+    let retry = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        i.machine.offset == 0x7164 && i.machine.words.as_slice() == [0xbf85ffc0]
+    });
+    if !retry || !block.is_some_and(|b| b.insts.iter().filter(|i| allocator_load(i)).count() == 2) {
+        return Err(ShaderError::Unsupported { offset: HEADER, what: "unrecognized folded collector retry loop" });
+    }
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESHLET_HEADER.set(self.0);
+        }
+    }
+    let _reset = Reset(MESHLET_HEADER.replace(Some(HEADER)));
+    emit()
+}
+
+fn allocator_load(i: &Inst) -> bool {
+    i.machine.words.as_slice() == [0xe0300000, 0x0b030100]
+}
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
 /// and every lane read and write taken per host wave too: the program runs
@@ -2262,8 +2308,16 @@ impl<'a> Lower<'a> {
                     pair_waves = group / 64;
                     s.lds_dwords += 9 * pair_waves;
                 }
-            } else if console_lanes && group > wave && ticket_on() {
-                // the flat id rounded down is not a host wave's base on every host (#1243)
+            } else if console_lanes
+                && group > wave
+                && ticket_on()
+                && (!FOLDED.get() || s.lds_dwords < HOST_LDS_DWORDS || cs.threads[1] * cs.threads[2] != 1)
+            {
+                // the flat id rounded down is not a host wave's base on every host (#1243: NVIDIA
+                // fills 2-D groups from 16 x 2 tiles). A group in one dimension whose LDS has no
+                // dword left for the counter (`CS_CollectTriangles_Meshlets` folded: 8,192 of its
+                // own) does without: its host waves hold 32-aligned runs of flat ids. A 2-D one
+                // takes it and is refused past the host's 32 KiB (`run`).
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
@@ -2467,6 +2521,7 @@ impl<'a> Lower<'a> {
             },
             exchange,
             clane: None,
+            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             pair: None,
             halves,
             ticket,
@@ -3186,7 +3241,7 @@ impl<'a> Lower<'a> {
                 .preds
                 .iter()
                 .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
-            if header {
+            if header && MESHLET_HEADER.get() != Some(p.blocks[b].offset) {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
@@ -4364,7 +4419,8 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
+            || self.every_lane.as_ref().is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
@@ -13413,6 +13469,26 @@ impl<'a> Lower<'a> {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
+        // An atomic OR with zero observes the allocator in the same atomic order
+        // as its reservation CAS. Only the two folded copies of that load use it.
+        if MESHLET_HEADER.get() == Some(self.x.p.blocks[b].offset) && allocator_load(inst) {
+            if !uav || index.is_some() {
+                return Err("unexpected folded collector allocator view");
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("allocator load destination");
+            };
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let zero = self.s.m.i32(0);
+            let or = self.s.m.i32(2);
+            let at = self.begin_guarded(guard);
+            let r = self.s.op(
+                self.cur, "atomicBinOp.i32", Attr::NoUnwind, self.s.t.i32, 78, &[h, or, off, iu, iu, zero],
+            );
+            let r = self.end_guarded(at, &[(r, zero)])[0];
+            self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -14300,7 +14376,19 @@ impl<'a> Lower<'a> {
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
+        // A folded program (`crate::fold`) reads its EXEC pair as a number wherever the console
+        // reads a first lane (`s_cmp_lg_u32 E.lo, 0`: which half holds the first lane). Where
+        // that pair comes through a join that only a loop header's join reads, the zero above
+        // said "no lane in the lower half" from the second iteration on: the read took the
+        // upper half's first lane, and with no lane there a stale one. A word loop's counter
+        // read so never moved (`ptfx_CS_lightAtlas_Sprite`: every wave of 32 sprites or fewer
+        // ran to the iteration limit, 60-80 ms of the card each, and its lanes left without
+        // their store). So there the joins of lane masks are read too, whatever the switch:
+        // a mask has a DXIL form, the ballot of its lanes. (18 of the title's programs come
+        // out otherwise: the particles' light atlas, the shadow masks, the water's volume
+        // light, the scattering gather and the particle updates; all 26,084 still translate.)
+        let folded = FOLDED.get();
+        let mut work: Vec<Value> = if strict || folded {
             self.read_phis.iter().copied().collect()
         } else {
             Vec::new()
@@ -14310,7 +14398,8 @@ impl<'a> Lower<'a> {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                let taken = strict || st.masks.contains_key(&a) || st.highs.contains_key(&a);
+                if taken && self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
                     work.push(a);
                 }
             }

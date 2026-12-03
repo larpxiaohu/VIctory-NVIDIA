@@ -118,6 +118,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::irradiance_exact() {
             bytes.extend_from_slice(b"VICTORY_IRRADIANCE_EXACT=1\0");
         }
+        if victory_shader::fold::enabled() {
+            bytes.extend_from_slice(b"VICTORY_MESHLET_FOLDED=1\0");
+        }
         // And the LDS analysis' three further proofs (`VICTORY_LDS_PROOFS=1`),
         // only while they are on, as above.
         if victory_shader::emit::lds_proofs() {
@@ -617,7 +620,8 @@ mod tests {
             cmd.args(["mark_switches_change_the_shader_cache_key", "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1")
                 .env_remove("VICTORY_WRITE_MARKS")
-                .env_remove("VICTORY_SAMPLED_MARKS");
+                .env_remove("VICTORY_SAMPLED_MARKS")
+                .env_remove("VICTORY_MESHLET_FOLDED");
             for (name, value) in set {
                 cmd.env(name, value);
             }
@@ -631,6 +635,8 @@ mod tests {
         };
         let off = key(&[]);
         assert_eq!(off, key(&[("VICTORY_WRITE_MARKS", "0"), ("VICTORY_SAMPLED_MARKS", "0")]), "off is unset");
+        assert_eq!(off, key(&[("VICTORY_MESHLET_FOLDED", "0")]));
+        assert_ne!(off, key(&[("VICTORY_MESHLET_FOLDED", "1")]));
         let write = key(&[("VICTORY_WRITE_MARKS", "1")]);
         let sampled = key(&[("VICTORY_SAMPLED_MARKS", "1")]);
         let both = key(&[("VICTORY_WRITE_MARKS", "1"), ("VICTORY_SAMPLED_MARKS", "1")]);

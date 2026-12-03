@@ -27,6 +27,15 @@ pub(crate) fn defrag_counts() -> (u64, u64, u64) {
     )
 }
 
+pub(crate) static MESHLET_DISPATCH_CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn note_dispatch(p: &HostPipeline) {
+    DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    if p.stages.first().is_some_and(|s| s.shader.hash == "6b82bc7d22016cb5") {
+        MESHLET_DISPATCH_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn note_defrag(p: &HostPipeline, groups: Option<u64>) {
     let Some(stage) = p.stages.first() else {
         return;
@@ -4050,7 +4059,8 @@ impl State {
             let mut placed_len = 1u64;
             // With `VICTORY_FIRST_UPLOAD_SIZED=1`: whether the slot shows a
             // texture (not a buffer), which alone is weighed against the room.
-            let mut is_texture = !first_upload_sized();
+            let sized = first_upload_sized() || crate::resource::keep_free_bytes() > 0;
+            let mut is_texture = !sized;
             let mut first_upload = false;
             let mut pressure_upload = false;
             // The view the slot holds now, read once for the looks below.
@@ -4059,7 +4069,7 @@ impl State {
                     .map_or((None, None), |(view, key)| (Some(view), key))
             });
             if let Some((View::Placed(false, resource, desc), _)) = &held
-                && (!first_upload_sized() || resource[0] != 1)
+                && (!sized || resource[0] != 1)
             {
                 is_texture = true;
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -4102,7 +4112,7 @@ impl State {
             // freed). A record changed since `held` was read weighs nothing
             // and is looked at again later (PORT-REVIEW finding 4); without
             // the switch, as before (two reads through the view's pointer).
-            if first_upload_sized()
+            if sized
                 && let Some((view @ View::Shader(..), _)) = &held
             {
                 match heap.handle(index).and_then(|handle| crate::descriptor::shader_view_snapshot(handle, view)) {
@@ -4145,6 +4155,17 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            if is_texture && crate::resource::reserve_refuses(memory, placed_len, || {
+                heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle))
+            }) {
+                refused += 1;
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Later(frame, most));
+                if refused > 256 {
+                    break;
+                }
+                continue;
+            }
             if !room && is_texture {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
@@ -4638,7 +4659,7 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        note_dispatch(p);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && ![x, y, z].contains(&0)
@@ -5294,6 +5315,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        list.trace_draw();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -5593,6 +5615,13 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
+            thread_local! {
+                static TABLE_BATCH: std::cell::RefCell<crate::descriptor::host::TableBatch> = Default::default();
+            }
+            let mut batch = crate::asked_for!("VICTORY_DESC_BATCH")
+                .then(|| TABLE_BATCH.with(|slot| slot.take()));
+            let count = crate::cpu_counts::enabled();
+            let mut table_counts = crate::cpu_counts::Table::default();
             let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -5607,8 +5636,9 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, batch.as_mut(), &mut table_counts)
                 {
+                    if count { table_counts.listed += 1; }
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -5703,6 +5733,11 @@ impl State {
                     }
                 }
             }
+            if let Some(mut batch) = batch {
+                batch.flush(&mut table_counts);
+                TABLE_BATCH.with(|slot| slot.replace(batch));
+            }
+            if count { table_counts.report(); }
             made.push((slot, first * 32));
         }
         made
@@ -5782,6 +5817,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        list.trace_draw();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -5977,6 +6013,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        list.trace_draw();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -6462,7 +6499,7 @@ impl State {
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            note_dispatch(p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

@@ -197,7 +197,13 @@ pub(crate) fn place_process() {
         let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
             keep_off_the_frames_cores("victory-cores");
             loop {
+                if crate::frame_trace::detailed() {
+                    crate::frame_trace::mark("timer.cores", 0, 0);
+                }
                 keep_runtime_compiles_off_the_frames_cores();
+                if crate::frame_trace::detailed() {
+                    crate::frame_trace::mark("timer.cores_end", 0, 0);
+                }
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
         });

@@ -182,6 +182,7 @@ impl<W: Work> Lane<W> {
     }
 
     fn lock(&self) -> MutexGuard<'_, State<W>> {
+        let _wall = crate::cpu_counts::wall::span("queue lock");
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -274,17 +275,24 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let measured = crate::cpu_counts::enabled();
+        let mut blocked_lists = false;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
+                        let _wall = crate::cpu_counts::wall::span("empty");
+                        let _title = crate::cpu_counts::wall::title_idle();
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
+                        let waiting = (measured && blocked_lists).then(Instant::now);
+                        let _wall = crate::cpu_counts::wall::span(if blocked_lists { "waiting for lists" } else { "queue predicate" });
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                        if let Some(start) = waiting { crate::cpu_counts::SUBMIT_WAIT.elapsed(start); }
                         state = back;
                         if out.timed_out() {
                             break;
@@ -293,7 +301,8 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
-            self.look(limit);
+            blocked_lists = false;
+            while self.step(limit, &mut blocked_lists) {}
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -302,8 +311,9 @@ impl<W: Work> Lane<W> {
     }
 
     /// Does what is free to run of the entries before number `limit`.
+    #[cfg(test)]
     pub(super) fn look(&self, limit: u64) {
-        while self.step(limit) {}
+        while self.step(limit, &mut false) {}
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -321,7 +331,7 @@ impl<W: Work> Lane<W> {
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64) -> bool {
+    fn step(&self, limit: u64, blocked_lists: &mut bool) -> bool {
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -351,6 +361,7 @@ impl<W: Work> Lane<W> {
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
                 if folded {
+                    *blocked_lists = true;
                     return false;
                 }
                 let state = self.lock();
@@ -510,6 +521,9 @@ impl Work for Job {
         let Job::Lists(queue, recordings) = self else {
             return vec![self];
         };
+        if crate::cpu_counts::enabled() {
+            for recording in recordings.iter() { recording.report_workers(); }
+        }
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
@@ -644,6 +658,16 @@ impl Work for Job {
             Job::Signal(..) => "the line: a signal",
             _ => "the line: a wait that is met",
         });
+        let traced_job = if crate::frame_trace::detailed() {
+            match &self {
+                Job::Run(..) => Some("job.run"),
+                Job::Joined(..) => Some("job.joined"),
+                _ => None,
+            }
+        } else { None };
+        if let Some(name) = traced_job {
+            crate::frame_trace::mark(name, GOING.get(), 0);
+        }
         if forced {
             STATS[FORCED].fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -695,6 +719,7 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                if crate::cpu_counts::enabled() { crate::cpu_counts::wall::frame(shown.frame); crate::cpu_counts::present(); }
                 crate::frame_trace::mark("present.dequeued", shown.frame, 0);
                 PRESENTS_GONE.fetch_add(1, Relaxed);
                 if let Some((texture, state)) = texture {
@@ -705,10 +730,14 @@ impl Work for Job {
                         let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
                         (&ov.texture, st)
                     });
+                    let _wall = crate::cpu_counts::wall::span("present");
                     super::show_planes(&texture.texture, state, over, shown);
                 }
                 QUEUED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
+        }
+        if traced_job.is_some() {
+            crate::frame_trace::mark("job.end", GOING.get(), 0);
         }
         // (The mark was this submission's alone.)
         crate::heap_marks::set_mark(0);

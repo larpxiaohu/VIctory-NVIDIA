@@ -314,6 +314,7 @@ $settings = @{
     # exact proof, no barriers. A new shader key: one re-translation at the first start. '0' turns it off.
     VICTORY_LDS_PROOFS = '1'
     VICTORY_FILE_BUFFERED = '1'
+    VICTORY_COMPARE_ROOM_KB = '1024'
     VICTORY_WATCH_SKIP_REFUSED = '1'
     # v1.9.9: start the virtual texture writer pipeline at creation and wait at first use if it is still compiling.
     # This keeps its page draw from being dropped. '0' turns it off.

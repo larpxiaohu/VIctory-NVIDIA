@@ -269,9 +269,16 @@ pub(super) fn build(i: usize, screens_only: bool, p: &Arc<Pending>) {
     } else {
         *SLOTS[i].job.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.clone(), screens_only));
         WORKER.set(Some(i));
-        let result = p.caught(|| p.build());
+        let retry = super::oom_retry();
+        let result = if retry {
+            p.try_build();
+            None
+        } else {
+            p.caught(|| p.build())
+        };
         WORKER.set(None);
         SLOTS[i].job.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if retry { return; }
         result
     };
     let _ = p.made.set(made);

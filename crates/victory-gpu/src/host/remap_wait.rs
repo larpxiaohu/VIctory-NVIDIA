@@ -694,6 +694,7 @@ mod tests {
 
     fn empty_line(line: Vec<Late>) -> Line {
         Line {
+            target_frame: 0,
             line,
             written: Vec::new(),
             lists: 0,
