@@ -329,7 +329,17 @@ $settings = @{
     # v1.9.7: the in-scattering pass (731a39171b568298, left out above through VICTORY_LEAVE_OUT) runs while the camera is
     # under water only (VICTORY_SCATTER_UNDER_WATER): without it the water was almost black there. Above water as before.
     # Nothing when the pass is not left out (the F1 menu's RUN). Anything but '1' turns it off.
-    VICTORY_SCATTER_UNDER_WATER = '1'
+    # fix-sand: '0', as in victory-proud's ligne-eau (run O106): the heat haze left out everywhere, under water too;
+    # the underwater programs run in the paired form below instead, which is what kept the water from being black.
+    VICTORY_SCATTER_UNDER_WATER = '0'
+    # fix-sand: the water as victory-proud runs it (ligne-eau.txt, docs/water-paired-wave64.md there): the water's
+    # and the underwater's wave64 programs in the paired form (one host thread runs console lanes n and n + 32), the
+    # hair tiles too (bfad8c67, run O33); the face and model programs in the wave-wide form. Each named program gets a
+    # cache key of its own: one re-translation of these only. The log names each: "WAVE64-PAIRS-ONLY ...".
+    VICTORY_WAVE_WIDE_ONLY = '5dc3b25986622949,6f225b641c5b0708,926c46bab3b86bd6,a10179ab7eda0dc3,02384a60fda6f2d0,6b82bc7d22016cb5'
+    VICTORY_WAVE_PAIRS_ONLY = '5dc3b25986622949,6f225b641c5b0708,926c46bab3b86bd6,a10179ab7eda0dc3,bfad8c6743ac5977'
+    VICTORY_WAVE_PAIRS_FP32 = 'non-ieee-rne-ftz'
+    VICTORY_WAVE_WHY = '1'
     # v1.9.4: the game window's focus state is the system's foreground window (VICTORY_FOCUS_REAL, lead110), read at each
     # focus message and checked once a second: the log's focus lines are true from the window's start (a window activated
     # inside its own thread while another program keeps the foreground was said to have "gained" it), and they, the
