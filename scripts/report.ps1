@@ -172,7 +172,8 @@ function Read-LayerNote([string]$Line, $At) {
         $note.Code = $Matches[1]; $detail = $Matches[5]
         $location = if ($Matches[2]) {
             $note.Module = ($Matches[2] -split '[\\/]')[-1]
-            $note.Module + '+' + $Matches[3]
+            $note.Offset = $Matches[3]
+            $note.Module + '+' + $note.Offset
         } else { $Matches[4] }
         $note.Summary = "$($note.Code) at $location"
         if ($detail) { $note.Summary += " $detail" }
@@ -548,7 +549,10 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         $fault.At.ToUniversalTime() -le $Run.First.AddSeconds(15)
     $verdict = if ($foreign) { "this crash record is from another build of the program, not from this folder's victory.exe" }
         elseif ($early -and $fault.Code -eq '0x80000003' -and $fault.Module -match $tagged) {
-            if ($switches.VICTORY_READ_BOUNCE -eq '1') { 'the game stopped at its own start-up check within seconds although the read bounce was on' }
+            if ($fault.Offset -match '^0x0*2219650$' -and $Run.Header -match '^# console=series-s\b' -and $Run.Stage -eq 6 -and -not $Run.World) {
+                'Series S with DLAA (fixed in v1.9.17; on older versions put VICTORY_MENU_DLSS=quality in victory-settings.txt)'
+            } elseif ($fault.Offset -notmatch '^0x0*22106e0$') { 'the game stopped at an early breakpoint (cause unknown)' }
+            elseif ($switches.VICTORY_READ_BOUNCE -eq '1') { 'the game stopped at its own start-up check within seconds although the read bounce was on' }
             else { 'the game stopped at its own start-up check within seconds (known on Windows 10: one large file read comes back wrong; from v1.9.14 the launcher sets VICTORY_READ_BOUNCE=1 on Windows 10 against it)' }
         }
         elseif ($fault -and $fault.Module -eq 'amdxc64.dll') { "the shader compiler of the card's driver crashed ($($fault.Module))" }
@@ -921,7 +925,16 @@ function Invoke-SelfTest {
         if (($lines -join ' ') -match 'Private Example|hidden.bin|frame8|title text|continuation|rax|0x222|Synthetic Folder|earlier') { throw 'unexpected crash-block content' }
         if ((@($lines -like 'Tail:*') -join '|') -ne (($before | ForEach-Object { "Tail: $_" }) -join '|')) { throw 'tail before crash block' }
         if ($lines -notcontains 'Switches: VICTORY_READ_BOUNCE=unset VICTORY_COMPILER_GUARD=unset VICTORY_AMD_SIZE_HANDLE=unset VICTORY_LIST_TWINS_MOVED=unset VICTORY_DLSS=1 VICTORY_FRAMEGEN=0') { throw 'run switches mismatch' }
-        if (-not ($lines -like 'Verdict:*own start-up check*Windows 10*')) { throw 'early breakpoint verdict' }
+        $neutral = 'Verdict:   the game stopped at an early breakpoint (cause unknown)'
+        if ($lines -notcontains $neutral) { throw 'unknown offset verdict' }
+        $run.Layer = Read-LayerNote ($head.Replace('+0x123','+0x2219650')) $run.Layer.At
+        if ((Get-FailureLines $run $none) -notcontains $neutral) { throw 'Series S verdict before first frame' }
+        $run.Stage = 6
+        if (-not ((Get-FailureLines $run $none) -like 'Verdict:*Series S with DLAA*VICTORY_MENU_DLSS=quality*')) { throw 'Series S first frame verdict' }
+        $run.Header = $header.Replace('series-s','series-x')
+        if ((Get-FailureLines $run $none) -notcontains $neutral) { throw 'Series X verdict' }
+        $run.Layer = Read-LayerNote ($head.Replace('+0x123','+0x00022106e0')) $run.Layer.At
+        if (-not ((Get-FailureLines $run $none) -like 'Verdict:*own start-up check*Windows 10*')) { throw 'large read verdict' }
         $run.Header += ' VICTORY_READ_BOUNCE=1'
         if (-not ((Get-FailureLines $run $none) -like 'Verdict:*although the read bounce was on')) { throw 'bounce verdict' }
         $run.Layer.At = $run.First.AddSeconds(16)

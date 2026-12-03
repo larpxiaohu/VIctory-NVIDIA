@@ -462,7 +462,8 @@ if ($checks) {
 }
 Set-WindowsReadDefaults $settings ([Environment]::OSVersion.Version.Build)
 $smallRamWindows = $false
-if ($checks -and -not $NoSmallRamWindows -and $env:VICTORY_SMALL_RAM_WINDOWS -eq '1') {
+$smallRamRequest = if ($menu.Contains('VICTORY_SMALL_RAM_WINDOWS')) { $menu['VICTORY_SMALL_RAM_WINDOWS'] } else { $env:VICTORY_SMALL_RAM_WINDOWS }
+if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
     $ramGiB = $readings.RamMB / 1024
     if (-not $ramGiB) {
         try { $ramGiB = (Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 -ErrorAction Stop).TotalPhysicalMemory / 1GB } catch { }
