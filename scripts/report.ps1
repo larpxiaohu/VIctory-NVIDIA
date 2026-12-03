@@ -223,12 +223,13 @@ function Read-RunLog([string]$Path) {
     $r = @{ Header = ''; First = $null; Last = $null; World = $null; Fps = (New-Object Collections.Generic.List[double]); Shown = (New-Object Collections.Generic.List[double]); FgOn = $false; Over50 = 0
         Longest = 0.0; Budget = 0; Oom = 0; Dropped = (New-Object Collections.Generic.List[double]); DroppedIndirect = (New-Object Collections.Generic.List[double]); Errors = 0; FirstErrors = @(); Stall = 0; NoProgress = 0
         Adapter = ''; Driver = ''; ExeArg = ''; Lines = 0; Stage = 0; HostCard = ''; Model = ''; Rejected = $false; Closed = $false
+        Making = (New-Object Collections.Generic.List[object]); PipelineDiag = @(); PipelineWarnings = [ordered]@{}; Library = ''
         Layer = $null; Tail = (New-Object 'Collections.Generic.Queue[string]'); Reasons = @(); ExitCode = $null }
     $stampRe = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+(\S+?):\s(.*)$'
     $ansi = [regex]'\x1b\[[0-9;]*m'
     # host.rs, the 5-second line: "<fps> fps, ..., <draws> draws/frame, dropped <n> without a host pipeline (<m> being
     # made) and <k> indirect" (the drops are per frame).
-    $fpsRe = [regex]' fps, .*?, (\d+) draws/frame, dropped ([\d.]+) without a host pipeline \(\d+ being made\) and ([\d.]+) indirect'
+    $fpsRe = [regex]' fps, .*?, (\d+) draws/frame, dropped ([\d.]+) without a host pipeline \((\d+) being made\) and ([\d.]+) indirect'
     # frame_times.rs, every second.
     $ftRe = [regex]'frame times: (\d+) frames, median [\d.]+ ms, p95 [\d.]+, p99 [\d.]+, longest ([\d.]+)(?:; (\d+) over 50 ms)?'
     # streamline.rs: frames shown by frame generation (its own and the rendered ones it presents).
@@ -308,6 +309,15 @@ function Read-RunLog([string]$Path) {
             elseif ($r.Stage -lt 6 -and $target -eq 'victory_gpu::queue' -and $msg.StartsWith('frame presented ')) { $r.Stage = 6 }
             elseif ($target -eq 'victory_hle::modules::lifecycle' -and $msg.StartsWith('window closed: suspending the title')) { $r.Closed = $true }
         }
+        if ($details) {
+            if ($target -eq 'victory_gpu::pipeline::library' -and $msg -match '^(?:no host pipeline library|host pipeline library (?:loaded|rejected))') {
+                $r.Library = $msg
+            } elseif ($level -eq 'WARN' -and $target -like 'victory_gpu::*' -and $msg -match '^(no host pipeline:|host pipeline refused|a pipeline creation method that is not implemented|shader does not translate)') {
+                $r.PipelineWarnings[$Matches[1]] = $msg
+            } elseif ($target -eq 'victory_gpu::host' -and $msg -match '^dropped [\d.]+/frame without a host pipeline:') {
+                $r.PipelineDiag = @(($r.PipelineDiag + $msg) | Select-Object -Last 3)
+            }
+        }
         if ($level -eq 'ERROR') {
             # Distinct texts (numbers aside) with how often each came; cut to length only after Protect-Text.
             $r.Errors++
@@ -337,7 +347,8 @@ function Read-RunLog([string]$Path) {
                 if (-not $r.World -and [int]$f.Groups[1].Value -ge 1000) { $r.World = $at }
                 if ($r.World) {
                     $r.Dropped.Add([double]::Parse($f.Groups[2].Value, $inv))
-                    $r.DroppedIndirect.Add([double]::Parse($f.Groups[3].Value, $inv))
+                    if ($details) { $r.Making.Add(@{ At = $at; Pending = [int]$f.Groups[3].Value }) }
+                    $r.DroppedIndirect.Add([double]::Parse($f.Groups[4].Value, $inv))
                 }
             }
             continue
@@ -677,6 +688,17 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
         catch { }
     }
     else { & $say 'World:     not reached in this log (no 5-second line with 1000 draws or more)' }
+    if ($details) {
+        if ($run.Making.Count) {
+            $first = $run.Making[0]; $last = $run.Making[-1]
+            $half = ($last.At - $first.At).TotalSeconds / 2
+            $mid = $run.Making | Sort-Object { [math]::Abs(($_.At - $first.At).TotalSeconds - $half) } | Select-Object -First 1
+            & $say "Pipelines being made (world start / middle / end): $($first.Pending) / $($mid.Pending) / $($last.Pending)"
+        }
+        if ($run.Library) { & $say "Library:   $($run.Library)" }
+        foreach ($msg in $run.PipelineWarnings.Values) { & $say "Pipeline warning: $msg" }
+        foreach ($msg in $run.PipelineDiag) { & $say "Pipeline detail: $msg" }
+    }
     try { & $say "Memory:    the card's memory past its budget in $($run.Budget) s of the run; $($run.Oom) pipelines refused for want of memory (0x8007000E)" } catch { }
     try {
         & $say "Errors:    $($run.Errors) ERROR lines$(if ($run.Errors) { '; the first kinds:' })"
@@ -768,7 +790,7 @@ function Invoke-Report {
     # Cleaned first, then cut to length (a cut inside a path would hide it from the rules).
     $lines = @(Get-ReportLines $path "$game" | ForEach-Object {
             $p = Protect-Text $_ $ctx
-            if ($p -match '^(Tail: |Launcher: )' -and $p.Length -gt 160) { $p.Substring(0,157) + '...' }
+            if ($p -match '^(Tail: |Launcher: |Library: |Pipeline warning: |Pipeline detail: )' -and $p.Length -gt 160) { $p.Substring(0,157) + '...' }
             elseif ($p -and $p.StartsWith('           ') -and $p.Length -gt 120) { $p.Substring(0, 117) + '...' } else { $p }
         } | Where-Object { $null -ne $_ } | Select-Object -First 70)
     $lines | ForEach-Object { Write-Host $_ }
@@ -852,6 +874,12 @@ function Invoke-SelfTest {
         $rows += "$(& $st 2) ERROR victory_gpu::device: could not open C:\Users\$user\AppData\Local\victory\cache\x.bin on $pc"
         $rows += "$(& $st 3) ERROR victory_hle::files: '$fakeGame\data\a b.rpf' refused for Jane Example"
         $rows += "$(& $st 10)  INFO victory_gpu::host: 60.0 fps, 16.6 ms/frame (1.0 preparing: copies 0.0 ms 0.0 MB, textures 0.0 ms 0.0 MB; 0.0 on the GPU; 0.0 copying back 0.0 MB), 3500 draws/frame, dropped 2 without a host pipeline (0 being made) and 0 indirect (0 of all these left out on purpose: x)"
+        $sample = $rows[-1]
+        $rows += $sample.Replace((& $st 10), (& $st 20)).Replace('0 being made', '7 being made').Replace('0 indirect', '9 indirect')
+        $rows += $sample.Replace((& $st 10), (& $st 30)).Replace('0 being made', '3 being made').Replace('0 indirect', '9 indirect')
+        $rows += "$(& $st 30)  INFO victory_gpu::host: dropped 8.1/frame without a host pipeline: test for Jane Example"
+        $rows += "$(& $st 30)  INFO victory_gpu::pipeline::library: host pipeline library loaded bytes=123"
+        $rows += "$(& $st 30)  WARN victory_gpu::pipeline::host: no host pipeline: test for Jane Example"
         for ($s = 11; $s -lt 40; $s++) { $rows += "$(& $st $s)  INFO victory_gpu::frame_times: frame times: 60 frames, median 16.6 ms, p95 17.0, p99 18.0, longest 55.0; 1 over 50 ms, 0 over 100 ms" }
         $rows += "$(& $st 41)  WARN victory_gpu::pipeline::host: host pipeline refused error=Not enough memory resources are available to complete this operation. (0x8007000E)"
         $rows += "$(& $st 42)  WARN victory_gpu::streamline: DLSS: slEvaluateFeature warns the card's memory is past its budget (39)"
@@ -863,7 +891,7 @@ function Invoke-SelfTest {
         $report = @(Invoke-Report)
         $env:VICTORY_GAME_DIR = $savedName
         $all = $report -join "`n"
-        $need = @('4 ERROR lines', 'Stall:     card stall evidence', '1 pipelines refused', 'past its budget in 1 s', 'Frames:', 'E:\<game folder>', 'D:\<path>')
+        $need = @('0 / 7 / 3', 'indirect: median 9', 'Library:   host pipeline library loaded', 'Pipeline warning: no host pipeline: test', 'Pipeline detail: dropped 8.1/frame', '4 ERROR lines', 'Stall:     card stall evidence', '1 pipelines refused', 'past its budget in 1 s', 'Frames:', 'E:\<game folder>', 'D:\<path>')
         foreach ($n in $need) { if ($all.IndexOf($n) -lt 0) { $bad++; Write-Host "MISSING in the report: $n" } }
         foreach ($n in @($ctxNames + $secret)) {
             if ($all.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $bad++; Write-Host "LEAK in the report: $n" }

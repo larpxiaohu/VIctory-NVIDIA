@@ -241,6 +241,14 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+pub(crate) static BAKE_GATED_READS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BAKE_GATE_US: AtomicU64 = AtomicU64::new(0);
+
+fn bake_settle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SETTLE").is_some_and(|v| v == "1"))
+}
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`VICTORY_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -3543,6 +3551,14 @@ impl State {
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                // Outstanding submissions may still be writing the constants and records
+                // that flush_for_bake is about to read on the CPU.
+                if bake_settle() {
+                    let start = std::time::Instant::now();
+                    crate::host::settle_for_fence();
+                    BAKE_GATE_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    BAKE_GATED_READS.fetch_add(1, Ordering::Relaxed);
+                }
                 crate::texture::BAKING.set(exact);
                 // (`VICTORY_CARD_TIMES=1`: a stamp only if it records work.)
                 bake_list.card_bake();

@@ -11964,6 +11964,8 @@ impl Meter {
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
+                bake_gated_reads = crate::draw::BAKE_GATED_READS.load(Ordering::Relaxed),
+                bake_gate_ms = crate::draw::BAKE_GATE_US.load(Ordering::Relaxed) as f64 / 1000.0,
                 packed_rect_fields = crate::primitive::PACKED_RECT_FIELDS.load(Ordering::Relaxed),
                 empty_depth_clears = crate::list::EMPTY_DEPTH_CLEARS.load(Ordering::Relaxed),
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \

@@ -184,6 +184,7 @@ const ITEMS: &[Item] = &[
     // "ABOVE WATER": true with and without VICTORY_SCATTER_UNDER_WATER=1, which runs the heat haze (in-scattering)
     // pass under water only (`crate::pipeline::scatter`); face relocation stays left out everywhere.
     Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT ABOVE WATER"), ("", "RUN (SLOWER, SMEARS)")], live: false },
+    Item { var: "VICTORY_BAKE_SETTLE", label: "FACE FLICKER FIX", values: &[("", "OFF"), ("1", "ON")], live: false },
     // A mesh's vertex block read past its window's end reads zeros: a van or truck drawn as one flat,
     // unlit colour (`crate::shadow::reach`). ON makes every root view's window 8 MiB instead of 6.
     Item { var: "VICTORY_WINDOW_REACH_KB", label: "WHOLE VEHICLE MESHES", values: &[("", "OFF"), ("4096", "ON (MORE MEMORY)")], live: false },
