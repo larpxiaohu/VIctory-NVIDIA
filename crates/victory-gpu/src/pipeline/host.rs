@@ -510,6 +510,9 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
+        // Each static sampler's line in the list `samplers::prime` made (the guard).
+        let guarded_samplers = super::library::static_samplers_guarded();
+        let mut sampler_lines = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated_with(plain)?.host;
@@ -605,6 +608,9 @@ impl HostPipeline {
             }
             super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
+                if guarded_samplers {
+                    sampler_lines.push(super::samplers::primed_line(s, aniso_point_mip_supported));
+                }
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -631,8 +637,17 @@ impl HostPipeline {
             }
         };
         // Not from the library if it has static samplers (their places in the
-        // driver's table differ between runs: `library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // driver's table differ between runs: `library::with_static_samplers`),
+        // unless the guard is on and all of them have a primed label, which
+        // the name then holds (`library::static_sampler_state`). `ss` is ""
+        // without static samplers: the name as ever.
+        let guarded = if guarded_samplers || samplers.is_empty() {
+            super::library::static_sampler_state(&sampler_lines)
+        } else {
+            None
+        };
+        let _samplers = super::library::sampler_choice(guarded.as_deref());
+        let ss = guarded.unwrap_or_default();
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated_with(plain)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -649,7 +664,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], &ss);
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -699,7 +714,7 @@ impl HostPipeline {
         } else {
             false
         };
-        let state = g.describe();
+        let state = format!("{}{ss}", g.describe());
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a

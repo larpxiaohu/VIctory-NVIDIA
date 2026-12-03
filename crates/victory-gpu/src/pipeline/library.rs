@@ -260,14 +260,23 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    /// Whether the pipeline this thread makes has static samplers
-    /// ([`with_static_samplers`]).
+    /// Whether the pipeline this thread makes has static samplers that keep
+    /// it out of the library ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether it has static samplers and is in the library by the guard
+    /// ([`with_guarded_samplers`]): counted apart.
+    static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Static-sampler pipelines loaded from and stored in the library by the
+/// guard, and those the guard kept out (a sampler with no primed line).
+pub(crate) static GUARDED_LOADED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GUARDED_STORED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GUARDED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 /// The pipelines this thread makes while the guard lives have static
-/// samplers (`samplers`): they are made, never loaded from or stored in the
-/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
+/// samplers that keep them out of the library (`samplers`): they are made,
+/// never loaded from or stored in it.
 ///
 /// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
 /// table of its own and puts their places in that table into the compiled
@@ -283,32 +292,88 @@ thread_local! {
 /// 0.44 stops with green and magenta fringes (2026-11-26 runs; made in the
 /// run, the image was smooth). Every loaded pipeline with static samplers
 /// may read through another one's: other filters, address modes, levels
-/// and comparisons.
-/// shortcut: they are compiled every run (the driver's own cache on disk
-/// makes that quick); a fixed order of static samplers made before any
-/// pipeline would let the library keep them again.
+/// and comparisons. By default they are compiled every run (the driver's
+/// own cache on disk makes that quick).
+///
+/// The guard (`VICTORY_LIBRARY_STATIC_SAMPLERS=1`, [`static_sampler_state`]):
+/// `samplers::prime` makes the cache's list of static samplers first of all,
+/// in its order, in every process, so a sampler `prime` made has the same
+/// place everywhere (the same probe: stored and loaded after the same ten
+/// samplers, filtered; after three, stepped). A pipeline whose static
+/// samplers ALL have a primed label ([`super::samplers::primed_line`]: the
+/// place in prime's making order and a digest of the list up to it) goes
+/// into the library, its name holding those labels (`|ss:0.1f2e3d4c,5.…`): another
+/// list (another cache folder), entries stored before the guard (named
+/// without lines) and `VICTORY_SAMPLER_ORDER=0` never match. One with a
+/// sampler first met in this run (added to the list after `prime`, behind
+/// what Streamline and others made since), refused, or with the order off,
+/// is made and kept out, as by default; from the next start, which primes
+/// the new line, it is stored. Bare loading (the switch before the guard)
+/// is gone: it brought the posterized light back with stored entries from
+/// another order.
 pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers), GUARDED.replace(false))
 }
 
-/// While it lives, the pipelines this thread makes skip the library if they
-/// have static samplers ([`with_static_samplers`]); the setting before it
-/// comes back when it is dropped.
-pub(crate) struct StaticSamplers(bool);
+/// The pipelines this thread makes while the guard lives have static
+/// samplers that all have primed lines, held in their names: they are loaded
+/// from and stored in the library, and counted ([`GUARDED_LOADED`]).
+pub(crate) fn with_guarded_samplers() -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(false), GUARDED.replace(true))
+}
+
+/// While it lives, the pipelines this thread makes skip the library or are
+/// counted as guarded ([`with_static_samplers`], [`with_guarded_samplers`]);
+/// the settings before it come back when it is dropped.
+pub(crate) struct StaticSamplers(bool, bool);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
         STATIC_SAMPLERS.set(self.0);
+        GUARDED.set(self.1);
     }
 }
 
-/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
-/// loaded from and stored in the library too, as before.
-fn static_samplers_kept() -> bool {
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: the guard is on.
+pub(super) fn static_samplers_guarded() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
     })
+}
+
+/// For a pipeline whose static samplers have the primed labels `lines`
+/// (`None`: not primed; `samplers::primed_line`): what its library name's
+/// state gets added (`Some("")` with no static samplers: the name as ever),
+/// or `None` to keep it out of the library.
+pub(crate) fn static_sampler_state(lines: &[Option<String>]) -> Option<String> {
+    let state = guarded_state(static_samplers_guarded(), lines);
+    if state.is_none() && static_samplers_guarded() {
+        GUARDED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    state
+}
+
+pub(super) fn guarded_state(guarded: bool, lines: &[Option<String>]) -> Option<String> {
+    if lines.is_empty() {
+        return Some(String::new());
+    }
+    if !guarded {
+        return None;
+    }
+    let lines: Option<Vec<&str>> = lines.iter().map(Option::as_deref).collect();
+    Some(format!("|ss:{}", lines?.join(",")))
+}
+
+/// The library choice for a pipeline with [`static_sampler_state`]'s
+/// `state`: kept out (`None`), in by the guard (labels), or in as ever (no
+/// static samplers), for as long as the guard it gives lives.
+pub(crate) fn sampler_choice(state: Option<&str>) -> StaticSamplers {
+    match state {
+        None => with_static_samplers(true),
+        Some(ss) if !ss.is_empty() => with_guarded_samplers(),
+        Some(_) => with_static_samplers(false),
+    }
 }
 
 /// Names the pipeline this thread makes next.
@@ -640,6 +705,9 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            if GUARDED.get() {
+                GUARDED_LOADED.fetch_add(1, Ordering::Relaxed);
+            }
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -668,6 +736,9 @@ pub(crate) fn pipeline(
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
+        if GUARDED.get() {
+            GUARDED_STORED.fetch_add(1, Ordering::Relaxed);
+        }
     }
     Ok(pso)
 }
@@ -799,6 +870,9 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            static_guarded_loaded = GUARDED_LOADED.load(Ordering::Relaxed),
+            static_guarded_stored = GUARDED_STORED.load(Ordering::Relaxed),
+            static_unprimed_made = GUARDED_SKIPPED.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -1159,6 +1233,46 @@ mod tests {
             assert!(STATIC_SAMPLERS.get());
         }
         assert!(!STATIC_SAMPLERS.get());
+    }
+
+    /// The guard's flags (`with_guarded_samplers`): in the library and
+    /// counted while it lives; a nested `with_static_samplers` takes both
+    /// over and gives them back; both come back on drop. And the three-way
+    /// choice pipeline/host.rs makes from `static_sampler_state`.
+    #[test]
+    fn the_guarded_flags_nest_and_come_back() {
+        let flags = || (STATIC_SAMPLERS.get(), GUARDED.get());
+        assert_eq!(flags(), (false, false));
+        {
+            let _guarded = with_guarded_samplers();
+            assert_eq!(flags(), (false, true));
+            {
+                let _kept_out = with_static_samplers(true);
+                assert_eq!(flags(), (true, false));
+                {
+                    let _plain = with_static_samplers(false);
+                    assert_eq!(flags(), (false, false));
+                }
+                assert_eq!(flags(), (true, false));
+            }
+            assert_eq!(flags(), (false, true));
+        }
+        assert_eq!(flags(), (false, false));
+        {
+            let _kept_out = with_static_samplers(true);
+            {
+                let _guarded = with_guarded_samplers();
+                assert_eq!(flags(), (false, true));
+            }
+            assert_eq!(flags(), (true, false));
+        }
+        assert_eq!(flags(), (false, false));
+        // The choice: unprimed (or guard off) -> kept out; labels -> guarded; none -> as ever.
+        for (state, want) in [(None, (true, false)), (Some("|ss:0.ab12cd34"), (false, true)), (Some(""), (false, false))] {
+            let _choice = sampler_choice(state);
+            assert_eq!(flags(), want, "{state:?}");
+        }
+        assert_eq!(flags(), (false, false));
     }
 
     #[test]

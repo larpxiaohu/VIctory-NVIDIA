@@ -28,8 +28,13 @@
 //! has 28 in all (the driver's table holds 2,032).
 //!
 //! `VICTORY_SAMPLER_ORDER=0`: in the order each process makes them, as before.
+//!
+//! Which lines [`prime`] made in this process is kept ([`primed_line`]): only
+//! those have the same place in every process, so only a pipeline whose
+//! static samplers are all among them may go into the pipeline library
+//! (`VICTORY_LIBRARY_STATIC_SAMPLERS=1`, `library::with_guarded_samplers`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -51,6 +56,11 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Those made so far in this process, for [`know`]'s quick answer.
 static SEEN: RwLock<Option<HashSet<Words>>> = RwLock::new(None);
+
+/// The samplers [`prime`] made in this process, by their label ([`record`]:
+/// place in the making order and a digest of the list up to it): filled only
+/// inside `prime`'s [`sync`].
+static PRIMED: RwLock<Option<HashMap<Words, String>>> = RwLock::new(None);
 
 struct Made {
     known: HashSet<Words>,
@@ -92,9 +102,80 @@ pub(crate) fn order() -> Vec<u8> {
 /// Makes the samplers of the list, in its order: called when the device is
 /// made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
+    let guarded = super::library::static_samplers_guarded();
     if on() {
-        let made = sync(device, &[]);
+        let made = sync(device, &[], guarded);
         tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
+        if guarded {
+            let primed = PRIMED.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
+            tracing::info!(
+                primed,
+                "VICTORY_LIBRARY_STATIC_SAMPLERS=1: guarded: pipelines whose static samplers are all among the primed lines go into the pipeline library, named with those lines; the others are made every run"
+            );
+        }
+    } else if guarded {
+        tracing::info!(
+            "VICTORY_LIBRARY_STATIC_SAMPLERS=1 with VICTORY_SAMPLER_ORDER=0: no lines primed, so pipelines with static samplers stay out of the pipeline library"
+        );
+    }
+}
+
+/// The label of the sampler `s` if `prime` made it in this process: its
+/// place in the driver's table (the same in every process that primed the
+/// same list) and a digest of that list up to it ([`record`]). `None` with `VICTORY_SAMPLER_ORDER=0`, for a sampler added later
+/// ([`know`]: its place depends on what else this process made since), and for
+/// one that was refused (or came after a refused one).
+pub(crate) fn primed_line(s: &StaticSampler, aniso_point_mip_supported: bool) -> Option<String> {
+    let primed = PRIMED.read().unwrap_or_else(|e| e.into_inner());
+    primed_line_in(on(), primed.as_ref(), &words(s, aniso_point_mip_supported))
+}
+
+fn primed_line_in(on: bool, primed: Option<&HashMap<Words, String>>, w: &Words) -> Option<String> {
+    if !on {
+        return None;
+    }
+    primed?.get(w).cloned()
+}
+
+/// What `sync` makes, in order: the list's samplers this process has not made
+/// yet (`true`: from the list), then those of `mine` that are new to the list
+/// (`false`: added now); and the text to append to the list. A line that does
+/// not parse makes nothing and so takes no place.
+fn plan(listed: &str, known: &mut HashSet<Words>, mine: &[Words]) -> (Vec<(Words, bool)>, String) {
+    let mut new = Vec::new();
+    for w in listed.lines().filter_map(parse) {
+        if known.insert(w) {
+            new.push((w, true));
+        }
+    }
+    let mut added = String::new();
+    for w in mine {
+        if known.insert(*w) {
+            new.push((*w, false));
+            added.push_str(&line(w));
+            added.push('\n');
+        }
+    }
+    (new, added)
+}
+
+/// Keeps the labels of those `prime` made (`made`: the sampler, whether it
+/// is from the list, and whether the device took it), in the order made, up
+/// to the first one refused or not from the list: after it, the places in
+/// this process are not those of a process that made it. A label is the
+/// sampler's place in the making order (its place in the driver's table) and
+/// a digest of every sampler made up to it, so that a library stored beside
+/// another list (copied without its own, or a list rebuilt) never matches.
+fn record(primed: &mut HashMap<Words, String>, made: impl IntoIterator<Item = (Words, bool, bool)>) {
+    let mut prefix = blake3::Hasher::new();
+    for (place, (w, listed, ok)) in made.into_iter().enumerate() {
+        if !(listed && ok) {
+            return;
+        }
+        for word in w {
+            prefix.update(&word.to_le_bytes());
+        }
+        primed.insert(w, format!("{place}.{}", &prefix.finalize().to_hex()[..8]));
     }
 }
 
@@ -114,7 +195,57 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
             return;
         }
     }
-    sync(&host.device, &words);
+    sync(&host.device, &words, false);
+}
+
+/// A root signature of the host's own (`blob`, compiled from a
+/// `[RootSignature]`) is about to be made: its static samplers take their
+/// places in the list like the title's. Left out, such a sampler is made
+/// where a process first asks for it (the composer's at the first present
+/// with two planes), and the title's samplers met after it take other places
+/// than in a process that asked for it later.
+pub(crate) fn know_own(device: &ID3D12Device, blob: &[u8]) {
+    if !super::library::static_samplers_guarded() || !on() {
+        return;
+    }
+    // SAFETY: the blob lives through the calls; the deserializer owns the
+    // description it hands back until it is dropped, after its last use.
+    let words: Vec<Words> = unsafe {
+        let mut d: Option<ID3D12VersionedRootSignatureDeserializer> = None;
+        let made = D3D12CreateVersionedRootSignatureDeserializer(
+            blob.as_ptr().cast(),
+            blob.len(),
+            &<ID3D12VersionedRootSignatureDeserializer as windows::core::Interface>::IID,
+            std::ptr::from_mut(&mut d).cast(),
+        );
+        let Some(d) = d.filter(|_| made.is_ok()) else {
+            tracing::warn!(error = ?made, "a root signature of the host's own was not read: its static samplers are not in the list");
+            return;
+        };
+        let Ok(desc) = d.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) else { return };
+        let desc = &(*desc).Anonymous.Desc_1_1;
+        if desc.NumStaticSamplers == 0 {
+            return;
+        }
+        std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize)
+            .iter()
+            .map(|s| {
+                [
+                    s.Filter.0 as u32,
+                    s.AddressU.0 as u32,
+                    s.AddressV.0 as u32,
+                    s.AddressW.0 as u32,
+                    s.MipLODBias.to_bits(),
+                    s.MaxAnisotropy,
+                    s.ComparisonFunc.0 as u32,
+                    s.BorderColor.0 as u32,
+                    s.MinLOD.to_bits(),
+                    s.MaxLOD.to_bits(),
+                ]
+            })
+            .collect()
+    };
+    sync(device, &words, false);
 }
 
 fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
@@ -171,8 +302,8 @@ fn open_alone() -> Option<std::fs::File> {
 
 /// Makes what the list holds and this process has not made yet, in the
 /// list's order, then `mine` where new (added to the list). How many this
-/// process has made in all.
-fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
+/// process has made in all. `priming`: [`prime`]'s call, whose lines are kept.
+fn sync(device: &ID3D12Device, mine: &[Words], priming: bool) -> usize {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
     let mut file = open_alone();
@@ -180,26 +311,25 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
     if let Some(file) = &mut file {
         let _ = file.read_to_string(&mut listed);
     }
-    let mut new = Vec::new();
-    for w in listed.lines().filter_map(parse) {
-        if made.known.insert(w) {
-            new.push(w);
-        }
+    let (new, mut added) = plan(&listed, &mut made.known, mine);
+    let mut outcomes = Vec::with_capacity(new.len());
+    for &(w, listed) in &new {
+        let ok = match root_with(device, &w) {
+            Ok(root) => {
+                made.kept.push(root);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, sampler = line(&w), "a static sampler of the list was refused");
+                false
+            }
+        };
+        outcomes.push((w, listed, ok));
     }
-    let mut added = String::new();
-    for w in mine {
-        if made.known.insert(*w) {
-            new.push(*w);
-            added.push_str(&line(w));
-            added.push('\n');
-        }
+    if priming {
+        record(PRIMED.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_default(), outcomes);
     }
-    for w in &new {
-        match root_with(device, w) {
-            Ok(root) => made.kept.push(root),
-            Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
-        }
-    }
+    let new: Vec<Words> = new.into_iter().map(|(w, _)| w).collect();
     if let Some(file) = &mut file
         && !added.is_empty()
     {
@@ -265,5 +395,84 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    fn w(n: u32) -> Words {
+        [0x15, 3, 3, 3, 0, n, 1, 0, 0, 0x4140_0000]
+    }
+
+    /// Labels as `prime` would record them for `listed` (every sampler taken).
+    fn primed_for(listed: &str) -> HashMap<Words, String> {
+        let (new, _) = plan(listed, &mut HashSet::new(), &[]);
+        let mut primed = HashMap::new();
+        record(&mut primed, new.into_iter().map(|(w, listed)| (w, listed, true)));
+        primed
+    }
+
+    /// The guard, through the real functions: a primed sampler's label is its
+    /// place in the making order (a line that does not parse takes none) with
+    /// a digest of the list up to it; a sampler added later, refused or after
+    /// a refused one, or with the order off, has none and keeps the pipeline
+    /// out of the library; labels go into the library name, and other labels
+    /// (another list) give another name.
+    #[test]
+    fn the_guard_names_primed_samplers_and_skips_the_rest() {
+        let l = |n: u32| line(&w(n));
+        let listed = format!("{}\n{}\nnot a sampler\n{}\n{}\n", l(1), l(2), l(3), l(4));
+        let mut known = HashSet::new();
+        let (new, added) = plan(&listed, &mut known, &[w(9)]);
+        assert_eq!(new, [(w(1), true), (w(2), true), (w(3), true), (w(4), true), (w(9), false)]);
+        assert_eq!(added, format!("{}\n", l(9)));
+        // Line 4 (place 3) refused: neither it nor anything after it is labelled.
+        let mut primed = HashMap::new();
+        let ok = [true, true, true, false, true];
+        record(&mut primed, new.iter().zip(ok).map(|(&(w, listed), ok)| (w, listed, ok)));
+        assert_eq!(primed.len(), 3);
+        let at = |x: &Words| primed_line_in(true, Some(&primed), x);
+        let place = |x: &Words| at(x).map(|s| s.split('.').next().unwrap().to_owned());
+        // The unparsable line took no place: w(3) is the third made, place 2.
+        assert_eq!((place(&w(1)), place(&w(2)), place(&w(3))), (Some("0".into()), Some("1".into()), Some("2".into())));
+        assert_eq!((at(&w(4)), at(&w(9))), (None, None));
+        // The same list without the broken line: the same places, the same labels.
+        let clean = primed_for(&format!("{}\n{}\n{}\n{}\n", l(1), l(2), l(3), l(4)));
+        assert_eq!(clean.get(&w(3)), at(&w(3)).as_ref());
+        // Another list (another folder: w(5) where w(2) was): the first label
+        // is the same, every later one differs even at the same place.
+        let other = primed_for(&format!("{}\n{}\n{}\n", l(1), l(5), l(3)));
+        assert_eq!(other.get(&w(1)), at(&w(1)).as_ref());
+        assert_ne!(other.get(&w(3)), at(&w(3)).as_ref());
+        // `know` later (not priming): nothing recorded, the new one has no label.
+        let (later, _) = plan(&format!("{listed}{}\n", l(9)), &mut known, &[w(7)]);
+        assert_eq!(later, [(w(7), false)]);
+        assert_eq!(at(&w(7)), None);
+        // Recording stops at the first sampler not from the list.
+        let mut mixed = HashMap::new();
+        record(&mut mixed, [(w(1), true, true), (w(8), false, true), (w(2), true, true)]);
+        assert_eq!(mixed.len(), 1);
+        // VICTORY_SAMPLER_ORDER=0: no labels at all.
+        assert_eq!(primed_line_in(false, Some(&primed), &w(1)), None);
+
+        use super::super::library::{guarded_state, name};
+        let named = |lines: &[Option<String>]| {
+            guarded_state(true, lines).map(|ss| name("graphics", b"root", &[&b"vs"[..], &b"ps"[..]], &format!("state{ss}")))
+        };
+        // No static samplers: the name as ever, guard or not.
+        assert_eq!(guarded_state(true, &[]), Some(String::new()));
+        assert_eq!(guarded_state(false, &[]), Some(String::new()));
+        // Guard off: kept out (made every run), as by default.
+        assert_eq!(guarded_state(false, &[at(&w(1))]), None);
+        // An unlabelled sampler (later, refused, or the order off): kept out.
+        assert_eq!(guarded_state(true, &[at(&w(1)), at(&w(9))]), None);
+        assert_eq!(guarded_state(true, &[primed_line_in(false, Some(&primed), &w(1))]), None);
+        // All labelled: the labels are in the name's state.
+        let ss = guarded_state(true, &[at(&w(1)), at(&w(3))]).unwrap();
+        assert_eq!(ss, format!("|ss:{},{}", at(&w(1)).unwrap(), at(&w(3)).unwrap()));
+        assert!(ss.starts_with("|ss:0.") && ss.contains(",2."), "{ss}");
+        let first = named(&[at(&w(1)), at(&w(3))]).unwrap();
+        // Other labels (another list, another order): another name; and not
+        // the name of an entry stored without labels (before the guard).
+        assert_ne!(named(&[at(&w(1)), other.get(&w(3)).cloned()]).unwrap(), first);
+        assert_ne!(named(&[at(&w(3)), at(&w(1))]).unwrap(), first);
+        assert_ne!(name("graphics", b"root", &[&b"vs"[..], &b"ps"[..]], "state"), first);
     }
 }
