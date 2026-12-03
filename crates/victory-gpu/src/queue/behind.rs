@@ -695,6 +695,7 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                crate::frame_trace::mark("present.dequeued", shown.frame, 0);
                 PRESENTS_GONE.fetch_add(1, Relaxed);
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
@@ -1109,7 +1110,9 @@ pub(super) fn present(
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
+    crate::frame_trace::mark("prior.wait", shown.frame, 0);
     LANE.wait_presents(frames_most());
+    crate::frame_trace::mark("prior.resume", shown.frame, 0);
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 

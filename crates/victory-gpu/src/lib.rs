@@ -113,6 +113,7 @@ mod ab;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+mod frame_trace;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;

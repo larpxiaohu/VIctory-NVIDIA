@@ -427,7 +427,9 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     // Diagnostics timeline only (inert in release): whose frame the ~200 calls a second hold up.
     let span = crate::timeline::span("MakeResident of new memory");
     // SAFETY: a live heap or resource of the device's.
+    crate::frame_trace::mark("resident.begin", 0, 0);
     let made = unsafe { device.MakeResident(&[Some(object)]) };
+    crate::frame_trace::mark("resident.end", 0, 0);
     span.end();
     drop(Sited(site, started, 0));
     let us = started.elapsed().as_micros() as u64;
@@ -4794,6 +4796,8 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) -> bool {
         WHY_FENCE => "waiting for landings: a blocking fence wait",
         _ => "waiting for landings: another reason",
     });
+    let target = line.target;
+    crate::frame_trace::mark("relay.wait", target, why as u64);
     let mut said = false;
     while !done(&line) {
         if said {
@@ -4819,6 +4823,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) -> bool {
         line = LINE_LANDED.wait_timeout(line, left).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(line);
+    crate::frame_trace::mark("relay.resume", target, why as u64);
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
@@ -6430,6 +6435,10 @@ impl Host {
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         crate::fence::waits::landing();
         let landing = std::time::Instant::now();
+        let batch = if crate::frame_trace::enabled() {
+            items.iter().find_map(|item| match item { Late::Run(f) => Some(f.fence), _ => None }).unwrap_or(0)
+        } else { 0 };
+        crate::frame_trace::mark("land.plan", batch, 0);
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -6463,6 +6472,7 @@ impl Host {
                     }
                 }
                 let mut hand_back = relay_hand_back(&back);
+                crate::frame_trace::mark("land.card", batch, 0);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(&plans, fetch, &mut || {
                     if crate::land::on() {
@@ -6470,8 +6480,10 @@ impl Host {
                         hand_back.look(crate::land::stat::SCAN_BESIDE);
                     }
                 });
+                crate::frame_trace::mark("land.pc", batch, 0);
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
+                crate::frame_trace::mark("land.ranges", batch, 0);
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -6488,6 +6500,7 @@ impl Host {
             }
         }
         // In the order given: what tells the title the card is done.
+        crate::frame_trace::mark("land.tell", batch, 0);
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
@@ -6495,6 +6508,7 @@ impl Host {
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
+                    crate::frame_trace::mark("land.flight", batch, flight.fence);
                     last = flight.number;
                     #[cfg(feature = "diagnostics")]
                     {
@@ -6533,6 +6547,7 @@ impl Host {
             FINISHED.store(last, Ordering::Release);
             bury(last);
         }
+        crate::frame_trace::mark("land.rest", batch, 0);
         stage.next("landing: the rest");
         self.log_messages();
         crate::land::spent(crate::land::stat::REST, telling);
@@ -6575,6 +6590,7 @@ impl Host {
             // by the helper thread (they take locks a waiter may hold).
             *poke = true;
         }
+        crate::frame_trace::mark("land.done", batch, 0);
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
     }
@@ -10333,6 +10349,7 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        crate::frame_trace::refresh(started, copied as u64);
         crate::refresh_split::copy_refreshed(started, copied);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
@@ -11237,12 +11254,16 @@ fn present_now(call: PresentCall) {
         DXGI_PRESENT(0)
     };
     // SAFETY: our swap chain; its back buffer was filled by lists sent before.
+    crate::frame_trace::mark("dxgi.begin", call.frame, 0);
     let shown = unsafe { call.chain.Present(0, flags) };
+    crate::frame_trace::mark("dxgi.end", call.frame, 0);
     if shown.is_err() && call.tearing {
         tracing::warn!(code = %shown, frame = call.frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
         PRESENT_TEARING_REFUSED.store(true, Ordering::Relaxed);
         // SAFETY: as above.
+        crate::frame_trace::mark("dxgi.retry.begin", call.frame, 0);
         let _ = unsafe { call.chain.Present(0, DXGI_PRESENT(0)) };
+        crate::frame_trace::mark("dxgi.retry.end", call.frame, 0);
     } else if shown.is_err() && !REFUSED.swap(true, Ordering::Relaxed) {
         tracing::warn!(code = %shown, frame = call.frame, "a present was refused (logged once)");
     }
@@ -11478,7 +11499,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, frame: u64) {
         crate::wswatch::start();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
@@ -11491,6 +11512,7 @@ impl Meter {
         }
         let now = std::time::Instant::now();
         let interval = now - self.last;
+        crate::frame_trace::meter(now, interval, frame);
         if let Some(lines) = &mut self.long_frames {
             lines.frame(now, interval, hwnd.0 as usize);
         }
@@ -12173,8 +12195,11 @@ impl Host {
         let (width, height) = (desc.Width as u32, desc.Height);
         // A present handed to the present thread has returned before the
         // swap chain is touched again (its back buffer, a resize).
+        crate::frame_trace::mark("present.idle", frame, 0);
         present_idle();
+        crate::frame_trace::mark("present.lock", frame, 0);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        crate::frame_trace::mark("present.acquired", frame, 0);
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
             *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
@@ -12492,7 +12517,7 @@ impl Host {
                 showing.next("the frame meter");
                 p.panel.frame(p.meter.line_due());
                 p.menu.frame();
-                p.meter.frame(p.hwnd);
+                p.meter.frame(p.hwnd, frame);
                 showing.end();
                 #[cfg(feature = "diagnostics")]
                 return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -12512,13 +12537,17 @@ impl Host {
             );
             let measured = long_frames::enabled().then(std::time::Instant::now);
             let called = crate::streamline::present_called(&presenting);
+            crate::frame_trace::mark("dxgi.begin", frame, 0);
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            crate::frame_trace::mark("dxgi.end", frame, 0);
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
                 // were not shown. The rest of the run presents at the next refresh.
                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
                 p.presents_tearing = false;
+                crate::frame_trace::mark("dxgi.retry.begin", frame, 0);
                 let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                crate::frame_trace::mark("dxgi.retry.end", frame, 0);
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
@@ -12529,7 +12558,7 @@ impl Host {
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, frame);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

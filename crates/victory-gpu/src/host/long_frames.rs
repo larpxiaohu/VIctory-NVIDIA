@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Threading::{
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LONG_FRAME_LINES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::frame_trace::enabled() || std::env::var_os("VICTORY_LONG_FRAME_LINES").is_some_and(|v| v == "1"))
 }
 
 static PRESENT_US: AtomicU64 = AtomicU64::new(0);
@@ -217,7 +217,7 @@ impl Lines {
             self.since = now;
             self.cap = Cap::default();
         }
-        if length <= Duration::from_millis(50) || !self.cap.admit() {
+        if length <= Duration::from_millis(50) || (!crate::frame_trace::enabled() && !self.cap.admit()) {
             return;
         }
         let ms = |end: u64, start: u64| end.wrapping_sub(start) as f64 / 1000.0;
