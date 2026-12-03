@@ -286,6 +286,10 @@ $settings = @{
     VICTORY_NAN_SCRUB_ONE = '7684dd778f02c82f,768b3b09838ccf17'
     VICTORY_NAN_SCRUB_ONE_AS = 'finite'
     VICTORY_BVH_MISS_SHADE = '1'
+    # fix-sand (from SmXme/Victory-NVIDIA, run O28): unordered-access textures up to 256 MiB get their host copy
+    # with their view, so the terrain's big atlases are there from the start and the sand banks loaded at start
+    # are drawn (1024 KiB, the default, only covers the small page table).
+    VICTORY_UNORDERED_NOW_KB = '262144'
     # v1.9.1: VICTORY_KEEP_SHOWN unset again (kept unchecked, as before v1.9). With 'checked' a moved slot showed the
     # neutral texture about 250 times a second in v1.9's check runs, where earlier versions kept the old texture until
     # the upload landed. 'checked' through -More is still available (after upstream 4e77a5c5 by 101Leafy).
