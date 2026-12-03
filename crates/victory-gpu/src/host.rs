@@ -840,6 +840,7 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
+    stall::removed();
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
         return;
@@ -4521,6 +4522,25 @@ fn fence_step(previous: u64, completed: u64, target: u64, removed: bool, idle_s:
     }
 }
 
+/// Whether a wait at `step` writes the stall's evidence ([`stall::dump`]
+/// says it once per stall): a lost device, the guard's end, or
+/// [`stall::DUMP_AT_S`] seconds without progress.
+fn dump_due_at(step: &FenceStep) -> bool {
+    matches!(step, FenceStep::Removed | FenceStep::Stalled) || matches!(step, FenceStep::Wait(s) if *s >= stall::DUMP_AT_S)
+}
+
+#[cfg(test)]
+#[test]
+fn stall_evidence_due() {
+    use FenceStep::*;
+    assert!(!dump_due_at(&Reached));
+    assert!(!dump_due_at(&Wait(stall::DUMP_AT_S - 1)) && !dump_due_at(&Wait(0)));
+    assert!(dump_due_at(&Wait(stall::DUMP_AT_S)) && dump_due_at(&Wait(1_000_000)));
+    assert!(dump_due_at(&Removed) && dump_due_at(&Stalled));
+    // Progress on the last slice: the count starts again, no evidence.
+    assert!(!dump_due_at(&fence_step(5, 6, 7, false, 30, 60)));
+}
+
 #[cfg(test)]
 #[test]
 fn fence_stall_step() {
@@ -4605,7 +4625,11 @@ unsafe fn wait_for_fence_value(fence: &ID3D12Fence, target: u64, event: Option<H
         let mut device: Option<ID3D12Device> = None;
         let _ = unsafe { fence.GetDevice(&mut device) };
         let removed = device.and_then(|d| unsafe { d.GetDeviceRemovedReason() }.err());
-        match fence_step(previous, completed, target, removed.is_some(), idle_s, fence_stall_s()) {
+        let step = fence_step(previous, completed, target, removed.is_some(), idle_s, fence_stall_s());
+        if dump_due_at(&step) {
+            stall::dump(context, fence, completed, target, idle_s, removed.is_some());
+        }
+        match step {
             FenceStep::Reached => return,
             // `fail` names the removal reason.
             FenceStep::Removed => fail(format_args!(
@@ -5134,6 +5158,7 @@ mod sender;
 mod sends;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+pub(crate) mod stall;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;

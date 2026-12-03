@@ -129,6 +129,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::stall::watcher as card_stall_watcher;
 /// Registers what the streaming module says of its requests in flight, for
 /// the last-submissions file (`VICTORY_LAST_FILE=1`, `host/last_file.rs`).
 #[cfg(windows)]

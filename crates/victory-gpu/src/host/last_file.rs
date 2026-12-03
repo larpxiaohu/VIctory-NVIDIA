@@ -52,6 +52,11 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_LAST_FILE"))
 }
 
+fn recording() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| on() || super::stall::on())
+}
+
 /// Time between two records.
 fn period() -> Duration {
     static MS: OnceLock<u64> = OnceLock::new();
@@ -214,7 +219,7 @@ static STREAMING: OnceLock<fn() -> String> = OnceLock::new();
 
 /// `value` was signalled on `fence`, ours of kind `which`.
 pub(crate) fn signalled(which: Fence, fence: &ID3D12Fence, value: u64) {
-    if !on() {
+    if !recording() {
         return;
     }
     let i = which as usize;
@@ -246,7 +251,7 @@ fn record_fence(kept_raw: &AtomicUsize, signalled: &AtomicU64, raw: usize, value
 /// A submission went to `queue`, followed by `value` on `fence` (call it
 /// only once the signal succeeded).
 pub(crate) fn sent(queue: Queue, which: Fence, fence: &ID3D12Fence, value: u64, held: Held) {
-    if !on() {
+    if !recording() {
         return;
     }
     signalled(which, fence, value);
@@ -293,7 +298,7 @@ fn unpack_sent(w: [u64; 4]) -> Sent {
 /// shaders' hashes (as logged, 16 hex digits), in stage order. Once per
 /// pipeline.
 pub(crate) fn first_bind<'a>(compute: bool, hashes: impl IntoIterator<Item = &'a str>) {
-    if !on() {
+    if !recording() {
         return;
     }
     let parsed: Vec<u64> = hashes.into_iter().map(|h| u64::from_str_radix(h, 16).unwrap_or(0)).collect();
@@ -318,7 +323,7 @@ fn unpack_bind(w: [u64; 5]) -> Bind {
 
 /// A present call begins (`true`) or has returned (`false`).
 pub(crate) fn presenting(begins: bool) {
-    if !on() {
+    if !recording() {
         return;
     }
     note_present(begins, now_ms());
@@ -339,6 +344,77 @@ fn note_present(begins: bool, now: u64) {
 /// line; it must not wait for anything).
 pub fn streaming(describe: fn() -> String) {
     let _ = STREAMING.set(describe);
+}
+
+pub(super) fn stall_details() -> String {
+    let mut t = String::new();
+    details(&snapshot(0), &mut t, true);
+    t
+}
+
+fn details(s: &Snapshot, t: &mut String, stall: bool) {
+    let _ = writeln!(t, "frame {}", s.frame);
+    let name = |t: &Sent| {
+        format!(
+            "{} {}={} lists {} (title {}) fills {} {} ago",
+            match t.queue {
+                Queue::Direct => "direct",
+                Queue::Copy => "copy",
+            },
+            FENCE_NAMES[t.fence as usize],
+            t.value,
+            t.held.lists,
+            t.held.title,
+            t.held.fills,
+            ago(s.now, t.at)
+        )
+    };
+    match s.sends.last() {
+        Some(last) => {
+            let _ = writeln!(t, "last submission: {}", name(last));
+        }
+        None => t.push_str("last submission: none yet\n"),
+    }
+    t.push_str("fences (signalled / completed):");
+    if s.fences.is_empty() {
+        t.push_str(" none yet");
+    }
+    for (name, signalled, completed) in &s.fences {
+        let _ = match *completed {
+            Some(u64::MAX) => write!(t, " {name} {signalled}/lost;"),
+            Some(c) if c < *signalled => write!(t, " {name} {signalled}/{c} ({} behind);", signalled - c),
+            Some(c) => write!(t, " {name} {signalled}/{c};"),
+            None => write!(t, " {name} {signalled}/?;"),
+        };
+    }
+    t.push('\n');
+    let (inside, since, presents, returned) = s.present;
+    let _ = match inside {
+        0 if presents == 0 => writeln!(t, "present: none called yet"),
+        0 => writeln!(t, "present: none in the system; last returned {} ago; {presents} called", ago(s.now, returned)),
+        n => writeln!(t, "present: {n} in the system, the latest since {} ago; {presents} called", ago(s.now, since)),
+    };
+    let _ = writeln!(t, "streaming: {}", s.streaming.as_deref().unwrap_or("not started"));
+    let _ = writeln!(t, "submissions, newest first ({} kept):", s.sends.len());
+    for sent in s.sends.iter().rev().take(if stall { SENDS } else { SENDS_SHOWN }) {
+        let _ = writeln!(t, "  {}", name(sent));
+    }
+    let _ = writeln!(t, "first binds, newest first ({} kept):", s.binds.len());
+    for b in s.binds.iter().rev().filter(|b| !stall || s.now.saturating_sub(b.at) <= 30_000).take(if stall { BINDS } else { BINDS_SHOWN }) {
+        let _ = write!(
+            t,
+            "  {} {:016x}{} frame {} {} ago",
+            if b.compute { "compute" } else { "graphics" },
+            b.hashes[0],
+            if b.hashes[1] != 0 { format!("+{:016x}", b.hashes[1]) } else { String::new() },
+            b.frame,
+            ago(s.now, b.at)
+        );
+        if b.stages > 2 {
+            let _ = write!(t, " ({} shaders)", b.stages);
+        }
+        t.push('\n');
+    }
 }
 
 /// Everything one record says.
@@ -391,68 +467,7 @@ pub(super) fn format(s: &Snapshot) -> [u8; RECORD] {
         s.pid,
         period().as_millis()
     );
-    let _ = writeln!(t, "frame {}", s.frame);
-    let name = |t: &Sent| {
-        format!(
-            "{} {}={} lists {} (title {}) fills {} {} ago",
-            match t.queue {
-                Queue::Direct => "direct",
-                Queue::Copy => "copy",
-            },
-            FENCE_NAMES[t.fence as usize],
-            t.value,
-            t.held.lists,
-            t.held.title,
-            t.held.fills,
-            ago(s.now, t.at)
-        )
-    };
-    match s.sends.last() {
-        Some(last) => {
-            let _ = writeln!(t, "last submission: {}", name(last));
-        }
-        None => t.push_str("last submission: none yet\n"),
-    }
-    t.push_str("fences (signalled / completed):");
-    if s.fences.is_empty() {
-        t.push_str(" none yet");
-    }
-    for (name, signalled, completed) in &s.fences {
-        let _ = match *completed {
-            Some(u64::MAX) => write!(t, " {name} {signalled}/lost;"),
-            Some(c) if c < *signalled => write!(t, " {name} {signalled}/{c} ({} behind);", signalled - c),
-            Some(c) => write!(t, " {name} {signalled}/{c};"),
-            None => write!(t, " {name} {signalled}/?;"),
-        };
-    }
-    t.push('\n');
-    let (inside, since, presents, returned) = s.present;
-    let _ = match inside {
-        0 if presents == 0 => writeln!(t, "present: none called yet"),
-        0 => writeln!(t, "present: none in the system; last returned {} ago; {presents} called", ago(s.now, returned)),
-        n => writeln!(t, "present: {n} in the system, the latest since {} ago; {presents} called", ago(s.now, since)),
-    };
-    let _ = writeln!(t, "streaming: {}", s.streaming.as_deref().unwrap_or("not started"));
-    let _ = writeln!(t, "submissions, newest first ({} kept):", s.sends.len());
-    for sent in s.sends.iter().rev().take(SENDS_SHOWN) {
-        let _ = writeln!(t, "  {}", name(sent));
-    }
-    let _ = writeln!(t, "first binds, newest first ({} kept):", s.binds.len());
-    for b in s.binds.iter().rev().take(BINDS_SHOWN) {
-        let _ = write!(
-            t,
-            "  {} {:016x}{} frame {} {} ago",
-            if b.compute { "compute" } else { "graphics" },
-            b.hashes[0],
-            if b.hashes[1] != 0 { format!("+{:016x}", b.hashes[1]) } else { String::new() },
-            b.frame,
-            ago(s.now, b.at)
-        );
-        if b.stages > 2 {
-            let _ = write!(t, " ({} shaders)", b.stages);
-        }
-        t.push('\n');
-    }
+    details(s, &mut t, false);
     // (The end line's length does not depend on the sum: 16 hex digits.)
     let end_len = end_line(s.seq, 0).len();
     let mut out = [b' '; RECORD];
@@ -803,6 +818,20 @@ mod tests {
             ],
             streaming: Some("37 in flight (12 running, 25 waiting to start), 0 not submitted, 18 MB staged".to_string()),
         }
+    }
+
+    #[test]
+    fn stalled_snapshot_includes_fence_loss_and_only_recent_first_binds() {
+        let mut s = example(0);
+        s.binds[0].at = s.now - 30_001;
+        s.binds[1].at = s.now - 30_000;
+        let mut text = String::new();
+        details(&s, &mut text, true);
+        assert!(text.contains("relay-fetch 12/lost"));
+        assert!(text.contains("host 45906/45900"));
+        assert!(text.contains("direct host=45906"));
+        assert!(text.contains("graphics 000000000000000a"));
+        assert!(!text.contains("149cb350aaaabbbb"));
     }
 
     #[test]

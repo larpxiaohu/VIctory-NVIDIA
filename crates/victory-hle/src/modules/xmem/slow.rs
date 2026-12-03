@@ -179,6 +179,7 @@ pub(super) fn keeping_last_error(f: impl FnOnce()) {
 pub(super) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        victory_gpu::card_stall_watcher(describe);
         let _ = std::thread::Builder::new().name("victory-memory-calls".into()).spawn(|| {
             // (A first line: its formatting memory is ready before a stuck
             // call holds the lock a later allocation would wait for.)
@@ -187,6 +188,7 @@ pub(super) fn start() {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 let now = EPOCH.elapsed();
+                WOKE.store(now.as_millis() as u64 + 1, Ordering::Relaxed);
                 for (i, told) in told.iter_mut().enumerate() {
                     if let Some((word, what, at, len, inside)) = still_in(i, now)
                         && inside >= LONG
@@ -205,6 +207,34 @@ pub(super) fn start() {
             }
         });
     });
+}
+
+/// When the watcher last woke: (milliseconds from [`EPOCH`] + 1), or 0.
+static WOKE: AtomicU64 = AtomicU64::new(0);
+
+/// The watcher's state in one line, for the evidence written at a card
+/// stall: when it last woke, and every call of ours in the system now, the
+/// longest in first (reads only; no lock).
+fn describe() -> String {
+    let now = EPOCH.elapsed();
+    let woke = WOKE.load(Ordering::Relaxed);
+    let mut calls: Vec<_> = (0..SLOTS).filter_map(|i| still_in(i, now)).collect();
+    calls.sort_by_key(|c| std::cmp::Reverse(c.4));
+    describe_with(woke.checked_sub(1).map(|w| now.saturating_sub(Duration::from_millis(w))), &calls)
+}
+
+fn describe_with(since_woke: Option<Duration>, calls: &[(u64, What, usize, usize, Duration)]) -> String {
+    let mut text = match since_woke {
+        Some(d) => format!("woke {:.1} s ago", d.as_secs_f64()),
+        None => "has not woken yet".to_string(),
+    };
+    if calls.is_empty() {
+        text.push_str("; no memory call of ours in the system");
+    }
+    for (_, what, at, len, inside) in calls {
+        text.push_str(&format!("; in the system {:.1} s: {} at {at:#x}, {len} bytes", inside.as_secs_f64(), what.name()));
+    }
+    text
 }
 
 /// Slot `i`'s call, if one is in the system: its word, what, where, how many
@@ -286,5 +316,16 @@ mod tests {
             assert_eq!(What::from_word(5 << 8 | what as u64), Some(what));
         }
         assert_eq!(What::from_word(0), None);
+    }
+
+    /// The line the card stall's evidence carries.
+    #[test]
+    fn the_watcher_describes_itself() {
+        assert_eq!(describe_with(None, &[]), "has not woken yet; no memory call of ours in the system");
+        let calls = [(1 << 8 | 2, What::Map, 0x1000, 4096, Duration::from_millis(12_300))];
+        assert_eq!(
+            describe_with(Some(Duration::from_millis(400)), &calls),
+            "woke 0.4 s ago; in the system 12.3 s: map physical pages (MapViewOfFile3) at 0x1000, 4096 bytes"
+        );
     }
 }
