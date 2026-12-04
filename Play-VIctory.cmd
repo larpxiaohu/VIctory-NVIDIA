@@ -1,9 +1,20 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
-  echo Usage: Play-VIctory.cmd pareto-residency 1>&2
-  exit /b 2
+set "RAM16=0"
+:parse_args
+if "%~1"=="" goto :args_done
+if /i "%~1"=="pareto-residency" (
+  shift
+  goto :parse_args
 )
+if /i "%~1"=="-Ram16" (
+  set "RAM16=1"
+  shift
+  goto :parse_args
+)
+echo Usage: Play-VIctory.cmd [pareto-residency] [-Ram16] 1>&2
+exit /b 2
+:args_done
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo Set VICTORY_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
@@ -37,6 +48,14 @@ if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+if "%RAM16%"=="1" (
+  if not defined VICTORY_TEXTURE_ROOM_PERCENT set "VICTORY_TEXTURE_ROOM_PERCENT=80"
+  if not defined VICTORY_TEXTURE_KEEP_FREE_MB set "VICTORY_TEXTURE_KEEP_FREE_MB=512"
+  if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=4"
+  if not defined VICTORY_ALLOCATOR_TRIM set "VICTORY_ALLOCATOR_TRIM=1"
+  if not defined VICTORY_ALLOCATOR_TRIM_S set "VICTORY_ALLOCATOR_TRIM_S=15"
+  if not defined VICTORY_DSTORAGE_STAGING_MB set "VICTORY_DSTORAGE_STAGING_MB=64"
+)
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 rem A processor without AVX2 is told why, instead of a crash (only exit code 3 stops; no PowerShell or no script: go on).
 if not exist "%~dp0scripts\cpu-check.ps1" goto :cpu_checked

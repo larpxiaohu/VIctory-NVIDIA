@@ -189,6 +189,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Identity only, never dereferenced. Dynamic writers publish it under
+    /// the owning slot's lock. Readers needing a reference still lock.
+    dynamic_identity: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2715,6 +2718,8 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            dynamic_identity: (0..if crate::host::retire_batch_on() { extra } else { 0 })
+                .map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3949,6 +3954,98 @@ impl HostHeap {
             .collect()
     }
 
+    /// As [`HostHeap::slots_showing`] for off-thread / aside slot eviction
+    /// (`VICTORY_SLOT_EVICT_ASIDE` / `VICTORY_SWEEP_OFF_THREAD`): carries each
+    /// slot's `Made` key (0 for dynamic slots past `count`, which still report
+    /// so they keep blocking eviction) and treats any previously-tabled title
+    /// slot as re-creatable by a draw.
+    pub(crate) fn slots_showing_checked(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+    ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
+        self.kept
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let i = i as u32;
+                let (raw, key) = {
+                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let raw = windows::core::Interface::as_raw(r.as_ref()?) as usize;
+                    if !raws.contains(&raw) {
+                        return None;
+                    }
+                    // A concurrent write may still be in progress; commit
+                    // re-checks both under the Made lock. Dynamic slots (past
+                    // `count`) have no Made key and report key 0 so they still
+                    // block eviction.
+                    (raw, self.made.get(i).unwrap_or(0))
+                };
+                let title = i < self.count && !self.sampler;
+                let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
+                Some((i, raw, key, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok))
+            })
+            .collect()
+    }
+
+    /// Re-checks one slot found by [`HostHeap::slots_showing_checked`] when
+    /// the look ran aside (`VICTORY_SLOT_EVICT_ASIDE`): same heap identity,
+    /// same `Made` key, same host texture `raw`, not seen by a table since
+    /// `cutoff`, and still of the expected kind.
+    pub(crate) fn slot_still_evictable(&self, slot: &super::EvictionSlot, raw: usize, frame: u64, cutoff: u64) -> bool {
+        let index = slot.index;
+        let title = index < self.count && !self.sampler;
+        let stamp = self.tabled_stamp(index);
+        let ok = title && tabled_out() && stamp != 0;
+        self.id == slot.heap_id
+            && self.made.get(index) == Some(slot.key)
+            && self.raw_in(index) == Some(raw)
+            && !seen_since(stamp, cutoff, frame)
+            && if slot.indexed { title && !ok } else { ok }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_made_for_test(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
+        self.made.lock(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_made_key_for_test(&self, index: u32) {
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+    }
+
+    /// Identity-checked, non-blocking variant of [`HostHeap::texture_slot_evicted`]
+    /// for `VICTORY_SLOT_EVICT_ASIDE` / `VICTORY_SWEEP_OFF_THREAD`: always
+    /// try-locks `Made`, verifies `heap_id`, `Made` key, and `raw` under the
+    /// lock, and retains an invalidated slot (`key == 0`) that still views `raw`.
+    /// Returns `Some(true)` if reset, `Some(false)` if already gone, `None` if
+    /// busy or changed (caller must keep the host texture).
+    pub(crate) fn texture_slot_evicted_checked(
+        &self,
+        slot: &super::EvictionSlot,
+        raw: usize,
+        refs: &mut ViewRefs,
+    ) -> Option<bool> {
+        if self.id != slot.heap_id {
+            return None;
+        }
+        let index = slot.index;
+        let _made = self.made.try_lock(index)?;
+        let key = self.made.get(index).unwrap_or(0);
+        if key == 0 {
+            // `make_again` can invalidate the key while keeping the old view.
+            return (self.raw_in(index) != Some(raw)).then_some(false);
+        }
+        if key != slot.key || self.raw_in(index) != Some(raw) {
+            return None;
+        }
+        self.texture_slot_here(index);
+        self.unmake(index, refs);
+        Some(true)
+    }
+
     /// Title slot `index`, picked by index, was put back to null by slot
     /// eviction and a shader has read it since (`crate::sampled`): it is
     /// queued as a title write now is, so that the pass over textures
@@ -4431,7 +4528,11 @@ impl HostHeap {
                     given += 1;
                     // Take the owner before another allocation can publish a
                     // new one in this slot (`next` is still held).
-                    if let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let mut slot = kept.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(resource) = slot.take() {
+                        if let Some(identity) = self.dynamic_identity.get(at as usize + i) {
+                            identity.store(0, std::sync::atomic::Ordering::Release);
+                        }
                         retired.push(resource);
                         gone.push(first + i as u32);
                     }
@@ -4641,6 +4742,9 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            if let Some(identity) = self.dynamic_identity.get(index.wrapping_sub(self.count) as usize) {
+                identity.store(resource.as_ref().map_or(0, |r| r.as_raw() as usize), std::sync::atomic::Ordering::Release);
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -4662,14 +4766,27 @@ impl HostHeap {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        use windows::core::Interface;
+        let count = crate::cpu_counts::enabled();
+        let identity = self.dynamic_identity.get(index.wrapping_sub(self.count) as usize);
+        let raw = resource.map_or(0, |r| r.as_raw() as usize);
+        if identity.is_some_and(|id| id.load(std::sync::atomic::Ordering::Acquire) == raw) {
+            if count { crate::cpu_counts::kept_wait(None); }
+            return;
+        }
         let old = {
-            use windows::core::Interface;
+            let start = count.then(std::time::Instant::now);
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(start) = start { crate::cpu_counts::kept_wait(Some(start.elapsed())); }
             // The same again: nothing to clone or retire.
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
             }
-            std::mem::replace(&mut *slot, resource.cloned())
+            let old = std::mem::replace(&mut *slot, resource.cloned());
+            if let Some(identity) = identity {
+                identity.store(raw, std::sync::atomic::Ordering::Release);
+            }
+            old
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -5203,12 +5320,17 @@ impl HostHeap {
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
+    /// resource (diagnostics and tests).
+    #[cfg(any(feature = "diagnostics", test))]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let shown = self.kept_in(index)?;
-        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+        use windows::core::Interface;
+        Some(self.raw_in(index)? == buffer.as_raw() as usize)
+    }
+
+    fn raw_in(&self, index: u32) -> Option<usize> {
+        use windows::core::Interface;
+        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        Some(kept.as_ref()?.as_raw() as usize)
     }
 
     /// What the queue of textures picked by index knows of title slot
@@ -10039,6 +10161,82 @@ pub(crate) fn list_views() -> bool {
 #[cfg(test)]
 mod zero_alloc_tests {
     use super::*;
+
+    /// A dynamic slot (past the title's `count`, with no `Made` key) that
+    /// shows a host texture is still reported by `slots_showing_checked`, not
+    /// a title slot a draw makes again: slot eviction then counts the texture
+    /// as blocked and leaves it.
+    #[test]
+    fn a_dynamic_slot_showing_a_texture_still_blocks_its_eviction() {
+        use windows::core::Interface;
+
+        let Some(h) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let s0 = heap.dynamic(1).unwrap();
+        assert!(s0 >= heap.count, "a dynamic slot lies past the title's");
+        assert_eq!(heap.made.get(s0), None, "and has no Made key");
+        let (buf, _) = h.upload_buffer(256).expect("upload buffer");
+        let raw = buf.as_raw() as usize;
+        heap.keep_ref(s0, Some(&buf));
+        let found = heap.slots_showing_checked(&std::collections::HashSet::from([raw]), 0, 0);
+        assert_eq!(found.len(), 1, "the dynamic slot is reported");
+        let (index, shown, key, ok, _, indexed) = found[0];
+        assert_eq!((index, shown, key), (s0, raw, 0));
+        assert!(!ok && !indexed, "neither made again by a draw nor picked by index: blocked");
+        heap.keep_ref(s0, None);
+    }
+
+    // The runtime reads the switch once. Exercise the same descriptor
+    // readback and slot-reuse fixtures in two fresh processes.
+    #[test]
+    fn retire_batch_gpu_readback_in_both_modes() {
+        for batch in [false, true] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--test-threads=1",
+                "batched_listed_tables_match_immediate_copies_on_the_card",
+                "retire_batch_dynamic_slot_reuse_keeps_the_current_resource",
+            ]);
+            if batch {
+                command.env("VICTORY_RETIRE_BATCH", "1");
+            } else {
+                command.env_remove("VICTORY_RETIRE_BATCH");
+            }
+            let output = command.output().expect("run descriptor fixtures");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("2 passed"),
+                "retire_batch={batch}: {stdout} {}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    #[test]
+    fn retire_batch_dynamic_slot_reuse_keeps_the_current_resource() {
+        use windows::core::Interface;
+
+        let h = host().expect("host device for dynamic slot test");
+        let heap = HostHeap::new_with(false, 4, Some(128), Some(16)).unwrap();
+        let resources: Vec<_> = (0..3).map(|_| h.upload_buffer(256).unwrap().0).collect();
+        let mut seed = 7u64;
+        for _ in 0..256 {
+            let slot = heap.dynamic(1).unwrap();
+            for _ in 0..24 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let value = resources.get(((seed >> 32) % 4) as usize);
+                if seed & 1 == 0 {
+                    heap.keep(slot, value.cloned());
+                } else {
+                    heap.keep_ref(slot, value);
+                }
+                assert_eq!(heap.kept_in(slot).as_ref().map(Interface::as_raw), value.map(Interface::as_raw));
+            }
+            heap.release(heap.id(), slot, 1, true);
+            assert!(heap.kept_in(slot).is_none());
+        }
+    }
 
     #[test]
     fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {

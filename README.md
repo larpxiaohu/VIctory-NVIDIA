@@ -127,6 +127,32 @@
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
 
+**VIctory-Launcher.cmd: the launcher window**
+
+In a copy of the whole folder (the zip, or a clone), double-click
+`VIctory-Launcher.cmd` for a window instead of `PLAY_FRAMEGEN.cmd`'s console
+menu. Nothing to install: it is PowerShell and Windows' own WPF.
+
+- **Play**: the seven modes of `PLAY_FRAMEGEN.cmd` and the 16 GB RAM profile
+  of `PLAY_16GB.cmd` as cards, with the one for this PC marked; the last one
+  chosen is remembered (in `launcher.ini`). PLAY starts that same `.cmd` in its
+  own console window, so its messages, logs and the F1 menu's restart work as
+  before; the launcher minimizes and comes back when the game has ended.
+- **This PC**: the graphics card and its memory, RAM, GPU scheduling, AVX2,
+  the game folder (Browse saves it in `game_dir.txt`), whether NVIDIA's DLSS
+  files and `victory.exe` are there, and a recommendation: an 8 GB card the
+  low-spec mode 7, under about 20 GB of RAM the 16 GB RAM profile, else mode 3.
+- **Settings**: `victory-settings.txt`, always written in the right folder
+  under the right name (never `victory-settings.txt.txt`), with its full path
+  shown. Add, change or remove lines, paste lines you were sent (checked:
+  `VICTORY_NAME=value`; an empty value puts a switch back to its default), or
+  reset to the defaults (a backup is made first). The F1 menu's lines are kept.
+- **Report**: what `REPORT.cmd` makes, shown with a Copy button.
+- **Help**: the logs folder, the run guide and `kbm.md` (keyboard and mouse).
+
+`PLAY_FRAMEGEN.cmd`, `PLAY_16GB.cmd` and `REPORT.cmd` work as before.
+`VIctory-Launcher.cmd selftest` checks the window without showing it.
+
 **Building it yourself instead**
 
 Install [Rust](https://rustup.rs) and the

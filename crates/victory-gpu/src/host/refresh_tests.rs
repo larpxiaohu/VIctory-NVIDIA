@@ -842,3 +842,265 @@ fn a_merge_into_read_only_memory_turns_the_plan_exclusion_off() {
         crate::gpu_ro::title_memory_gpu_writable(region, PAGE);
     }
 }
+
+/// A title write among a submission's steps ([`Batch::title_wrote_as`]): the
+/// pending refresh of the copy it writes is done before it (that copy holds
+/// the bytes of before the write), the pending refresh of another copy is
+/// left for the next flush when scoped (or flushed immediately when unscoped),
+/// and a refresh after the write gets what the write put.
+#[test]
+fn a_title_write_flushes_only_the_copies_it_writes() {
+    let _one = one_submission();
+    const LEN: usize = 4 * PAGE;
+    let region = title(2 * LEN, false);
+    let (a_at, b_at) = (region, region + LEN);
+    // SAFETY (all blocks): the test's own title memory and copies; the
+    // threads that refresh are done when a flush returns.
+    let fill = |at: usize, byte: u8| unsafe { std::ptr::write_bytes(at as *mut u8, byte, LEN) };
+    let held = |data: *mut u8| unsafe { std::slice::from_raw_parts(data, LEN).to_vec() };
+    let title_bytes = |at: usize| unsafe { std::slice::from_raw_parts(at as *const u8, LEN).to_vec() };
+    for scoped in [true, false] {
+        let (a_data, b_data) = (memory(LEN), memory(LEN));
+        let a = Shadow::unbacked(a_at as u64, a_data, LEN as u64, false);
+        let b = Shadow::unbacked(b_at as u64, b_data, LEN as u64, false);
+        fill(a_at, 1);
+        fill(b_at, 2);
+        a.update(a_at, LEN);
+        b.update(b_at, LEN);
+        // The title writes both before it submits.
+        fill(a_at, 3);
+        fill(b_at, 4);
+        crate::watch::ask_once(&[(a_at, a_at + LEN), (b_at, b_at + LEN)]);
+        let mut batch = Batch::default();
+        batch.add(&a, a_at, LEN);
+        batch.add(&b, b_at, LEN);
+        // A title buffer copy of the submission writes into `a`.
+        let (dst, n) = (a_at + PAGE + 64, 256);
+        batch.title_wrote_as(scoped, dst, n);
+        assert_eq!(held(a_data), vec![3; LEN], "the refresh of the copy written is done before the write");
+        if scoped {
+            assert_eq!(held(b_data), vec![2; LEN], "the refresh of another copy stays pending");
+            assert_eq!(batch.refreshes.len(), 1);
+            assert_eq!(batch.index.get(&(Arc::as_ptr(&b) as usize)), Some(&0));
+        } else {
+            assert_eq!(held(b_data), vec![4; LEN], "unscoped flushes every pending refresh");
+            assert!(batch.refreshes.is_empty());
+        }
+        // The copy, as `Step::Copy` makes it.
+        unsafe { std::ptr::write_bytes(dst as *mut u8, 5, n) };
+        crate::watch::wrote(dst, n);
+        // A list after it reads `a`; the submission's last flush.
+        batch.add(&a, a_at, LEN);
+        batch.flush();
+        crate::watch::ask_once_end();
+        assert!(batch.refreshes.is_empty() && batch.index.is_empty());
+        let mut a_now = vec![3; LEN];
+        a_now[PAGE + 64..PAGE + 64 + n].fill(5);
+        assert_eq!(title_bytes(a_at), a_now);
+        assert_eq!(held(a_data), a_now, "the refresh after the write has what it put");
+        assert_eq!(held(b_data), vec![4; LEN], "the pending refresh got the title's bytes at the last flush");
+    }
+}
+
+/// The same physical pages shown at two addresses: a title write through one
+/// has the pending refresh of a copy of the other done before it (else that
+/// refresh, left for later, would read the write's bytes through the other view).
+#[test]
+fn a_title_write_flushes_copies_of_its_pages_at_other_addresses() {
+    let _one = one_submission();
+    const LEN: usize = 4 * PAGE;
+    // SAFETY: a section of the test's own, seen twice.
+    let (first, second) = unsafe {
+        let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, LEN as u32, std::ptr::null());
+        let first = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+        let second = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+        assert!(first != 0 && second != 0);
+        crate::title_memory_section(section as usize, LEN as u64, true);
+        for at in [first, second] {
+            crate::title_memory_remapped(at, LEN);
+            crate::title_memory_view(at, LEN, section as usize, 0);
+        }
+        (first, second)
+    };
+    let (dst, n) = (first + PAGE + 64, 256);
+    assert!(
+        crate::watch::elsewhere_blocks(dst, n).is_some_and(|a| a.contains(&(second + PAGE))),
+        "the runtime's views name the written block at the other address"
+    );
+    let (a_data, b_data) = (memory(LEN), memory(LEN));
+    let a = Shadow::unbacked(first as u64, a_data, LEN as u64, false);
+    let b = Shadow::unbacked(second as u64, b_data, LEN as u64, false);
+    // SAFETY (all blocks): the test's own views and copies.
+    let held = |data: *mut u8| unsafe { std::slice::from_raw_parts(data, LEN).to_vec() };
+    unsafe { std::ptr::write_bytes(first as *mut u8, 1, LEN) };
+    a.update(first, LEN);
+    b.update(second, LEN);
+    unsafe { std::ptr::write_bytes(first as *mut u8, 3, LEN) };
+    crate::watch::ask_once(&[(first, first + LEN), (second, second + LEN)]);
+    let mut batch = Batch::default();
+    batch.add(&a, first, LEN);
+    batch.add(&b, second, LEN);
+    batch.title_wrote_as(true, dst, n);
+    assert!(batch.refreshes.is_empty(), "both copies show the written page");
+    unsafe { std::ptr::write_bytes(dst as *mut u8, 5, n) };
+    crate::watch::wrote(dst, n);
+    batch.flush();
+    crate::watch::ask_once_end();
+    assert_eq!(held(a_data), vec![3; LEN]);
+    assert_eq!(held(b_data), vec![3; LEN], "the copy of the other view holds the bytes of before the write");
+}
+
+/// Random steps of submissions, each run twice from the same title bytes on
+/// copies of their own: with every title write flushing all that is pending
+/// and forgetting all ([`Batch::title_written`], as before), and with
+/// [`Batch::title_wrote_as`]'s scoped flush and invalidation. Both end with
+/// the same bytes in every copy.
+#[test]
+fn scoped_title_writes_end_as_writes_that_flush_everything() {
+    let _one = one_submission();
+    const LEN: usize = 16 * PAGE;
+    let region = title(LEN, false);
+    // (Copies of parts of the region, some over one another.)
+    let spans = [(0, 4 * PAGE), (4 * PAGE, 3 * PAGE + 100), (8 * PAGE + 50, 2 * PAGE), (10 * PAGE, 6 * PAGE), (2 * PAGE, 9 * PAGE)];
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    // SAFETY (all blocks): the test's own title memory and copies.
+    let set = |at: usize, bytes: &[u8]| unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+    let get = |at: usize, n: usize| unsafe { std::slice::from_raw_parts(at as *const u8, n).to_vec() };
+    for round in 0..24 {
+        enum S {
+            Refresh(usize, usize, usize),
+            Write(usize, Vec<u8>),
+        }
+        let start: Vec<u8> = (0..LEN).map(|_| random.below(256) as u8).collect();
+        let ahead: Vec<bool> = spans.iter().map(|_| random.below(2) == 0).collect();
+        let steps: Vec<S> = (0..24)
+            .map(|_| {
+                if random.below(3) == 0 {
+                    let n = 1 + random.below(3000);
+                    let at = random.below(LEN - n);
+                    S::Write(at, (0..n).map(|_| random.below(256) as u8).collect())
+                } else {
+                    let c = random.below(spans.len());
+                    let from = random.below(spans[c].1);
+                    S::Refresh(c, from, 1 + random.below(spans[c].1 - from))
+                }
+            })
+            .collect();
+        let mut ends = Vec::new();
+        for scoped in [false, true] {
+            set(region, &start);
+            let copies: Vec<(Arc<Shadow>, *mut u8)> = spans
+                .iter()
+                .map(|&(at, n)| {
+                    let data = memory(n);
+                    let shadow = Shadow::unbacked((region + at) as u64, data, n as u64, false);
+                    shadow.update(region + at, n);
+                    (shadow, data)
+                })
+                .collect();
+            // What the title wrote before it submitted.
+            for k in 0..4 {
+                let at = region + random_at(round * 8 + k, LEN - 64);
+                set(at, &[round as u8 ^ 0x5a; 64]);
+            }
+            crate::watch::ask_once(&[(region, region + LEN)]);
+            let mut batch = Batch::default();
+            for (c, (shadow, _)) in copies.iter().enumerate() {
+                if ahead[c] {
+                    let (at, n) = spans[c];
+                    shadow.update(region + at, n);
+                    batch.ahead.insert(Arc::as_ptr(shadow) as usize, (region + at, region + at + n));
+                }
+            }
+            for step in &steps {
+                match step {
+                    S::Refresh(c, from, n) => batch.add(&copies[*c].0, region + spans[*c].0 + from, *n),
+                    S::Write(at, bytes) => {
+                        batch.title_wrote_as(scoped, region + at, bytes.len());
+                        set(region + at, bytes);
+                        crate::watch::wrote(region + at, bytes.len());
+                    }
+                }
+            }
+            batch.flush();
+            crate::watch::ask_once_end();
+            ends.push(copies.iter().zip(spans).map(|((_, data), (_, n))| get(*data as usize, n)).collect::<Vec<_>>());
+        }
+        assert!(ends[0] == ends[1], "round {round}: the copies differ");
+    }
+}
+
+/// A place in `0..below` picked from `seed` alone (the same in both runs
+/// of a round of [`scoped_title_writes_end_as_writes_that_flush_everything`]).
+fn random_at(seed: usize, below: usize) -> usize {
+    Random((seed as u64).wrapping_mul(0x2545_F491_4F6C_DD1D) | 1).below(below)
+}
+
+/// Exercises `run_steps` directly: `Step::Copy` scopes flushes and evictions
+/// when `scoped = true` (and flushes everything when `scoped = false`), while
+/// `Step::Run` ALWAYS flushes every pending refresh and clears all `ahead`
+/// and `textures` entries even when `scoped = true`.
+#[test]
+fn step_copy_scopes_and_step_run_is_unchanged() {
+    use super::{Step, run_steps};
+    let _one = one_submission();
+    const LEN: usize = 2 * PAGE;
+    let region = title(3 * LEN, false);
+    let (a_at, b_at, src_at) = (region, region + LEN, region + 2 * LEN);
+    let fill = |at: usize, byte: u8| unsafe { std::ptr::write_bytes(at as *mut u8, byte, LEN) };
+    let held = |data: *mut u8| unsafe { std::slice::from_raw_parts(data, LEN).to_vec() };
+
+    let (a_data, b_data) = (memory(LEN), memory(LEN));
+    let a = Shadow::unbacked(a_at as u64, a_data, LEN as u64, false);
+    let b = Shadow::unbacked(b_at as u64, b_data, LEN as u64, false);
+    fill(a_at, 1);
+    fill(b_at, 2);
+    fill(src_at, 9);
+    a.update(a_at, LEN);
+    b.update(b_at, LEN);
+    fill(a_at, 3);
+    fill(b_at, 4);
+
+    // 1. Step::Copy with scoped = true flushes `a`, leaves `b` pending and `b`'s ahead/texture intact.
+    crate::watch::ask_once(&[(a_at, a_at + LEN), (b_at, b_at + LEN)]);
+    let mut batch = Batch::default();
+    let tex_a = Arc::new(10u32);
+    let tex_b = Arc::new(20u32);
+    assert!(batch.texture_due_range(&tex_a, a_at, LEN));
+    assert!(batch.texture_due_range(&tex_b, b_at, LEN));
+    batch.ahead.insert(1, (a_at, a_at + LEN));
+    batch.ahead.insert(2, (b_at, b_at + LEN));
+    let steps = vec![
+        Step::Refresh(a.clone(), a_at, LEN),
+        Step::Refresh(b.clone(), b_at, LEN),
+        Step::Copy(a_at + 128, src_at, 256),
+    ];
+    run_steps(&steps, &mut batch, &[], |_| false, true);
+    assert_eq!(held(a_data), vec![3; LEN], "Step::Copy flushed overlapping copy `a` before writing");
+    assert_eq!(held(b_data), vec![2; LEN], "Step::Copy left non-overlapping copy `b` pending");
+    assert_eq!(batch.refreshes.len(), 1);
+    assert!(!batch.ahead.contains_key(&1));
+    assert!(batch.ahead.contains_key(&2));
+    assert!(batch.texture_due_range(&tex_a, a_at, LEN), "overlapping texture invalidated");
+    assert!(!batch.texture_due_range(&tex_b, b_at, LEN), "non-overlapping texture kept");
+
+    // 2. Step::Run with scoped = true STILL flushes `b` and clears all ahead & textures.
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_flag = ran.clone();
+    let run_only = vec![Step::Run(Box::new(move || {
+        ran_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }))];
+    run_steps(&run_only, &mut batch, &[], |_| false, true);
+    assert!(ran.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(held(b_data), vec![4; LEN], "Step::Run flushed all pending refreshes");
+    assert!(batch.refreshes.is_empty());
+    assert!(batch.ahead.is_empty(), "Step::Run cleared all ahead entries");
+    assert!(batch.textures.is_empty(), "Step::Run cleared all texture entries");
+
+    // Final refresh of `a` picks up the bytes copied by Step::Copy.
+    batch.add(&a, a_at, LEN);
+    batch.flush();
+    let mut a_expected = vec![3; LEN];
+    a_expected[128..128 + 256].fill(9);
+    assert_eq!(held(a_data), a_expected);
+}

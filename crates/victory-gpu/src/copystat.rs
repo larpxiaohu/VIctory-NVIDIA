@@ -134,6 +134,10 @@ pub(crate) enum C {
     GroupsEndWrites,
     GroupsBeginWrites,
     GroupsOther,
+    /// Entries of tables not made afresh (`draw.rs` table_entry), and those of
+    /// them left as they were (`VICTORY_TABLE_SAME=1`).
+    TableEntries,
+    TableEntriesSame,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -795,7 +799,7 @@ fn log_spare_pools() {
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
-fn log_memory() {
+pub(crate) fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
@@ -1476,6 +1480,11 @@ pub(crate) fn log(frames: f64) {
         c[C::GroupsBeginWrites as usize],
         c[C::GroupsOther as usize]
     );
+    tracing::info!(
+        "  table entries not made afresh, per frame: {:.0}, {:.0} of them left as they were (VICTORY_TABLE_SAME)",
+        c[C::TableEntries as usize],
+        c[C::TableEntriesSame as usize]
+    );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
     barriers.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
@@ -1526,7 +1535,9 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
-    log_memory();
+    if !crate::host::sweeper::ask_census() {
+        log_memory();
+    }
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));

@@ -391,7 +391,12 @@ impl Recording {
                 (chunk, inner.back as This, start)
             };
             let (closed, draws) = if measured {
-                self.translate_on::<true>(back, &chunk)
+                let before = crate::cpu_counts::wall::cycles();
+                let result = self.translate_on::<true>(back, &chunk);
+                if let (Some(start), Some(end)) = (before, crate::cpu_counts::wall::cycles()) {
+                    crate::cpu_counts::LIST_CYCLES.add(end.saturating_sub(start));
+                }
+                result
             } else {
                 self.translate_on::<false>(back, &chunk)
             };

@@ -16,7 +16,9 @@ param(
     [switch]$Check,
     [switch]$NoBackup,
     # 启用人脸网格重定位计算，修复人物只剩眼睛、牙齿而脸部网格缺失的问题。
-    [switch]$FaceMeshFix
+    [switch]$FaceMeshFix,
+    # 16 GB RAM profile: Series S, no frame generation, lower texture/worker/staging memory caps.
+    [switch]$Ram16
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -83,14 +85,19 @@ if (-not (Test-GameDir $GameDir)) {
 }
 $gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
 
-switch ($Mode) {
-    '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
-    '2' { $opts = @{}; $what = 'Series X 2560x1440, DLSS Quality, no frame generation' }
-    '3' { $opts = @{ SeriesS = $true; FrameGen = $true }; $what = 'Series S, DLSS Quality, frame generation 2x' }
-    '4' { $opts = @{ Dlss = 'performance'; FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Performance, frame generation 2x' }
-    '5' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
-    '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
-    '7' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S, DLSS Performance, frame generation 2x, the 8 GB profile (less texture memory)' }
+if ($Ram16) {
+    $opts = @{ SeriesS = $true; Ram16 = $true }
+    $what = '16 GB RAM profile: Series S, DLSS Quality, no frame generation, lower texture/worker/staging memory'
+} else {
+    switch ($Mode) {
+        '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
+        '2' { $opts = @{}; $what = 'Series X 2560x1440, DLSS Quality, no frame generation' }
+        '3' { $opts = @{ SeriesS = $true; FrameGen = $true }; $what = 'Series S, DLSS Quality, frame generation 2x' }
+        '4' { $opts = @{ Dlss = 'performance'; FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Performance, frame generation 2x' }
+        '5' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
+        '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
+        '7' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S, DLSS Performance, frame generation 2x, the 8 GB profile (less texture memory)' }
+    }
 }
 $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
 $victory = Join-Path $repo 'target\release\victory.exe'
@@ -121,7 +128,7 @@ $hagsText = switch ($hags) {
 if ($Check) {
     Write-Host "repo:    $repo"
     Write-Host "game:    $gameExe"
-    Write-Host "mode:    $Mode ($what)"
+    Write-Host "mode:    $(if ($Ram16) { '16gb' } else { $Mode }) ($what)"
     Write-Host "DLSS:    $(if ($noDlss) { 'unavailable on this card' } elseif (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
     if ($noDlss) {
         $fsrState = if (Test-FsrFiles (Get-FsrDir $repo)) { 'present' } else { 'downloaded on first start' }
@@ -191,7 +198,7 @@ $more = @{ VICTORY_PLACED_ORDER = '1' }
 if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
-if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
+if (-not $Ram16 -and ($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 if ($FaceMeshFix) {
@@ -207,7 +214,7 @@ if ($opts.FrameGen -and -not $noDlss) {
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
     Write-Host ('GPU: {0}; frame generation {1}x' -f $gpuName, $fgx)
 }
-if ($Mode -in @('5', '6')) {
+if (-not $Ram16 -and $Mode -in @('5', '6')) {
     # Raise the game to High priority once it is up (the submitting thread is the limit).
     $null = Start-Job -ArgumentList $repo -ScriptBlock {
         param($r)

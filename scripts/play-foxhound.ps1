@@ -61,6 +61,9 @@ param(
     # -Card8GB turns it on on any card, -NoCard8GB off on any card (and wins over -Card8GB).
     [switch]$Card8GB,
     [switch]$NoCard8GB,
+    # The 16 GB RAM profile ($ram16Settings below): Series S, frame generation off, lower texture/worker/staging caps.
+    # Also turned on by VICTORY_RAM16_PROFILE=1 in victory-settings.txt or the environment; off by default.
+    [switch]$Ram16,
     # Skip the VICTORY_SMALL_RAM_WINDOWS=1 profile, including on F1 restarts.
     [switch]$NoSmallRamWindows,
     # Skip the one-time Direct3D 12 runtime download on Windows 10.
@@ -90,6 +93,7 @@ function Format-RestartArgs([hashtable]$Given, [hashtable]$More) {
     if ($Given.NoPictureFixes) { $a += '-NoPictureFixes' } elseif ($Given.PictureFixes) { $a += '-PictureFixes' }
     if ($Given.LowWaterLight) { $a += '-LowWaterLight' }
     if ($Given.NoCard8GB) { $a += '-NoCard8GB' } elseif ($Given.Card8GB) { $a += '-Card8GB' }
+    if ($Given.Ram16) { $a += '-Ram16' }
     if ($More -and $More.Count) { $a += '-More @{' + (@($More.Keys | Sort-Object | ForEach-Object { "$(& $q $_)=$(& $q $More[$_])" }) -join ';') + '}' }
     $a -join ' '
 }
@@ -113,6 +117,7 @@ function Join-Settings([hashtable]$Settings, $Menu, [hashtable]$More) {
 $given = @{
     NoSmallRamWindows = [bool]$NoSmallRamWindows
     NoD3D12 = [bool]$NoD3D12
+    Ram16 = [bool]$Ram16
     Build = $Build; SeriesS = [bool]$SeriesS; Res = $Res; Dlss = $Dlss; FrameGen = [bool]$FrameGen; FrameGenX = $FrameGenX
     FrameGenReady = [bool]$FrameGenReady; NoFrameGenReady = [bool]$NoFrameGenReady; FgType = $FgType; Fps = $Fps
     FixedStep = [bool]$FixedStep; PictureFixes = [bool]$PictureFixes; NoPictureFixes = [bool]$NoPictureFixes; LowWaterLight = [bool]$LowWaterLight; Card8GB = [bool]$Card8GB; NoCard8GB = [bool]$NoCard8GB
@@ -135,7 +140,15 @@ if (Test-Path -LiteralPath $menuFile) {
         if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
     }
 }
+$ram16Request = if ($menu.Contains('VICTORY_RAM16_PROFILE')) { $menu['VICTORY_RAM16_PROFILE'] } else { $env:VICTORY_RAM16_PROFILE }
+$ram16On = [bool]$Ram16 -or ($ram16Request -eq '1')
 $fpsWanted = $Fps
+if ($ram16On) {
+    # 16 GB RAM profile defaults to Series S with frame generation off; explicit F1 menu choices still override.
+    $SeriesS = $true
+    $FrameGen = $false
+    $FrameGenReady = $false
+}
 if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
@@ -340,6 +353,41 @@ $settings = @{
     # A preload (-Preload, F1's PRELOAD SHADERS) builds only the pipelines earlier runs drew with into the driver's
     # cache, not all ~88k known ones: minutes instead of half an hour after a shader change. '0' for all.
     VICTORY_PRELOAD_USED = '1'
+    # v2.1: the changes that passed on 3-4 Dec (RTX 4070 12 GB, 31 GB RAM, mode 3; BOAT and HEAVY against the load
+    # baselines). Each one off with NAME=0 in victory-settings.txt (an empty value also unsets it).
+    # Title threads capped at normal priority, audio's time critical kept (Darner PR #199): 2 runs, BOAT turn 28.6 -> 31.3 / 33.3 fps, turn frames > 50 ms 28 -> 6 / 1, HEAVY +1-4 %, no audio warnings. Its 0 is the cap: 'off' or an empty value turns it off.
+    VICTORY_TITLE_PRIORITY_MAX = '0'
+    # The once-a-second sweep on its own thread: submit-thread sweep 1,243 -> 274 ms a run (longest 60 -> 0.46 ms); HEAVY turn frames > 50 ms 7 -> 0, BOAT 28 -> 9.
+    VICTORY_SWEEP_OFF_THREAD = '1'
+    # Slot eviction's VRAM line counted as room() counts it (#3829); fired live in both dsweep runs. Acts only with VICTORY_SLOT_EVICT=1 (off above).
+    VICTORY_SLOT_EVICT_KEPT = '1'
+    # Slot eviction's 33-49 ms texture scan off the submit thread, cycle-free locks; 0 errors, shots clean. Acts only with VICTORY_SLOT_EVICT=1 (off above).
+    VICTORY_SLOT_EVICT_ASIDE = '1'
+    # Unchanged table entries not looked up again: HEAVY descriptor lookups 80,095 -> 57,568 a frame (-28 %), fps the same, shots identical.
+    VICTORY_TABLE_SAME = '1'
+    # Graphics root arguments the list already holds not set again: 359-439 calls a frame skipped (HEAVY), draw workers -4.5 ms a frame summed.
+    VICTORY_ROOT_ARG_SKIP = '1'
+    # A title copy flushes only the refreshes it writes over: HEAVY flushes 31.6 -> 20.0 a frame (-37 %), submit list steps -0.6 ms; BOAT shots clean.
+    VICTORY_SCOPED_WRITES = '1'
+    # Retired descriptor resources collected in batches: list-worker cycles -4.2 to -4.4 % (~51,000 locks a frame gone), BOAT turn 30.6-31.5 -> 32.3-32.7 fps.
+    VICTORY_RETIRE_BATCH = '1'
+    # Write-watch asks with a 256 KiB gap: helper CPU -16.8 %, submit asking 2.2 -> 1.8 ms, 1,390 -> 1,020 MB scanned a frame (HEAVY).
+    VICTORY_WATCH_FEW = '1'
+    # The memory five below (ram16b step 2, all five on; 2 HEAVY runs): peak private 25.7 -> 23.4 / 23.1 GB, median free RAM 1.3 -> 3.3 / 3.8 GB, fps the same.
+    # Windows of 4 MiB or less in buffers of their own, not 64 MiB shared blocks (with the four below: the RAM saving above).
+    VICTORY_WINDOWS_UNPOOLED = '1'
+    # Windows of asks with a length cut on a 1 MiB grid, not 4 MiB (with the others: the RAM saving above). '0' keeps 4 MiB.
+    VICTORY_WINDOW_KB = '1024'
+    # A root view's window begins at its ask, not at the 4 MiB line below it (with the others: the RAM saving above).
+    VICTORY_WINDOW_TAILS = '1'
+    # Tail and fine-grid asks found under the read lock first (FoxHound c9d1c41; with the others: the RAM saving above).
+    VICTORY_LOOSE_READ = '1'
+    # Mesh streams end at the next live texture (FoxHound 0aab0c5; with the others: the RAM saving above).
+    VICTORY_STREAM_BOUND = '1'
+    # DirectStorage reads through worker buffers kept steady (Darner, ported by dfile/dfile3; spare memory capped and
+    # shrunk when RAM runs low, STAGING_NEXT off): HEAVY 40.3 / 40.7 fps, turn frames > 50 ms 0, peak RAM as v2.1.
+    VICTORY_DSTORAGE_BUFFERS = '1'
+    VICTORY_DSTORAGE_STEADY = '1'
 }
 # The 8 GB profile: switches that go over the ones above on a card with less than $card8BelowMB MB of its own
 # (dedicated) memory (the limit is in scripts\launch-checks.ps1), or with -Card8GB. What the F1 menu saved and -More
@@ -350,6 +398,16 @@ $card8 = [ordered]@{
     # softer), and the layer's memory windows stay in system memory instead of card memory (about 1 GB).
     VICTORY_TEXTURE_ROOM_PERCENT = '80'
     VICTORY_WINDOWS_BAR_MB = '0'
+}
+# The 16 GB RAM profile (ram16 rank 4): off by default; turned on by -Ram16 (PLAY_16GB.cmd) or
+# VICTORY_RAM16_PROFILE=1 in victory-settings.txt / env. Uses existing switches only: Series S + FG off (above),
+# 80 % texture room, 512 MB VRAM reserve, 4 pipeline workers, 15 s allocator trim, 64 MB DirectStorage staging.
+$ram16Settings = [ordered]@{
+    VICTORY_TEXTURE_ROOM_PERCENT = '80'
+    VICTORY_TEXTURE_KEEP_FREE_MB = '512'
+    VICTORY_PIPELINE_WORKERS = '4'
+    VICTORY_ALLOCATOR_TRIM_S = '15'
+    VICTORY_DSTORAGE_STAGING_MB = '64'
 }
 # The card the game will take: the one the menu file names, else -More, else this window (VICTORY_ADAPTER, kept
 # for the game below).
@@ -445,6 +503,11 @@ $card8On = -not $NoCard8GB -and ($Card8GB -or $cardSmall)
 $card8How = if ($NoCard8GB) { '(-NoCard8GB)' } elseif ($Card8GB) { '(asked with -Card8GB)' } else { '(-NoCard8GB turns it off)' }
 if ($card8On -and $card8.Count -eq 0) { $card8How += '; no switches in it yet' }
 if ($card8On) { foreach ($k in $card8.Keys) { $settings[$k] = $card8[$k] } }
+if ($ram16On) {
+    foreach ($k in $ram16Settings.Keys) { $settings[$k] = $ram16Settings[$k] }
+    Write-Host 'The 16 GB RAM profile is on (Series S, frame generation off, lower texture/worker/staging memory).'
+    if ($reportDetails) { $launchReasons += '16 GB RAM profile on (-Ram16 / VICTORY_RAM16_PROFILE=1).' }
+}
 # Asked on a card not under the limit (or not read): said here; under it, the checks below say it.
 if ($card8On -and -not $cardSmall) { Write-Host "The 8 GB profile is on $card8How." }
 # The checks before the game loads (scripts\launch-checks.ps1): a line for each thing wrong, none when all is well.
@@ -473,14 +536,22 @@ if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
     if ($smallRamWindows) {
         $settings.VICTORY_WINDOW_KB = '1024'
         $settings.VICTORY_WINDOW_TAILS = '1'
+        # Without VICTORY_WINDOWS_UNPOOLED=1, <=4 MiB windows land in 64 MiB shared blocks and
+        # fragment shared GPU RAM upward (shadow.rs:617). Pair with LOOSE_READ + STREAM_BOUND.
+        $settings.VICTORY_WINDOWS_UNPOOLED = '1'
+        $settings.VICTORY_LOOSE_READ = '1'
+        $settings.VICTORY_STREAM_BOUND = '1'
     }
 }
 Join-Settings $settings $menu $More
 if ($smallRamWindows) {
     $grid = if ($settings.VICTORY_WINDOW_KB) { $settings.VICTORY_WINDOW_KB } else { 'default' }
     $tails = if ($settings.VICTORY_WINDOW_TAILS) { $settings.VICTORY_WINDOW_TAILS } else { 'default' }
+    $unpooled = if ($settings.VICTORY_WINDOWS_UNPOOLED) { $settings.VICTORY_WINDOWS_UNPOOLED } else { 'default' }
+    $looseRead = if ($settings.VICTORY_LOOSE_READ) { $settings.VICTORY_LOOSE_READ } else { 'default' }
+    $streamBound = if ($settings.VICTORY_STREAM_BOUND) { $settings.VICTORY_STREAM_BOUND } else { 'default' }
     $reach = if ($settings.VICTORY_WINDOW_REACH_KB) { $settings.VICTORY_WINDOW_REACH_KB } else { 'default' }
-    $checkLines += "Small-RAM windows selected for $([math]::Round($ramGiB, 2)) GiB RAM. Grid (KiB)=$grid, tails=$tails, extra mesh reach (KiB)=$reach. -NoSmallRamWindows skips this profile."
+    $checkLines += "Small-RAM windows selected for $([math]::Round($ramGiB, 2)) GiB RAM. Grid (KiB)=$grid, tails=$tails, unpooled=$unpooled, loose_read=$looseRead, stream_bound=$streamBound, extra mesh reach (KiB)=$reach. -NoSmallRamWindows skips this profile."
 }
 foreach ($line in $checkLines) { Write-Host $line }
 if ($noDlss) {
@@ -539,7 +610,7 @@ $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
 $given.Exe = $Exe
 $settings.VICTORY_MENU_ARGS = Format-RestartArgs $given $More
 # Switches left over in this window are cleared; path settings and the named card stay (victory.toml gives the paths otherwise).
-$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_SMALL_RAM_WINDOWS', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
+$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_RAM16_PROFILE', 'VICTORY_SMALL_RAM_WINDOWS', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 if ($menuRestart) { $env:VICTORY_MENU_RESTART = $menuRestart }

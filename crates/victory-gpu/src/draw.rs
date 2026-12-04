@@ -203,6 +203,37 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// Entries of tables not made afresh that the list of this epoch
+    /// ([`HostList::epoch`]) brought up to date, and whether that read the
+    /// tested depth target ([`table_same`]).
+    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
+/// what, the record, the depth target the draw only tests.
+type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
+
+fn same_entry_lookup(epoch: u64, key: &SameEntry) -> Option<bool> {
+    SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
+        if *at != epoch {
+            *at = epoch;
+            seen.clear();
+        }
+        seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
+    })
+}
+
+fn same_entry_store(epoch: u64, key: SameEntry, depth: bool) {
+    SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
+        if *at != epoch {
+            *at = epoch;
+            seen.clear();
+        }
+        if seen.len() < 256 {
+            seen.push((key, depth));
+        }
+    });
 }
 
 /// Whether [`State::bring_bake_sources`] synchronously uploads the exact
@@ -696,6 +727,13 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// The host list (its address) and its recording epoch
+    /// ([`HostList::recording_epoch`]) the host tracking above is valid for
+    /// (`VICTORY_ROOT_ARG_SKIP=1`, ported from Darner `deee533a2` + `585394a`).
+    host_list: (usize, u64),
+    /// `VICTORY_ROOT_ARG_SKIP=1`: the graphics root arguments the host list
+    /// holds since its root signature was last set ([`crate::root_args`]).
+    root_args: crate::root_args::RootArgs,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -1572,7 +1610,8 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    // (`VICTORY_STREAM_BOUND`: a root SRV reaches up to the next live texture.)
+    let shadow = if srv { crate::shadow::find_stream(address)? } else { crate::shadow::find(address, 1)? };
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -1817,6 +1856,8 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_list = (0, 0);
+        self.root_args.clear();
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -2105,6 +2146,8 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_list = (0, 0);
+        self.root_args.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2314,6 +2357,9 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
+        if crate::root_args::on() {
+            self.follow_host_list(list);
+        }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -2400,6 +2446,43 @@ impl State {
         true
     }
 
+    /// Clears the tracking of what the host list has bound (`host_roots`,
+    /// `host_pipeline`, `host_heaps`, `root_args`) when `list` is another host
+    /// list, or the same one in a new recording ([`HostList::recording_epoch`]
+    /// changed): that recording has none of it bound. Draws and mesh
+    /// dispatches come through [`State::prepare_for`], dispatches straight to
+    /// [`State::bind`]; both call this when `VICTORY_ROOT_ARG_SKIP=1`
+    /// (ported from Darner `585394a`, `infamous20x`).
+    fn follow_host_list(&mut self, list: &HostList) {
+        self.follow_host_list_key((std::ptr::from_ref(list) as usize, list.recording_epoch()));
+    }
+
+    fn follow_host_list_key(&mut self, list_now: (usize, u64)) {
+        if self.host_list != list_now {
+            self.host_list = list_now;
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+            self.root_args.clear();
+        }
+    }
+
+    fn clear_for_heap_change(&mut self) {
+        self.host_heaps = self.heaps;
+        self.host_heaps_set = true;
+        self.host_roots = [0; 2];
+        self.root_args.clear();
+    }
+
+    fn note_root_signature_set(&mut self, compute: bool, root: usize) {
+        if !compute {
+            // Every graphics root argument is undefined after SetGraphicsRootSignature.
+            self.root_args.clear();
+        }
+        self.host_roots[usize::from(compute)] = root;
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -2408,6 +2491,11 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if crate::root_args::on() {
+            // Dispatches come here without `prepare_for`: clear host tracking
+            // if this is another host list or a new recording (`585394a`).
+            self.follow_host_list(list);
+        }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2460,9 +2548,7 @@ impl State {
                 // SAFETY: an open list and shader-visible heaps.
                 unsafe { l.SetDescriptorHeaps(&heaps) };
             }
-            self.host_heaps = self.heaps;
-            self.host_heaps_set = true;
-            self.host_roots = [0; 2];
+            self.clear_for_heap_change();
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2472,6 +2558,9 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
+        if !compute && crate::root_args::on() {
+            crate::root_args::report();
+        }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -2482,7 +2571,7 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.note_root_signature_set(compute, root);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2581,11 +2670,14 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
+                // (`VICTORY_ROOT_ARG_SKIP=1`: not when the list holds these
+                // very dwords there already.)
+                let skip = !compute && crate::root_args::on() && !self.root_args.constants(param, values);
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
                         l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
+                    } else if !skip {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
@@ -2594,16 +2686,10 @@ impl State {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
+                        // (The directory lives as long as the process and
+                        // the list holds it.)
                         if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
-                                }
-                            }
+                            self.root_arg(l, compute, param, crate::root_args::Kind::Srv, m.directory);
                         }
                         continue;
                     }
@@ -2611,15 +2697,9 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            // (The table lives as long as the heap the list
+                            // holds.)
+                            Some(gpu) => self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu),
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -2641,15 +2721,9 @@ impl State {
                             crate::write_marks::MARKS_DROPPED.fetch_add(1, Ordering::Relaxed);
                             return false;
                         }
-                        // SAFETY: an open list; the table lives as long as
-                        // the heap the list holds (the sink's, the process).
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootShaderResourceView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootShaderResourceView(param, gpu);
-                            }
-                        }
+                        // (The table lives as long as the heap the list holds,
+                        // or the sink's for the process.)
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
                         continue;
                     }
                     if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
@@ -2657,15 +2731,9 @@ impl State {
                         // descriptor tables only (already mirrored by `tables`),
                         // so bind the strides buffer without sweeping the heap.
                         match self.heap_strides(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            // (The table lives as long as the heap the list
+                            // holds.)
+                            Some(gpu) => self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu),
                             None => once!("a shader inspects table view kinds without a view heap set"),
                         }
                         continue;
@@ -2704,15 +2772,9 @@ impl State {
                             None,
                         ));
                     }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
-                        }
-                    }
+                    // (The address is in live memory.)
+                    let kind = if srv { crate::root_args::Kind::Srv } else { crate::root_args::Kind::Cbv };
+                    self.root_arg(l, compute, param, kind, gpu);
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -2729,31 +2791,18 @@ impl State {
                 }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
+                    // (The buffer lives as long as the process and the list
+                    // holds it.)
                     if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
-                            }
-                        }
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Uav, m.faults);
                     }
                     continue;
                 }
                 if slot == victory_shader::emit::SLOT_SAMPLED {
                     // Ours: where shaders mark the texture slots they read.
+                    // (The buffer lives as long as the process.)
                     if let Some(gpu) = crate::sampled::gpu() {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
-                            }
-                        }
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
                     }
                     continue;
                 }
@@ -2765,14 +2814,8 @@ impl State {
                         crate::write_marks::MARKS_DROPPED.fetch_add(1, Ordering::Relaxed);
                         return false;
                     }
-                    // SAFETY: an open list; the buffer lives for the process.
-                    unsafe {
-                        if compute {
-                            l.SetComputeRootUnorderedAccessView(param, gpu);
-                        } else {
-                            l.SetGraphicsRootUnorderedAccessView(param, gpu);
-                        }
-                    }
+                    // (The buffer lives as long as the process.)
+                    self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
                     continue;
                 }
                 let bound = match self.root_bounds.iter().find(|(s, _)| *s == slot) {
@@ -2791,6 +2834,32 @@ impl State {
         // twins hold what they lack from here on.
         list.twins_written();
         true
+    }
+
+    /// Sets a root view (or one-view table, `value` its descriptor handle)
+    /// at `param`: compute's always, graphics' unless the host list holds
+    /// that very one there already (`VICTORY_ROOT_ARG_SKIP=1`,
+    /// [`crate::root_args`]).
+    fn root_arg(&mut self, l: &ID3D12GraphicsCommandList, compute: bool, param: u32, kind: crate::root_args::Kind, value: u64) {
+        use crate::root_args::Kind;
+        if !compute && crate::root_args::on() && !self.root_args.view(param, kind, value) {
+            return;
+        }
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
+        // SAFETY: an open list; the callers pass live views and handles in
+        // the bound heap, as they did to the calls themselves.
+        unsafe {
+            match (compute, kind) {
+                (false, Kind::Cbv) => l.SetGraphicsRootConstantBufferView(param, value),
+                (false, Kind::Srv) => l.SetGraphicsRootShaderResourceView(param, value),
+                (false, Kind::Uav) => l.SetGraphicsRootUnorderedAccessView(param, value),
+                (false, Kind::Table) => l.SetGraphicsRootDescriptorTable(param, table),
+                (true, Kind::Cbv) => l.SetComputeRootConstantBufferView(param, value),
+                (true, Kind::Srv) => l.SetComputeRootShaderResourceView(param, value),
+                (true, Kind::Uav) => l.SetComputeRootUnorderedAccessView(param, value),
+                (true, Kind::Table) => l.SetComputeRootDescriptorTable(param, table),
+            }
+        }
     }
 
     /// Write marks: the views of a stage's root UAVs (`root_uavs`, title
@@ -2945,16 +3014,10 @@ impl State {
     /// `param`: its list slot as a one-view table, or its view as a root
     /// descriptor. False (the draw must be dropped) if the view heap has gone
     /// meanwhile: the parameter is left unset.
-    fn bind_root_uav(&self, list: &HostList, bound: &crate::write_marks::RootBound, param: u32, compute: bool) -> bool {
+    fn bind_root_uav(&mut self, list: &HostList, bound: &crate::write_marks::RootBound, param: u32, compute: bool) -> bool {
         let Some(index) = bound.slot else {
-            // SAFETY: an open list; the address is in a live buffer.
-            unsafe {
-                if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, bound.view_gpu);
-                } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, bound.view_gpu);
-                }
-            }
+            // (The address is in a live buffer.)
+            self.root_arg(&list.list, compute, param, crate::root_args::Kind::Uav, bound.view_gpu);
             return true;
         };
         let Some(host) = (match self.heaps[0] {
@@ -2965,14 +3028,8 @@ impl State {
             return false;
         };
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        // (The slot is in the bound view heap.)
+        self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
         true
     }
 
@@ -3025,7 +3082,7 @@ impl State {
             }
             index
         } else {
-            let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+            let shadow = address.and_then(|a| crate::shadow::find_stream(a).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
@@ -3063,14 +3120,8 @@ impl State {
             index
         };
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        // (The slot is in the bound view heap.)
+        self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
         true
     }
 
@@ -5440,6 +5491,30 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::TableEntries, 1);
+        // The same entry brought up to date in this list for the same
+        // reader, with nothing changed in the list since: done already
+        // (`VICTORY_TABLE_SAME=1`, ported from Darner `426f5764a`, `101Leafy`).
+        let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav).then(|| {
+            // SAFETY: a descriptor slot in title memory (`heap.index` verified).
+            let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+            (handle, std::ptr::from_ref(heap) as usize, u.kind, record, TESTED_DEPTH.get().0)
+        });
+        if let Some(key) = &key
+            && let Some(depth) = same_entry_lookup(list.epoch(), key)
+        {
+            if depth {
+                TESTED_DEPTH.set((key.4, true));
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
+            return;
+        }
+        let depth_before = TESTED_DEPTH.get();
+        if key.is_some() {
+            TESTED_DEPTH.set((depth_before.0, false));
+        }
         if let Some((view, _refs)) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
@@ -5448,6 +5523,15 @@ impl State {
             } else {
                 host.slot_tabled(index);
             }
+            if let Some(key) = key {
+                let depth = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+                // (The epoch as it is now: what this entry changed itself it
+                // need not do again.)
+                same_entry_store(list.epoch(), key, depth);
+            }
+        } else if key.is_some() {
+            TESTED_DEPTH.set(depth_before);
         }
     }
 
@@ -6163,6 +6247,22 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
+        signature: (u32, u32, u32),
+        arguments: (u64, u64),
+        count: Option<u64>,
+    ) -> bool {
+        // (`VICTORY_ROOT_ARG_SKIP=1`: the passes of ours an indirect execution
+        // records around it are not followed argument by argument, so what
+        // the host list held before it and after it is not known.)
+        self.root_args.clear();
+        let ran = self.execute_indirect_inner(list, signature, arguments, count);
+        self.root_args.clear();
+        ran
+    }
+
+    fn execute_indirect_inner(
+        &mut self,
+        list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         (arguments, argument_bytes_left): (u64, u64),
         count: Option<u64>,
@@ -6799,6 +6899,22 @@ impl FreshTable {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
+}
+
+/// Whether an entry of a table not made afresh, read again in a list for the
+/// same reader with nothing changed in the list since, is left as it is
+/// (`VICTORY_TABLE_SAME=1`; off when unset: every entry is gone through again
+/// at every draw). Not entries read as unordered access.
+/// Ported from Darner `426f5764a` (`101Leafy`).
+fn table_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_TABLE_SAME");
+        if on {
+            tracing::info!("VICTORY_TABLE_SAME=1: unchanged non-UAV table entries at the same reader and epoch are skipped");
+        }
+        on
+    })
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
@@ -7708,5 +7824,209 @@ mod mark_tests {
         drop(state);
         drop(list);
         drop(memory);
+    }
+}
+
+#[cfg(test)]
+mod droot_tests {
+    use super::*;
+    use crate::root_args::Kind;
+
+    fn populate_root_args(state: &mut State) {
+        assert!(state.root_args.constants(0, &[1, 2, 3, 4]));
+        assert!(state.root_args.view(1, Kind::Cbv, 0x1000));
+        assert!(state.root_args.view(2, Kind::Srv, 0x2000));
+        assert!(state.root_args.view(3, Kind::Uav, 0x3000));
+        assert!(state.root_args.view(4, Kind::Table, 0x4000));
+        // Confirm deduplication is active before the reset point.
+        assert!(!state.root_args.constants(0, &[1, 2, 3, 4]));
+        assert!(!state.root_args.view(1, Kind::Cbv, 0x1000));
+        assert!(!state.root_args.is_empty());
+    }
+
+    fn assert_all_re_emitted(state: &mut State) {
+        assert!(state.root_args.is_empty(), "reset point did not clear root_args");
+        assert!(state.root_args.constants(0, &[1, 2, 3, 4]));
+        assert!(state.root_args.view(1, Kind::Cbv, 0x1000));
+        assert!(state.root_args.view(2, Kind::Srv, 0x2000));
+        assert!(state.root_args.view(3, Kind::Uav, 0x3000));
+        assert!(state.root_args.view(4, Kind::Table, 0x4000));
+    }
+
+    #[test]
+    fn root_args_reset_point_state_reset() {
+        let mut state = State::default();
+        state.host_list = (0x1234, 7);
+        state.host_pipeline = 0x5678;
+        state.host_roots = [0x11, 0x22];
+        state.host_heaps = [0x33, 0x44];
+        state.host_heaps_set = true;
+        populate_root_args(&mut state);
+
+        state.reset(std::ptr::null_mut());
+        assert_eq!(state.host_list, (0, 0));
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.host_roots, [0, 0]);
+        assert!(!state.host_heaps_set);
+        assert_all_re_emitted(&mut state);
+    }
+
+    #[test]
+    fn root_args_reset_point_heap_change() {
+        let mut state = State::default();
+        state.heaps = [0xA0, 0xB0];
+        state.host_roots = [0x11, 0x22];
+        populate_root_args(&mut state);
+
+        state.clear_for_heap_change();
+        assert_eq!(state.host_heaps, [0xA0, 0xB0]);
+        assert!(state.host_heaps_set);
+        assert_eq!(state.host_roots, [0, 0]);
+        assert_all_re_emitted(&mut state);
+    }
+
+    #[test]
+    fn root_args_reset_point_root_signature_set() {
+        let mut state = State::default();
+        populate_root_args(&mut state);
+
+        // Compute root signature change must NOT invalidate graphics root args.
+        state.note_root_signature_set(true, 0xCAFE);
+        assert_eq!(state.host_roots[1], 0xCAFE);
+        assert!(!state.root_args.constants(0, &[1, 2, 3, 4]));
+        assert!(!state.root_args.view(1, Kind::Cbv, 0x1000));
+
+        // Graphics root signature change MUST invalidate all graphics root args.
+        state.note_root_signature_set(false, 0xBEEF);
+        assert_eq!(state.host_roots[0], 0xBEEF);
+        assert_all_re_emitted(&mut state);
+    }
+
+    #[test]
+    fn root_args_reset_point_follow_host_list_switch_and_recording_epoch() {
+        let mut state = State::default();
+        state.follow_host_list_key((0x1000, 10));
+        state.host_pipeline = 0xAA;
+        state.host_roots = [0xBB, 0xCC];
+        state.host_heaps = [0xDD, 0xEE];
+        state.host_heaps_set = true;
+        populate_root_args(&mut state);
+
+        // Same host list and same recording epoch: tracking stays intact.
+        state.follow_host_list_key((0x1000, 10));
+        assert_eq!(state.host_pipeline, 0xAA);
+        assert_eq!(state.host_roots, [0xBB, 0xCC]);
+        assert!(state.host_heaps_set);
+        assert!(!state.root_args.constants(0, &[1, 2, 3, 4]));
+
+        // Different host list: everything cleared (draws and dispatches alike).
+        state.follow_host_list_key((0x2000, 10));
+        assert_eq!(state.host_list, (0x2000, 10));
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.host_roots, [0, 0]);
+        assert_eq!(state.host_heaps, [0, 0]);
+        assert!(!state.host_heaps_set);
+        assert_all_re_emitted(&mut state);
+
+        // Same host list after HostList::reset bumped recording_epoch: everything cleared.
+        state.host_pipeline = 0x11;
+        state.host_roots = [0x22, 0x33];
+        state.host_heaps_set = true;
+        state.follow_host_list_key((0x2000, 11));
+        assert_eq!(state.host_list, (0x2000, 11));
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.host_roots, [0, 0]);
+        assert!(!state.host_heaps_set);
+        assert_all_re_emitted(&mut state);
+    }
+
+    #[test]
+    fn root_args_reset_points_replay_execute_indirect_and_host_list_epochs() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+
+        let mut state = State::default();
+        state.follow_host_list(&list);
+        state.host_pipeline = 0x100;
+        state.host_roots = [0x200, 0x300];
+        state.host_heaps_set = true;
+        populate_root_args(&mut state);
+
+        // Mid-recording changed_something() bumps list.epoch() (invalidating TABLE_SAME),
+        // but must NOT bump list.recording_epoch() or flush host bindings / root_args.
+        let epoch_before = list.epoch();
+        let rec_before = list.recording_epoch();
+        list.changed_something();
+        assert_ne!(list.epoch(), epoch_before);
+        assert_eq!(list.recording_epoch(), rec_before);
+        state.follow_host_list(&list);
+        assert_eq!(state.host_pipeline, 0x100);
+        assert!(!state.root_args.constants(0, &[1, 2, 3, 4]));
+
+        // State::replay MUST clear root_args and host tracking.
+        state.replay(&list);
+        assert_eq!(state.host_list, (0, 0));
+        assert_eq!(state.host_roots, [0, 0]);
+        assert_all_re_emitted(&mut state);
+
+        // State::execute_indirect MUST clear root_args even on early return.
+        assert!(!state.root_args.constants(0, &[1, 2, 3, 4]));
+        assert!(!state.execute_indirect(&list, (0, 16, 1), (0, 0), None));
+        assert_all_re_emitted(&mut state);
+
+        // HostList::reset MUST bump recording_epoch and cause follow_host_list to clear.
+        state.follow_host_list(&list);
+        state.host_pipeline = 0x555;
+        state.host_roots = [0x666, 0x777];
+        state.host_heaps_set = true;
+        populate_root_args(&mut state);
+        list.close();
+        list.reset();
+        assert_ne!(list.recording_epoch(), rec_before);
+        state.follow_host_list(&list);
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.host_roots, [0, 0]);
+        assert!(!state.host_heaps_set);
+        assert_all_re_emitted(&mut state);
+    }
+
+    #[test]
+    fn table_same_entry_cache_invalidation_and_depth_flag() {
+        let k_srv: SameEntry = (0x1000, 0x2000, ResourceType::Srv, [1, 2, 3, 4], 0x5000);
+        let k_cbv: SameEntry = (0x1000, 0x2000, ResourceType::Cbv, [1, 2, 3, 4], 0x5000);
+        let k_diff_rec: SameEntry = (0x1000, 0x2000, ResourceType::Srv, [1, 2, 3, 9], 0x5000);
+        let k_diff_depth: SameEntry = (0x1000, 0x2000, ResourceType::Srv, [1, 2, 3, 4], 0x6000);
+
+        // Epoch 100: miss, then store with depth=true, then hit returns Some(true).
+        assert_eq!(same_entry_lookup(100, &k_srv), None);
+        same_entry_store(100, k_srv, true);
+        assert_eq!(same_entry_lookup(100, &k_srv), Some(true));
+
+        // Different kind, record words, or tested depth target all miss.
+        assert_eq!(same_entry_lookup(100, &k_cbv), None);
+        assert_eq!(same_entry_lookup(100, &k_diff_rec), None);
+        assert_eq!(same_entry_lookup(100, &k_diff_depth), None);
+
+        // Store non-depth entry; both stay distinct in the same epoch.
+        same_entry_store(100, k_cbv, false);
+        assert_eq!(same_entry_lookup(100, &k_srv), Some(true));
+        assert_eq!(same_entry_lookup(100, &k_cbv), Some(false));
+
+        // Epoch advances to 101: all prior entries are invalidated.
+        assert_eq!(same_entry_lookup(101, &k_srv), None);
+        assert_eq!(same_entry_lookup(101, &k_cbv), None);
+
+        // Cap at 256 entries per epoch.
+        for i in 0..300u64 {
+            let k: SameEntry = (0x8000 + i * 32, 0x2000, ResourceType::Srv, [i, 0, 0, 0], 0);
+            same_entry_store(102, k, i % 2 == 0);
+        }
+        assert_eq!(same_entry_lookup(102, &(0x8000, 0x2000, ResourceType::Srv, [0, 0, 0, 0], 0)), Some(true));
+        assert_eq!(same_entry_lookup(102, &(0x8000 + 255 * 32, 0x2000, ResourceType::Srv, [255, 0, 0, 0], 0)), Some(false));
+        assert_eq!(same_entry_lookup(102, &(0x8000 + 256 * 32, 0x2000, ResourceType::Srv, [256, 0, 0, 0], 0)), None);
     }
 }

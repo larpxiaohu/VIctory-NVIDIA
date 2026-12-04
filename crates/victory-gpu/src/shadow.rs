@@ -4208,7 +4208,15 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let held = std::time::Instant::now();
+        let avail = crate::host::available_physical_ram();
+        let base_idle_ms = crate::host::ram_idle_ms(avail);
+        let idle_ms = window_idle_ms_for(
+            base_idle_ms,
+            window_idle_pace(),
+            avail,
+            LOOSE_BYTES.load(Ordering::Relaxed),
+        );
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -4218,7 +4226,10 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone = idle.into_iter().filter_map(|key| loose_remove(&mut map, &key)).collect();
+        drop(map);
+        crate::host::sweeper::held(crate::host::sweeper::Held::Windows, held);
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -6803,7 +6814,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
-        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        gone.extend(keys.into_iter().filter_map(|key| loose_remove(&mut map, &key)));
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -6829,6 +6840,52 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
+}
+
+/// `VICTORY_STREAM_BOUND=1` (off): a root shader resource view a mesh program
+/// reads its vertex stream through ([`find_stream`]) is bounded by the next
+/// texture in use that starts within its 4 MiB cell (64 KiB at least, never
+/// past the cell), instead of taking the whole cell or tail. Pays only with a
+/// grid finer than the cell (`VICTORY_WINDOW_KB` < 4096 with
+/// `VICTORY_WINDOW_TAILS=1`). The live texture index
+/// ([`crate::texture::next_texture_after`]) is maintained only while this
+/// switch is on, and drops entries on texture release and title memory free,
+/// decommit, remap or unmap.
+///
+/// Risk: if the title reuses a live texture's address for vertex data past its
+/// start without freeing/unmapping it first, the stream window ends early and
+/// reads zeros (collapsed/broken meshes). Hand-ported from FoxHound `0aab0c5`,
+/// `9210cdf`, `ee4c714` (`readmet3xt-lab`, after `VIctory-SandBar` `e4142045`
+/// by `SandBar-developer`, GPL-3.0). Read once.
+pub(crate) fn stream_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_BOUND").is_some_and(|v| v == "1"))
+}
+
+/// [`find`] for a root shader resource view at `address`, which gives no
+/// length: with [`stream_bound`], reaches up to the next live texture starting
+/// within the ask's 4 MiB cell (at least 64 KiB); otherwise an unsized ask, as
+/// before.
+pub(crate) fn find_stream(address: u64) -> Option<Arc<Shadow>> {
+    if !stream_bound() {
+        return find(address, 1);
+    }
+    match stream_len(address, |a, limit| {
+        crate::texture::next_texture_after(a as usize, limit as usize).map(|n| n as u64)
+    }) {
+        Some(len) => find(address, len),
+        None => find(address, 1),
+    }
+}
+
+/// The length [`find_stream`] uses at `address`: to the next texture
+/// `next(address, limit)` finds below the end of the ask's 4 MiB cell, at
+/// least 64 KiB and never past that cell end; `None` if no texture starts
+/// there.
+fn stream_len(address: u64, next: impl Fn(u64, u64) -> Option<u64>) -> Option<u64> {
+    let limit = (address & !(WINDOW - 1)).checked_add(WINDOW)?;
+    let next = next(address, limit)?;
+    Some((next - address).max(64 << 10).min(limit - address))
 }
 
 /// The copy of the innermost title buffer holding `[address, address +
@@ -7316,6 +7373,120 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+/// Total bytes of loose windows currently in [`LOOSE`].
+static LOOSE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn loose_insert(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, key: (u64, u64), shadow: Arc<Shadow>) {
+    let len = shadow.len;
+    if let Some(old) = map.insert(key, shadow) {
+        LOOSE_BYTES.fetch_sub(old.len, Ordering::Relaxed);
+    }
+    LOOSE_BYTES.fetch_add(len, Ordering::Relaxed);
+}
+
+fn loose_remove(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, key: &(u64, u64)) -> Option<Arc<Shadow>> {
+    let removed = map.remove(key)?;
+    LOOSE_BYTES.fetch_sub(removed.len, Ordering::Relaxed);
+    Some(removed)
+}
+
+/// `VICTORY_WINDOW_IDLE_PACE=1` (off by default): during loading RAM spikes
+/// (when available physical RAM is tight and loose windows exceed steady-play
+/// levels), let go of unreferenced idle loose windows after 500 ms (and wake
+/// the off-thread sweeper every 500 ms) instead of 2,000 ms / 1,000 ms.
+/// Leaves gameplay/spin untouched and never lowers texture quality.
+fn window_idle_pace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_WINDOW_IDLE_PACE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("window idle pacing on for loading RAM peaks (VICTORY_WINDOW_IDLE_PACE=1)");
+        }
+        on
+    })
+}
+
+fn window_idle_pace_for(pace_on: bool, avail_phys: Option<u64>, loose_bytes: u64) -> bool {
+    if !pace_on {
+        return false;
+    }
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    match avail_phys {
+        Some(avail) if avail < GIB => loose_bytes > 1800 * MIB,
+        Some(avail) if avail < 2 * GIB => loose_bytes > 2450 * MIB,
+        _ => false,
+    }
+}
+
+fn window_idle_ms_for(base_ms: u64, pace_on: bool, avail_phys: Option<u64>, loose_bytes: u64) -> u64 {
+    if window_idle_pace_for(pace_on, avail_phys, loose_bytes) {
+        base_ms.min(500)
+    } else {
+        base_ms
+    }
+}
+
+/// Cached check for [`crate::host::sweep`] (refreshed at most every 250 ms)
+/// so the off-thread sweeper can run every 500 ms during loading RAM peaks.
+pub(crate) fn window_idle_pace_active() -> bool {
+    if !window_idle_pace() {
+        return false;
+    }
+    const MIB: u64 = 1 << 20;
+    let loose = LOOSE_BYTES.load(Ordering::Relaxed);
+    if loose <= 1800 * MIB {
+        return false;
+    }
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static CACHED_AVAIL: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = crate::host::coarse_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    let cached = CACHED_AVAIL.load(Ordering::Relaxed);
+    let avail = if cached != u64::MAX && now.saturating_sub(last) < 250 {
+        Some(cached)
+    } else {
+        let fresh = crate::host::available_physical_ram();
+        if let Some(a) = fresh {
+            CACHED_AVAIL.store(a.min(u64::MAX - 1), Ordering::Relaxed);
+            LAST_MS.store(now, Ordering::Relaxed);
+        }
+        fresh
+    };
+    window_idle_pace_for(true, avail, loose)
+}
+
+/// `VICTORY_LOOSE_READ=1` (off): with `VICTORY_WINDOW_TAILS` or a grid finer
+/// than the 4 MiB cell, unsized tail asks and fine-grid `any` asks previously
+/// bypassed the read lock and took `LOOSE` for writing on every lookup,
+/// serializing recording threads. With this switch on, the chosen window key
+/// is looked up under the read lock first and only a miss takes the write
+/// lock, where the same choice is repeated. Hand-ported from FoxHound
+/// `c9d1c41` (`readmet3xt-lab`, after `VIctory-SandBar` `d0132b24` by
+/// `SandBar-developer`, GPL-3.0). Read once.
+fn loose_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_READ").is_some_and(|v| v == "1"))
+}
+
+/// Window key chosen for a tail ask (`unsized_ask && tails_on`) or a fine-grid
+/// `any` ask (otherwise) among existing keys `there` in the same cell. Matches
+/// the write-lock selection in [`loose`].
+fn choose_loose_key(
+    there: impl Iterator<Item = (u64, u64)>,
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    tails_on: bool,
+    reach_bytes: u64,
+    named: (u64, u64),
+) -> (u64, u64) {
+    if unsized_ask && tails_on {
+        longest_tail(there, address, end, reach_bytes).unwrap_or_else(|| tail_of(address, end, reach_bytes))
+    } else {
+        holder(there, address, end).unwrap_or(named)
+    }
+}
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
@@ -7364,6 +7535,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             note(shadow);
             return Some(shadow.clone());
         }
+    } else if loose_read() {
+        // (`VICTORY_LOOSE_READ`: check the window this tail or fine-grid ask
+        // would take under the read lock first; only a miss falls through to
+        // the write lock below, where the same choice is repeated.)
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        let key = choose_loose_key(there, address, end, unsized_ask, tails(), reach(), named);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     let (start, len) = if unsized_ask && tails() {
@@ -7396,7 +7578,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
-        map.insert((start, len), shadow.clone());
+        loose_insert(&mut map, (start, len), shadow.clone());
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -7409,7 +7591,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
         note(&shadow);
-        map.insert((start, len), shadow.clone());
+        loose_insert(&mut map, (start, len), shadow.clone());
         return Some(shadow);
     }
     let (buffer, data) = if windows_unpooled() { host()?.shared_buffer_own(len)? } else { host()?.shared_buffer(len)? };
@@ -7448,7 +7630,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         carded(&shadow);
     }
     note(&shadow);
-    map.insert((start, len), shadow.clone());
+    loose_insert(&mut map, (start, len), shadow.clone());
     Some(shadow)
 }
 
@@ -8548,5 +8730,83 @@ mod wide_chunk_tests {
             });
             assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::{WINDOW, choose_loose_key, stream_len, tail_of, window_of};
+
+    /// A stream reaches to the next texture, 64 KiB at least and never past its cell; with no
+    /// texture there it is an ask without a length.
+    #[test]
+    fn a_stream_reaches_to_the_next_texture() {
+        let at = 5 * WINDOW + 0x3000;
+        let limit = 6 * WINDOW;
+        let next = |n: Option<u64>| {
+            move |a: u64, l: u64| {
+                assert_eq!((a, l), (at, limit));
+                n
+            }
+        };
+        assert_eq!(stream_len(at, next(Some(at + 0x2_0000))), Some(0x2_0000));
+        assert_eq!(stream_len(at, next(Some(at + 0x100))), Some(64 << 10), "64 KiB at least");
+        assert_eq!(stream_len(at, next(None)), None);
+        let near = 6 * WINDOW - 0x1000;
+        assert_eq!(stream_len(near, |_, l| Some(l - 0x800)), Some(0x1000), "not past the cell");
+    }
+
+    /// `VICTORY_LOOSE_READ`'s read-lock key choice matches the write-lock rule for both
+    /// tail asks (`longest_tail` / `tail_of`) and fine-grid `any` asks (`holder` / `named`).
+    #[test]
+    fn loose_read_choice_matches_write_path() {
+        let cell = 4 * WINDOW;
+        let reach = 2 << 20;
+        // Tail ask: reuses an existing longer tail covering the ask's tail, else falls back to `tail_of`.
+        let ask = cell + (1 << 20) + 0x1000;
+        let want_tail = tail_of(ask, ask + 1, reach);
+        let longer_tail = tail_of(cell, cell + 1, reach);
+        assert_eq!(
+            choose_loose_key([longer_tail].into_iter(), ask, ask + 1, true, true, reach, (cell, WINDOW)),
+            longer_tail
+        );
+        assert_eq!(
+            choose_loose_key(std::iter::empty(), ask, ask + 1, true, true, reach, (cell, WINDOW)),
+            want_tail
+        );
+        // Fine-grid `any` ask: reuses an existing holder window covering `[start, end)`, else falls back to `named`.
+        let start = cell + 0x2_0000;
+        let end = start + 0x1_0000;
+        let named = window_of(start, end, 1 << 20);
+        let existing_holder = (cell, 2 << 20);
+        assert_eq!(
+            choose_loose_key([existing_holder].into_iter(), start, end, false, true, reach, named),
+            existing_holder
+        );
+        let too_short = (cell, 0x1_0000);
+        assert_eq!(
+            choose_loose_key([too_short].into_iter(), start, end, false, true, reach, named),
+            named
+        );
+    }
+
+    #[test]
+    fn window_idle_pace_triggers_only_on_loading_spikes() {
+        use super::window_idle_ms_for;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // Switch off: always keeps base_ms.
+        assert_eq!(window_idle_ms_for(2000, false, Some(500 * MIB), 3000 * MIB), 2000);
+        // HEAVY gameplay/spin: avail >= 1.5 GiB and loose ~2,100-2,300 MiB -> untouched.
+        assert_eq!(window_idle_ms_for(5000, true, Some(2500 * MIB), 2300 * MIB), 5000);
+        assert_eq!(window_idle_ms_for(2000, true, Some(1500 * MIB), 2300 * MIB), 2000);
+        // BOAT gameplay/spin: loose <= 1,800 MiB even at low avail -> untouched.
+        assert_eq!(window_idle_ms_for(2000, true, Some(750 * MIB), 1780 * MIB), 2000);
+        // BOAT loading spike: avail < 1 GiB and loose > 1,800 MiB -> 500 ms.
+        assert_eq!(window_idle_ms_for(2000, true, Some(400 * MIB), 1920 * MIB), 500);
+        // HEAVY loading spike: avail < 2 GiB and loose > 2,450 MiB -> 500 ms.
+        assert_eq!(window_idle_ms_for(2000, true, Some(1300 * MIB), 2900 * MIB), 500);
+        // Comfortable RAM: untouched regardless of loose bytes.
+        assert_eq!(window_idle_ms_for(10_000, true, Some(4 * GIB), 3200 * MIB), 10_000);
     }
 }

@@ -88,3 +88,6 @@ Thumbs.db
 /game_dir.txt
 # written by PLAY_FRAMEGEN.cmd report: this PC's report of its last run
 /victory-report.txt
+# VIctory-Launcher.cmd's own choice (the last mode) and its self-test's picture of the window
+/launcher.ini
+/launcher-preview.png

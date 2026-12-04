@@ -94,6 +94,8 @@ mod safecopy;
 #[cfg(windows)]
 mod refresh_split;
 #[cfg(windows)]
+mod root_args;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 mod sampled;

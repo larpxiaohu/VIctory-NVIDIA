@@ -966,7 +966,7 @@ impl Host {
             }
             (line.written.clone(), copies(&line))
         };
-        blocked_by(&written, runs, false)?;
+        { let _walk = crate::cpu_counts::wall::span("walk: card steps blocked_by"); blocked_by(&written, runs, false) }?;
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
@@ -996,11 +996,13 @@ impl Host {
     fn take_steps_with_lookup<const LOOKUP: bool>(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let mut slots = Vec::new();
+        let walk = crate::cpu_counts::wall::span("walk: card steps does_of");
         let (mut does, steps) = does_of(written, runs, |step| {
             if LOOKUP {
                 slots.push(fill_slot(step));
             }
         });
+        drop(walk);
         let destination = |i: usize| {
             if LOOKUP && let Some((heap, index)) = slots[i] {
                 return Some(FillTo::Slot(heap, index));
@@ -1013,7 +1015,7 @@ impl Host {
             return Err(PLACED_READER);
         }
         let mut served = Vec::new();
-        let chosen = plan_with(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served)?;
+        let chosen = { let _walk = crate::cpu_counts::wall::span("card steps: plan_with"); plan_with(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served) }?;
         if chosen.is_empty() && served.is_empty() {
             return Ok(None);
         }
@@ -1022,6 +1024,7 @@ impl Host {
         // is recorded or written.
         let shown = show_placed(written, runs, &does, &steps, &served, destination)?;
         spent.next("steps on the card: what holds their bytes");
+        let per_op = crate::cpu_counts::wall::span("card steps: per-fill ops");
         let mut writers = {
             let line = line();
             let mut all = writers(&line.line);
@@ -1132,6 +1135,7 @@ impl Host {
                 to,
             });
         }
+        drop(per_op);
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");

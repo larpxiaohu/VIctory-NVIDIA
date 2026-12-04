@@ -529,6 +529,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let cpu_counted = crate::cpu_counts::enabled();
+        let measured = cpu_counted.then(std::time::Instant::now);
+        #[cfg(test)]
+        GWW_CALLS_HERE.with(|c| c.set(c.get() + 1));
         // SAFETY: the answer buffer holds `count` entries.
         let wall = crate::cpu_counts::wall::span("GetWriteWatch");
         let failed = unsafe {
@@ -542,6 +546,30 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             )
         } != 0;
         drop(wall);
+        if let Some(measured) = measured {
+            let ns = measured.elapsed().as_nanos() as u64;
+            let on_ask = MEASURE_ASK.get();
+            crate::cpu_counts::ALL_GWW_NS.add(ns);
+            if on_ask {
+                crate::cpu_counts::ASK_KERNEL_NS.add(ns);
+            }
+            if failed {
+                crate::cpu_counts::ALL_GWW_REFUSED.add(1);
+                if on_ask {
+                    crate::cpu_counts::ASK_GWW_REFUSED.add(1);
+                }
+            } else {
+                let kib = ((last - first) * (PAGE >> 10)) as u64;
+                crate::cpu_counts::ALL_GWW_CALLS.add(1);
+                crate::cpu_counts::ALL_GWW_KIB.add(kib);
+                crate::cpu_counts::ALL_GWW_DIRTY4K.add(count as u64);
+                if on_ask {
+                    crate::cpu_counts::ASK_GWW_CALLS.add(1);
+                    crate::cpu_counts::ASK_GWW_KIB.add(kib);
+                    crate::cpu_counts::ASK_GWW_DIRTY4K.add(count as u64);
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -592,8 +620,57 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// Tight gap for `VICTORY_WATCH_FEW=1`: 256 KiB (4 pages of 64 KiB).
+/// Measured on Windows 11 (12 active reader threads): a clean `GetWriteWatch`
+/// call costs ~0.43 us, a dirty call ~3.0 us, and scanning clean memory costs
+/// ~0.75-0.81 us/MiB. Bridging <= 256 KiB adds <= 0.19 us (cheaper than a
+/// separate call whether clean or dirty), while avoiding multi-MiB clean
+/// walks, unrequested dirty-page resets in gaps, and cross-reservation splits.
+const FEW_GAP: usize = (256 << 10) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// `VICTORY_WATCH_FEW=1` (off by default, read once): single-pass tight-gap
+/// coalescing (`FEW_GAP` = 256 KiB instead of `AHEAD_GAP` = 8 MiB) in
+/// `ask_once` / `ask_ahead` / `ask_more`, with binary search on the sorted
+/// disjoint `ahead` list. Unset: today's code path untouched.
+fn watch_few() -> bool {
+    #[cfg(test)]
+    if WATCH_FEW_IN_TEST.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_FEW").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static WATCH_FEW_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GWW_CALLS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `[first, last)` lies inside one of `ahead`'s page ranges.
+/// With `VICTORY_WATCH_FEW=1`, `ahead` is always sorted and disjoint
+/// (`merged`), so binary search matches linear scan in O(log n).
+fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    if watch_few() && first <= last {
+        let i = ahead.partition_point(|&(_, b)| b < last);
+        ahead.get(i).is_some_and(|&(a, _)| a <= first)
+    } else {
+        ahead.iter().any(|&(a, b)| a <= first && last <= b)
+    }
+}
+
+/// Unique non-published KiB of `ranges` (for `VICTORY_CPU_COUNTS=1` on the
+/// write-watch helper, comparing requested KiB against walked KiB).
+fn requested_kib(ranges: &[(usize, usize)]) -> u64 {
+    let pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    merged(pieces).into_iter().map(|(a, b)| ((b - a) * (PAGE >> 10)) as u64).sum()
+}
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -621,6 +698,8 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable();
+    let few = watch_few();
+    let gap = if few { FEW_GAP } else { AHEAD_GAP };
     // The runs asked about: pieces close together, with the pages between
     // them, which the kernel's asking walks and resets too.
     let mut runs = Vec::new();
@@ -630,7 +709,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -645,10 +724,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     for &(i, k, ..) in &runs {
         ask_run(&pieces[i..k], &mut asked, &mut written);
     }
+    let ahead = if few { merged(asked) } else { asked };
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
-    j.ahead = asked;
+    j.ahead = ahead;
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
@@ -833,7 +913,14 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    if MEASURE_ASK.get() {
+        crate::cpu_counts::ASK_REQ_KIB.add(requested_kib(ranges));
+    }
     ask_once_end();
+    if watch_few() {
+        ask_once_single_with_gap(ranges, FEW_GAP);
+        return;
+    }
     if ask_once_fast() {
         ask_once_single(ranges);
         return;
@@ -863,7 +950,11 @@ fn ask_once_fast() -> bool {
 /// a lone one, and one a failed run leaves, asked alone ([`ask_run_all`]);
 /// the asking stands until [`ask_once_end`].
 fn ask_once_single(ranges: &[(usize, usize)]) {
-    ask_single(ranges, false, |j, now, ahead| {
+    ask_once_single_with_gap(ranges, AHEAD_GAP);
+}
+
+fn ask_once_single_with_gap(ranges: &[(usize, usize)], gap: usize) {
+    ask_single_with_gap(ranges, gap, false, |j, now, ahead| {
         j.ahead_asked = now;
         j.kept = !ahead.is_empty();
         if kept_fast() {
@@ -877,6 +968,15 @@ fn ask_once_single(ranges: &[(usize, usize)]) {
 /// number, and `then` is given the journal, that number and the ranges
 /// asked, under the journal's lock. Nothing to ask: `then` only if `always`.
 fn ask_single(ranges: &[(usize, usize)], always: bool, then: impl FnOnce(&mut Journal, u64, Vec<(usize, usize)>)) {
+    ask_single_with_gap(ranges, AHEAD_GAP, always, then);
+}
+
+fn ask_single_with_gap(
+    ranges: &[(usize, usize)],
+    gap: usize,
+    always: bool,
+    then: impl FnOnce(&mut Journal, u64, Vec<(usize, usize)>),
+) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -902,7 +1002,7 @@ fn ask_single(ranges: &[(usize, usize)], always: bool, then: impl FnOnce(&mut Jo
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -996,17 +1096,36 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     on_ask_thread(move || ask_once(&ranges))
 }
 
+thread_local! {
+    /// True while running an asking on `victory-ask` with `VICTORY_CPU_COUNTS=1`.
+    static MEASURE_ASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `asking`, on the thread kept for the askings; here and now if there is
 /// no such thread.
 fn on_ask_thread(asking: impl FnOnce() + Send + 'static) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
     let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let measure = crate::cpu_counts::enabled();
     let told = done.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(asking));
+        if measure {
+            let started = std::time::Instant::now();
+            crate::cpu_counts::ASK_CALLS.add(1);
+            let previous = MEASURE_ASK.replace(true);
+            let cycles = crate::cpu_counts::wall::cycles();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(asking));
+            MEASURE_ASK.set(previous);
+            crate::cpu_counts::ASK_WORK_NS.elapsed(started);
+            if let (Some(before), Some(after)) = (cycles, crate::cpu_counts::wall::cycles()) {
+                crate::cpu_counts::ASK_CYCLES.add(after.saturating_sub(before));
+            }
+        } else {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(asking));
+        }
         *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         told.1.notify_all();
     });
@@ -1236,13 +1355,71 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     // (Outside the journal's lock: `published` has locks of its own.)
     let all_held = ranges.iter().all(|&(start, end)| {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        start >= end || published(start, end) || held.iter().any(|&(a, b)| a <= first && last <= b)
+        start >= end || published(start, end) || ahead_contains(&held, first, last)
     });
     if all_held {
         return false;
     }
-    ask_rest(ranges);
+    if watch_few() {
+        ask_rest_few(&held, ranges);
+    } else {
+        ask_rest(ranges);
+    }
     true
+}
+
+/// With `VICTORY_WATCH_FEW=1`: asks about the ranges of `ranges` not already
+/// in `held` (sorted and disjoint), coalesced by [`FEW_GAP`] in one pass,
+/// and merges them back into `j.ahead` keeping it sorted and disjoint.
+fn ask_rest_few(held: &[(usize, usize)], ranges: &[(usize, usize)]) {
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(start, end)| start < end && !published(start, end))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !ahead_contains(held, first, last))
+        .collect();
+    if pieces.is_empty() {
+        return;
+    }
+    pieces.sort_unstable();
+    pieces.dedup();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + FEW_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k, first, last));
+        i = k;
+    }
+    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for &(i, k, ..) in &runs {
+        ask_run_all(&pieces[i..k], &mut asked, &mut written);
+    }
+    note_hot(&written);
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    if !asked.is_empty() {
+        let mut all = std::mem::take(&mut j.ahead);
+        all.extend(asked);
+        j.ahead = merged(all);
+    }
+    j.kept = !j.ahead.is_empty();
+    if kept_fast() {
+        KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -1343,6 +1520,21 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// Other virtual block addresses (`PAGE`-sized) mapped to the same physical
+/// pages as `[at, at + len)`, or `None` if any written page is shown in more
+/// than [`MANY_VIEWS`] views (so a scoped write falls back to flushing all).
+pub(crate) fn elsewhere_blocks(at: usize, len: usize) -> Option<Vec<usize>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let found = crate::inplace::shown_elsewhere_all(at / BLOCK * BLOCK, at.saturating_add(len))?;
+    let mut aliases = Vec::new();
+    for (_, others) in found {
+        aliases.extend(others);
+    }
+    Some(aliases)
+}
+
 /// The blocks of `[at, at + len)` whose pages the title shows at other
 /// addresses too, and there.
 fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
@@ -1405,9 +1597,7 @@ fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, writt
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_contains(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -1445,7 +1635,7 @@ fn writes_with<T>(
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| project(j.written.range(first..last));
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -1540,7 +1730,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let j = journal();
     let acquired = begin.map(|_| std::time::Instant::now());
     let answer = (|| {
-        if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        if !known && !ahead_contains(&j.ahead, first, last) {
             return false;
         }
         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -4456,6 +4646,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // (`VICTORY_STREAM_BOUND`: a texture whose memory was mapped anew ends no stream.)
+    crate::texture::live_freed(at, len);
     notify_memory_changed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let clear_hot = hot().is_some() || cfg!(test);
@@ -4487,6 +4679,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    crate::texture::live_freed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -4519,6 +4712,12 @@ pub fn title_memory_freed(at: usize, len: usize) {
         crate::gpu_ro::freed(at, ro_len);
     }
     crate::shadow::write_combined_freed(at, len);
+    // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream; a
+    // whole allocation with no length reaches to the end found before it goes.)
+    if crate::shadow::stream_bound() {
+        let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::texture::live_freed(at, n);
+    }
     let first = at / BLOCK;
     let end = if len != 0 {
         at.saturating_add(len).div_ceil(BLOCK)
@@ -7766,5 +7965,315 @@ mod ask_holds {
         assert_eq!(res, OpenWait::Cleared);
         // 6. Times out once `longest_us` elapses while still opening.
         assert_eq!(wait_open_done_with(1, 500, || true, || false), OpenWait::TimedOut);
+    }
+}
+
+#[cfg(test)]
+mod watch_few_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// `VICTORY_WATCH_FEW`: binary-search `ahead_contains` matches linear scan
+    /// across randomised sorted disjoint interval sets and edge queries.
+    #[test]
+    fn watch_few_ahead_contains_matches_linear_scan() {
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for _ in 0..200 {
+            let n = next() % 24;
+            let raw: Vec<(usize, usize)> = (0..n)
+                .map(|_| {
+                    let a = next() % 200;
+                    let b = a + (next() % 15);
+                    (a, b)
+                })
+                .collect();
+            let ahead = merged(raw);
+            for _ in 0..50 {
+                let first = next() % 210;
+                let last = first + (next() % 20);
+                let linear = ahead.iter().any(|&(a, b)| a <= first && last <= b);
+                WATCH_FEW_IN_TEST.with(|f| f.set(true));
+                let binary = ahead_contains(&ahead, first, last);
+                WATCH_FEW_IN_TEST.with(|f| f.set(false));
+                assert_eq!(binary, linear, "ahead={ahead:?} query=({first},{last})");
+            }
+            // Empty range boundary checks.
+            for p in [0, 1, 50, 100, 199, 205] {
+                let linear = ahead.iter().any(|&(a, b)| a <= p && p <= b);
+                WATCH_FEW_IN_TEST.with(|f| f.set(true));
+                let binary = ahead_contains(&ahead, p, p);
+                WATCH_FEW_IN_TEST.with(|f| f.set(false));
+                assert_eq!(binary, linear, "empty query ({p},{p}) ahead={ahead:?}");
+            }
+        }
+    }
+
+    /// `VICTORY_WATCH_FEW`: merges ranges within `FEW_GAP` (256 KiB) into one
+    /// kernel call, keeps wide gaps (4 MiB) separate so unrequested gap pages
+    /// are neither walked nor prematurely reset, and keeps `j.ahead` sorted.
+    #[test]
+    fn watch_few_skips_wide_gaps_and_merges_tight_gaps() {
+        let _one = one_submission();
+        const PAGES: usize = 256; // 16 MiB
+        // SAFETY: fresh write-watched allocation, freed at the end.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGES * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let _ = writes(base, base + PAGES * PAGE, false).expect("watched");
+
+        // 1. Tight gap (<= FEW_GAP = 4 pages = 256 KiB): merged into 1 call.
+        WATCH_FEW_IN_TEST.with(|f| f.set(true));
+        GWW_CALLS_HERE.with(|c| c.set(0));
+        ask_once(&[
+            (base, base + PAGE),
+            (base + (1 + FEW_GAP) * PAGE, base + (2 + FEW_GAP) * PAGE),
+        ]);
+        let tight_calls = GWW_CALLS_HERE.with(std::cell::Cell::get);
+        ask_once_end();
+        assert_eq!(tight_calls, 1, "tight gap should coalesce into 1 GetWriteWatch call");
+
+        // 2. Wide gap (64 pages = 4 MiB, < AHEAD_GAP = 8 MiB): 2 calls, and a
+        // dirty page inside the unrequested gap is NOT prematurely reset.
+        let gap_page = base + 32 * PAGE;
+        // SAFETY: committed page inside our allocation.
+        unsafe { (gap_page as *mut u8).write_volatile(0xA5) };
+        GWW_CALLS_HERE.with(|c| c.set(0));
+        ask_once(&[
+            (base, base + PAGE),
+            (base + 65 * PAGE, base + 66 * PAGE),
+        ]);
+        let wide_calls = GWW_CALLS_HERE.with(std::cell::Cell::get);
+        {
+            let j = journal();
+            assert!(j.ahead.windows(2).all(|w| w[0].1 < w[1].0), "j.ahead not sorted/disjoint: {:?}", j.ahead);
+        }
+        ask_once_end();
+        WATCH_FEW_IN_TEST.with(|f| f.set(false));
+        assert_eq!(wide_calls, 2, "4 MiB gap should stay 2 separate GetWriteWatch calls");
+
+        // Verify the dirty page in the unrequested gap is still reported by Windows!
+        let (before_gap, _) = writes(base, base + PAGE, false).expect("watched");
+        let (gap_now, gap_written) = writes(gap_page, gap_page + PAGE, false).expect("watched");
+        assert!(
+            gap_written.iter().any(|&(p, w)| p == gap_page / PAGE && w == gap_now && w > before_gap),
+            "unrequested gap page was prematurely reset by VICTORY_WATCH_FEW"
+        );
+
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_WATCH_FEW` differential test: over randomised write patterns,
+    /// range layouts (tight gaps, wide gaps, overlaps, duplicates, lone ranges,
+    /// unwatched memory) and `ask_more` follow-ups, ON and OFF report the exact
+    /// same written 64 KiB pages, 4 KiB parts, and `nothing_new` answers.
+    #[test]
+    fn watch_few_matches_off_on_randomised_writes() {
+        let _one = one_submission();
+        const P_BIG: usize = 160; // 10 MiB (spans > AHEAD_GAP = 8 MiB)
+        const P_SMALL: usize = 32; // 2 MiB (separate reservation)
+        let alloc_watched = |pages: usize| -> usize {
+            // SAFETY: fresh write-watched allocation, freed at end.
+            let p = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    pages * PAGE,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            assert_ne!(p, 0);
+            p
+        };
+        // Twin allocations for OFF and ON so each round runs the identical
+        // write & query script independently on clean memory.
+        let off_big = alloc_watched(P_BIG);
+        let off_small = alloc_watched(P_SMALL);
+        let on_big = alloc_watched(P_BIG);
+        let on_small = alloc_watched(P_SMALL);
+        // SAFETY: plain unwatched allocation, freed at end.
+        let unwatched = unsafe {
+            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(unwatched, 0);
+
+        let _ = writes(off_big, off_big + P_BIG * PAGE, false).expect("off_big");
+        let _ = writes(off_small, off_small + P_SMALL * PAGE, false).expect("off_small");
+        let _ = writes(on_big, on_big + P_BIG * PAGE, false).expect("on_big");
+        let _ = writes(on_small, on_small + P_SMALL * PAGE, false).expect("on_small");
+
+        let mut off_taken_big = vec![ASKED.load(std::sync::atomic::Ordering::SeqCst); P_BIG];
+        let mut off_taken_small = vec![ASKED.load(std::sync::atomic::Ordering::SeqCst); P_SMALL];
+        let mut on_taken_big = off_taken_big.clone();
+        let mut on_taken_small = off_taken_small.clone();
+
+        let mut seed = 0xDEAD_BEEF_9876_5432u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+
+        for round in 0..120usize {
+            // 1. Random writes to (region_idx, 64KiB page, 4KiB part).
+            let n_writes = next() % 14;
+            let mut writes_plan = Vec::with_capacity(n_writes);
+            for _ in 0..n_writes {
+                let reg = next() % 2;
+                let max_p = if reg == 0 { P_BIG } else { P_SMALL };
+                let page = next() % max_p;
+                let part = next() % PARTS;
+                let off_in_part = next() % KERNEL_PAGE;
+                let val = ((round + next()) & 0xFF) as u8;
+                writes_plan.push((reg, page, part, off_in_part, val));
+            }
+            for &(reg, page, part, off_in_part, val) in &writes_plan {
+                let off_addr = (if reg == 0 { off_big } else { off_small }) + page * PAGE + part * KERNEL_PAGE + off_in_part;
+                let on_addr = (if reg == 0 { on_big } else { on_small }) + page * PAGE + part * KERNEL_PAGE + off_in_part;
+                // SAFETY: committed pages inside our allocations.
+                unsafe {
+                    (off_addr as *mut u8).write_volatile(val);
+                    (on_addr as *mut u8).write_volatile(val);
+                }
+            }
+
+            // 2. Random ranges for ask_once + ask_more (including duplicates,
+            // overlaps, tight gaps, wide gaps, lone ranges, and unwatched).
+            let n_first = 1 + next() % 12;
+            let n_more = next() % 5;
+            let mut gen_ranges = |n: usize| -> Vec<(usize, usize, usize)> {
+                let mut out = Vec::with_capacity(n + 2);
+                for _ in 0..n {
+                    let kind = next() % 10;
+                    if kind == 9 {
+                        out.push((2, 0, 2 * PAGE)); // unwatched
+                    } else {
+                        let reg = if kind < 7 { 0 } else { 1 };
+                        let max_p = if reg == 0 { P_BIG } else { P_SMALL };
+                        let p0 = next() % max_p;
+                        let span_p = 1 + (next() % 4).min(max_p - p0 - 1).min(3);
+                        let p1 = (p0 + span_p).min(max_p);
+                        let b0 = p0 * PAGE + (next() % 1024);
+                        let b1 = (p1 * PAGE).saturating_sub(next() % 1024).max(b0 + 1);
+                        out.push((reg, b0, b1));
+                    }
+                }
+                // Inject a duplicate if non-empty.
+                if let Some(&first) = out.first() {
+                    out.push(first);
+                }
+                out
+            };
+            let first_plan = gen_ranges(n_first);
+            let more_plan = gen_ranges(n_more);
+
+            let map_ranges = |plan: &[(usize, usize, usize)], big: usize, small: usize| -> Vec<(usize, usize)> {
+                plan.iter()
+                    .map(|&(reg, a, b)| {
+                        let base = match reg {
+                            0 => big,
+                            1 => small,
+                            _ => unwatched,
+                        };
+                        (base + a, base + b)
+                    })
+                    .collect()
+            };
+
+            let run_arm = |few: bool,
+                           big: usize,
+                           small: usize,
+                           taken_big: &mut [u64],
+                           taken_small: &mut [u64]|
+             -> Vec<(bool, Vec<(usize, u16)>)> {
+                WATCH_FEW_IN_TEST.with(|f| f.set(few));
+                let r1 = map_ranges(&first_plan, big, small);
+                let mut r_all = r1.clone();
+                let r2 = map_ranges(&more_plan, big, small);
+                r_all.extend_from_slice(&r2);
+
+                ask_once(&r1);
+                if !r2.is_empty() {
+                    let _ = ask_more(&r_all);
+                }
+                if few {
+                    let j = journal();
+                    assert!(
+                        j.ahead.windows(2).all(|w| w[0].1 < w[1].0),
+                        "round {round}: j.ahead not sorted/disjoint: {:?}",
+                        j.ahead
+                    );
+                }
+
+                // Query every watched range in r_all and update `taken`.
+                let mut results = Vec::new();
+                for &(reg, a, b) in first_plan.iter().chain(more_plan.iter()) {
+                    if reg == 2 {
+                        continue;
+                    }
+                    let (base, taken) = if reg == 0 {
+                        (big, &mut *taken_big)
+                    } else {
+                        (small, &mut *taken_small)
+                    };
+                    let (s, e) = (base + a, base + b);
+                    let base_page = base / PAGE;
+                    let clean = nothing_new(s, e, base_page, taken, 0);
+                    let (now, written) = asked(s, e).expect("watched range must be covered by j.ahead");
+                    let (p0, p1) = (s / PAGE, e.div_ceil(PAGE));
+                    let stale: Vec<(usize, u64)> = written
+                        .into_iter()
+                        .filter(|&(p, w)| w > taken[p - base_page])
+                        .map(|(p, _)| (p, taken[p - base_page]))
+                        .collect();
+                    let parts = parts_written(&stale);
+                    let rel_dirty: Vec<(usize, u16)> = stale
+                        .iter()
+                        .zip(parts)
+                        .map(|(&(p, _), mask)| (p - base_page, mask))
+                        .collect();
+                    assert_eq!(clean, rel_dirty.is_empty(), "round {round} few={few}: nothing_new mismatch");
+                    for p in p0..p1 {
+                        taken[p - base_page] = now;
+                    }
+                    results.push((clean, rel_dirty));
+                }
+                ask_once_end();
+                WATCH_FEW_IN_TEST.with(|f| f.set(false));
+                results
+            };
+
+            let off_res = run_arm(false, off_big, off_small, &mut off_taken_big, &mut off_taken_small);
+            let on_res = run_arm(true, on_big, on_small, &mut on_taken_big, &mut on_taken_small);
+            assert_eq!(
+                on_res, off_res,
+                "round {round}: VICTORY_WATCH_FEW=1 diverged from OFF!\nON:  {on_res:?}\nOFF: {off_res:?}"
+            );
+        }
+
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(unwatched as *mut _, 0, MEM_RELEASE);
+            VirtualFree(on_small as *mut _, 0, MEM_RELEASE);
+            VirtualFree(on_big as *mut _, 0, MEM_RELEASE);
+            VirtualFree(off_small as *mut _, 0, MEM_RELEASE);
+            VirtualFree(off_big as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

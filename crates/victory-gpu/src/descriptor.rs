@@ -1930,6 +1930,177 @@ pub(crate) fn evict_slots(
     (n, busy)
 }
 
+/// A host descriptor observed by an off-thread / aside slot-eviction scan
+/// (`VICTORY_SLOT_EVICT_ASIDE` / `VICTORY_SWEEP_OFF_THREAD`).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct EvictionSlot {
+    pub(crate) heap: usize,
+    pub(crate) heap_id: u64,
+    pub(crate) index: u32,
+    pub(crate) indexed: bool,
+    pub(crate) key: u64,
+}
+
+/// Identity-carrying variant of [`evictable_slots`] for
+/// `VICTORY_SLOT_EVICT_ASIDE` / `VICTORY_SWEEP_OFF_THREAD`. Must be called
+/// without `crate::resource::textures()` held.
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn evictable_slots_checked(
+    raws: &std::collections::HashMap<usize, usize>,
+    frame: u64,
+    cutoff: u64,
+) -> (std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>) {
+    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    let mut by_texture: std::collections::HashMap<usize, Vec<EvictionSlot>> = std::collections::HashMap::new();
+    let mut blocked = std::collections::HashSet::new();
+    let mut other = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut sampled = std::collections::HashSet::new();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: a registered heap, live while the lock is held.
+            let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                continue;
+            };
+            for (index, raw, key, ok, lately, indexed) in host.slots_showing_checked(&set, frame, cutoff) {
+                if lately {
+                    seen.insert(raw);
+                }
+                if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
+                    sampled.insert(raw);
+                }
+                if ok || indexed {
+                    by_texture.entry(raw).or_default().push(EvictionSlot {
+                        heap: at,
+                        heap_id: host.id(),
+                        index,
+                        indexed,
+                        key,
+                    });
+                }
+                if !ok {
+                    blocked.insert(raw);
+                }
+                if !ok && !indexed {
+                    other.insert(raw);
+                }
+            }
+        }
+    }
+    let kept = seen.iter().filter(|raw| !blocked.contains(raw)).count() as u64;
+    let cold = blocked
+        .iter()
+        .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
+        .filter_map(|raw| raws.get(raw).copied())
+        .collect();
+    let trusted = crate::sampled::evict_on();
+    by_texture.retain(|raw, _| {
+        !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
+    });
+    (
+        by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
+        kept,
+        blocked.len() as u64,
+        cold,
+    )
+}
+
+/// For slot eviction aside (`VICTORY_SLOT_EVICT_ASIDE` /
+/// `VICTORY_SWEEP_OFF_THREAD`): whether every slot in `slots` still belongs
+/// to a live heap, still views `raw` with the same `Made` key, and is still
+/// evictable. Must be called without `crate::resource::textures()` held.
+#[cfg(windows)]
+pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u64, cutoff: u64) -> bool {
+    let indexed = slots.iter().any(|slot| slot.indexed);
+    if indexed && !crate::sampled::evict_on() {
+        return false;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    slots.iter().all(|slot| {
+        let at = slot.heap;
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            return false;
+        }
+        if indexed && crate::sampled::sampled_since(slot.index, cutoff).unwrap_or(true) {
+            return false;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        heap.host
+            .get()
+            .and_then(|h| h.as_ref())
+            .is_some_and(|host| host.slot_still_evictable(slot, raw, frame, cutoff))
+    })
+}
+
+/// Identity-checked, non-blocking variant of [`evict_slots`] for
+/// `VICTORY_SLOT_EVICT_ASIDE` / `VICTORY_SWEEP_OFF_THREAD`. Must be called
+/// without `crate::resource::textures()` held; `refs` must be dropped by the
+/// caller after all locks are released.
+#[cfg(windows)]
+pub(crate) fn evict_slots_checked(
+    resource: usize,
+    raw: usize,
+    slots: &[EvictionSlot],
+    refs: &mut Vec<ViewRefs>,
+) -> (u64, bool) {
+    let (mut n, mut changed) = (0, false);
+    for slot in slots {
+        let EvictionSlot { heap: at, index, indexed, .. } = *slot;
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
+            continue;
+        };
+        refs.push(ViewRefs::default());
+        let Some(evicted) = host.texture_slot_evicted_checked(slot, raw, refs.last_mut().unwrap()) else {
+            changed = true;
+            continue;
+        };
+        if evicted {
+            drop(heaps);
+            if indexed {
+                crate::sampled::evicted(at, index);
+            }
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            let handles = waiting.entry(resource).or_default();
+            if !handles.contains(&handle) {
+                handles.push(handle);
+            }
+            n += 1;
+        }
+    }
+    (n, changed)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn with_texture_eviction_heap<T>(test: impl FnOnce(usize, &host::HostHeap) -> T) -> T {
+    #[repr(C)]
+    struct HeapWithPlacement {
+        desc: HeapDesc,
+        placement: Placement,
+    }
+    let spec = HeapWithPlacement {
+        desc: HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 0 },
+        placement: Placement { address: 0, size: 0 },
+    };
+    let mut at = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &spec.desc, &HEAP_IIDS[0], &mut at), crate::object::S_OK);
+    let result = {
+        let host = heap(at).host().expect("test descriptor heap");
+        test(at as usize, host)
+    };
+    assert_eq!(release(at), 0);
+    result
+}
+
 /// Slot `index` of heap `at`, picked by index and put back to null by slot
 /// eviction, was read by a shader since (`crate::sampled`): queued again
 /// ([`HostHeap::texture_slot_sampled_again`]) if the heap is still there.

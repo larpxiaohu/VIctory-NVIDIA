@@ -439,13 +439,63 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// Parses `VICTORY_TITLE_PRIORITY_MAX` into a priority cap clamped to `-1..=2`.
+fn parse_priority_max(value: Option<&str>) -> Option<i32> {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map(|n| n.clamp(-1, 2))
+}
+
+/// `VICTORY_TITLE_PRIORITY_MAX=n` (-1 to 2, unset = off): every title thread
+/// held at `n` at most for the whole run, except "time critical" (the title's
+/// audio thread, `15`), which is kept. Ten of the title's job threads ask for
+/// "highest" (`2`) and spin while they wait; above the submitting thread and
+/// its helpers ("above normal", `1`) they take processors from them.
+/// Ported from Darner PR #199 (`1ce7cc4`, CyberCroissant).
+fn priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = parse_priority_max(std::env::var("VICTORY_TITLE_PRIORITY_MAX").ok().as_deref());
+        if let Some(n) = max {
+            tracing::info!(
+                n,
+                "the title's thread priorities are capped (VICTORY_TITLE_PRIORITY_MAX), time critical kept"
+            );
+        }
+        max
+    })
+}
+
+/// `given` held at `max` at most, "time critical" (`15`) kept ([`priority_max`]).
+fn held_at(given: i32, max: Option<i32>) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
+/// [`title_priority`] and [`priority_max`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let base = if as_set { priority } else { title_priority(priority) };
+    let max = priority_max();
+    let given = held_at(base, max);
+    if max.is_some() {
+        static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if !asked.contains(&priority) {
+            asked.push(priority);
+            tracing::info!(
+                asked = priority,
+                given,
+                "a title thread asks for this priority (logged once per value)"
+            );
+        }
+    }
     // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -715,6 +765,50 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// `VICTORY_TITLE_PRIORITY_MAX`: highest and above normal held at the cap,
+    /// time critical kept, the rest unchanged; off, nothing changes.
+    #[test]
+    fn priority_max_holds_all_but_time_critical() {
+        let asks = [-15, -2, -1, 0, 1, 2, 15];
+        let held = |max| -> Vec<i32> {
+            asks.iter()
+                .map(|&p| held_at(title_priority(p), max))
+                .collect()
+        };
+        assert_eq!(held(None), [-1, -1, -1, 0, 1, 2, 15]);
+        assert_eq!(held(Some(0)), [-1, -1, -1, 0, 0, 0, 15]);
+        assert_eq!(held(Some(1)), [-1, -1, -1, 0, 1, 1, 15]);
+        assert_eq!(held(Some(2)), [-1, -1, -1, 0, 1, 2, 15]);
+        assert_eq!(held(Some(-1)), [-1, -1, -1, -1, -1, -1, 15]);
+    }
+
+    #[test]
+    fn priority_max_parsing_clamps_and_leaves_unset_none() {
+        assert_eq!(parse_priority_max(None), None);
+        assert_eq!(parse_priority_max(Some("")), None);
+        assert_eq!(parse_priority_max(Some("   ")), None);
+        assert_eq!(parse_priority_max(Some("off")), None);
+        assert_eq!(parse_priority_max(Some("0")), Some(0));
+        assert_eq!(parse_priority_max(Some(" 0 \r\n")), Some(0));
+        assert_eq!(parse_priority_max(Some("-1")), Some(-1));
+        assert_eq!(parse_priority_max(Some("-15")), Some(-1));
+        assert_eq!(parse_priority_max(Some("1")), Some(1));
+        assert_eq!(parse_priority_max(Some("2")), Some(2));
+        assert_eq!(parse_priority_max(Some("15")), Some(2));
+    }
+
+    #[test]
+    fn priority_max_unset_matches_old_path_and_keeps_time_critical() {
+        for p in -15..=15 {
+            assert_eq!(held_at(title_priority(p), None), title_priority(p));
+            assert_eq!(held_at(p, None), p);
+        }
+        for max in -1..=2 {
+            assert_eq!(held_at(title_priority(15), Some(max)), 15);
+            assert_eq!(held_at(15, Some(max)), 15);
+        }
     }
 
     #[test]

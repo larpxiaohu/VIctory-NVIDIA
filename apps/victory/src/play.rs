@@ -264,6 +264,35 @@ const SETTINGS: &[(&str, &str)] = &[
     // A preload (F1's PRELOAD SHADERS, --preload) builds only the pipelines earlier runs drew with into the
     // driver's cache, not all ~88k known ones: minutes instead of half an hour after a shader change. '0' for all.
     ("VICTORY_PRELOAD_USED", "1"),
+    // v2.1: the changes that passed on 3-4 Dec (scripts\play-foxhound.ps1 gives each one's measured result).
+    // Each one off with NAME=0 in victory-settings.txt (an empty value also unsets it).
+    // Title threads capped at normal priority, audio's time critical kept (Darner PR #199). Its 0 is the cap:
+    // 'off' or an empty value turns it off.
+    ("VICTORY_TITLE_PRIORITY_MAX", "0"),
+    // The once-a-second sweep on its own thread; slot eviction's VRAM line as room() counts it and its scan off
+    // the submit thread (both act only with VICTORY_SLOT_EVICT=1, off above).
+    ("VICTORY_SWEEP_OFF_THREAD", "1"),
+    ("VICTORY_SLOT_EVICT_KEPT", "1"),
+    ("VICTORY_SLOT_EVICT_ASIDE", "1"),
+    // Unchanged table entries not looked up again; graphics root arguments the list holds not set again.
+    ("VICTORY_TABLE_SAME", "1"),
+    ("VICTORY_ROOT_ARG_SKIP", "1"),
+    // A title copy flushes only the refreshes it writes over.
+    ("VICTORY_SCOPED_WRITES", "1"),
+    // Retired descriptor resources collected in batches.
+    ("VICTORY_RETIRE_BATCH", "1"),
+    // Write-watch asks with a 256 KiB gap.
+    ("VICTORY_WATCH_FEW", "1"),
+    // The memory five (ram16b step 2): unpooled small windows, a 1 MiB grid, tails, the read-lock look, streams
+    // bounded at the next texture.
+    ("VICTORY_WINDOWS_UNPOOLED", "1"),
+    ("VICTORY_WINDOW_KB", "1024"),
+    ("VICTORY_WINDOW_TAILS", "1"),
+    ("VICTORY_LOOSE_READ", "1"),
+    ("VICTORY_STREAM_BOUND", "1"),
+    // DirectStorage reads through worker buffers kept steady (Darner; spare memory capped, STAGING_NEXT off).
+    ("VICTORY_DSTORAGE_BUFFERS", "1"),
+    ("VICTORY_DSTORAGE_STEADY", "1"),
 ];
 
 /// A card with less of its own (dedicated) memory than this, in MB, gets the

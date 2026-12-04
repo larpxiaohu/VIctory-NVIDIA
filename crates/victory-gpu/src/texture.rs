@@ -1142,8 +1142,102 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// Live title textures (staging made, not yet released or freed/unmapped),
+/// indexed by `(memory_start, resource)` plus per-resource start address.
+/// Maintained only while `VICTORY_STREAM_BOUND=1` (`crate::shadow::stream_bound`).
+/// Read-write locked because recording threads query it on every root SRV while
+/// writes occur only when a texture is staged, released, or its memory goes.
+/// Hand-ported from FoxHound `0aab0c5` + `9210cdf` (`readmet3xt-lab`, after
+/// `VIctory-SandBar` `e4142045` by `SandBar-developer`, GPL-3.0).
+#[allow(clippy::type_complexity)]
+static LIVE: std::sync::RwLock<(std::collections::BTreeSet<(usize, usize)>, Option<HashMap<usize, usize>>)> =
+    std::sync::RwLock::new((std::collections::BTreeSet::new(), None));
+
+fn insert_live(
+    set: &mut std::collections::BTreeSet<(usize, usize)>,
+    starts: &mut Option<HashMap<usize, usize>>,
+    resource: usize,
+    start: usize,
+) {
+    if let Some(old) = starts.get_or_insert_with(HashMap::new).insert(resource, start) {
+        set.remove(&(old, resource));
+    }
+    set.insert((start, resource));
+}
+
+fn remove_live(
+    set: &mut std::collections::BTreeSet<(usize, usize)>,
+    starts: &mut Option<HashMap<usize, usize>>,
+    resource: usize,
+) {
+    if let Some(start) = starts.as_mut().and_then(|m| m.remove(&resource)) {
+        set.remove(&(start, resource));
+    }
+}
+
+fn free_live_range(
+    set: &mut std::collections::BTreeSet<(usize, usize)>,
+    starts: &mut Option<HashMap<usize, usize>>,
+    at: usize,
+    len: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let gone: Vec<(usize, usize)> = set.range((at, 0)..(end, 0)).copied().collect();
+    for (start, resource) in gone {
+        set.remove(&(start, resource));
+        if let Some(m) = starts.as_mut() {
+            m.remove(&resource);
+        }
+    }
+}
+
+fn live_add(resource: usize, start: usize) {
+    if !crate::shadow::stream_bound() {
+        return;
+    }
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    insert_live(set, starts, resource, start);
+}
+
+fn live_remove(resource: usize) {
+    if !crate::shadow::stream_bound() {
+        return;
+    }
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    remove_live(set, starts, resource);
+}
+
+/// Drops live texture entries whose memory starts in `[at, at + len)` when the
+/// title frees, decommits, remaps, or unmaps that memory (even if the resource
+/// handle lives on), so stale texture starts cannot truncate vertex streams.
+pub(crate) fn live_freed(at: usize, len: usize) {
+    if !crate::shadow::stream_bound() || len == 0 {
+        return;
+    }
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    free_live_range(set, starts, at, len);
+}
+
+/// Start address of the first live texture above `address` and strictly below
+/// `limit` (`crate::shadow::find_stream`).
+pub(crate) fn next_texture_after(address: usize, limit: usize) -> Option<usize> {
+    let live = LIVE.read().unwrap_or_else(|e| e.into_inner());
+    next_after(&live.0, address, limit)
+}
+
+fn next_after(set: &std::collections::BTreeSet<(usize, usize)>, address: usize, limit: usize) -> Option<usize> {
+    set.range((address.saturating_add(1), 0)..).next().map(|&(start, _)| start).filter(|&start| start < limit)
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
+    live_remove(resource);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
@@ -3025,6 +3119,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         gpu,
     });
     map.insert(resource as usize, s.clone());
+    live_add(resource as usize, memory as usize);
     Some(s)
 }
 
@@ -3878,5 +3973,47 @@ mod spare_linear_tests {
         let all = pool.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(all.1, 0, "bytes stayed after the trim");
         assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::{free_live_range, insert_live, next_after, remove_live};
+    use std::collections::{BTreeSet, HashMap};
+
+    /// The next texture in use above an address, below a limit; one that starts at the address
+    /// itself (memory both read as a stream and sampled) does not end the stream.
+    #[test]
+    fn the_next_texture_above_an_address_ends_its_stream() {
+        let set: BTreeSet<(usize, usize)> = [(0x1000, 1), (0x5000, 2), (0x5000, 3), (0x9000, 4)].into();
+        assert_eq!(next_after(&set, 0x2000, 0x10000), Some(0x5000));
+        assert_eq!(next_after(&set, 0x1000, 0x10000), Some(0x5000));
+        assert_eq!(next_after(&set, 0x5000, 0x10000), Some(0x9000));
+        assert_eq!(next_after(&set, 0x5000, 0x9000), None, "not at the limit");
+        assert_eq!(next_after(&set, 0x9000, usize::MAX), None);
+        assert_eq!(next_after(&set, usize::MAX, usize::MAX), None);
+    }
+
+    /// Adding, relocating, removing, and range-freeing live textures keeps set and start map in sync.
+    #[test]
+    fn live_index_updates_on_add_move_remove_and_free_range() {
+        let mut set = BTreeSet::new();
+        let mut starts: Option<HashMap<usize, usize>> = None;
+        insert_live(&mut set, &mut starts, 1, 0x2000);
+        insert_live(&mut set, &mut starts, 2, 0x5000);
+        insert_live(&mut set, &mut starts, 3, 0x8000);
+        assert_eq!(next_after(&set, 0x1000, 0x10000), Some(0x2000));
+        // Relocating resource 1 drops its old start 0x2000.
+        insert_live(&mut set, &mut starts, 1, 0x6000);
+        assert_eq!(next_after(&set, 0x1000, 0x10000), Some(0x5000));
+        assert_eq!(next_after(&set, 0x5000, 0x10000), Some(0x6000));
+        // Freeing [0x5000, 0x8000) drops resources 2 and 1, keeping 3 at exact end 0x8000.
+        free_live_range(&mut set, &mut starts, 0x5000, 0x3000);
+        assert_eq!(next_after(&set, 0x1000, 0x10000), Some(0x8000));
+        assert_eq!(starts.as_ref().map(HashMap::len), Some(1));
+        // Releasing resource 3 empties both structures.
+        remove_live(&mut set, &mut starts, 3);
+        assert!(set.is_empty());
+        assert!(starts.as_ref().is_some_and(HashMap::is_empty));
     }
 }

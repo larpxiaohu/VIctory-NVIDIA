@@ -30,6 +30,105 @@ fn title_writes_make_textures_due_again() {
     assert!(next.texture_due(&a));
 }
 
+#[test]
+fn scoped_title_writes_invalidate_only_overlapping_entries() {
+    let mut batch = Batch::default();
+    let (a, b, c) = (Arc::new(1u32), Arc::new(2u32), Arc::new(3u32));
+    assert!(batch.texture_due_range(&a, 0x10_0000, 0x1_0000));
+    assert!(batch.texture_due_range(&b, 0x20_0000, 0x1_0000));
+    assert!(batch.texture_due_range(&c, 0x30_0000, 0x1_0000));
+    batch.ahead.insert(1, (0x10_0000, 0x11_0000));
+    batch.ahead.insert(2, (0x20_0000, 0x21_0000));
+    batch.ahead.insert(3, (0x30_0000, 0x31_0000));
+
+    // Write overlapping `a` and aliasing `c`'s block leaves `b` untouched.
+    batch.invalidate_written(0x10_2000, 0x1000, &[0x30_0000]);
+    assert!(batch.texture_due_range(&a, 0x10_0000, 0x1_0000));
+    assert!(!batch.texture_due_range(&b, 0x20_0000, 0x1_0000));
+    assert!(batch.texture_due_range(&c, 0x30_0000, 0x1_0000));
+    assert!(!batch.ahead.contains_key(&1));
+    assert!(batch.ahead.contains_key(&2));
+    assert!(!batch.ahead.contains_key(&3));
+}
+
+#[test]
+fn written_over_edge_cases() {
+    use super::written_over;
+    let page = crate::watch::PAGE;
+
+    // Overlapping: partial left, partial right, containment both ways, exact match.
+    assert!(written_over(100, 200, 50, 101, &[]));
+    assert!(written_over(100, 200, 199, 250, &[]));
+    assert!(written_over(100, 200, 120, 130, &[]));
+    assert!(written_over(120, 130, 100, 200, &[]));
+    assert!(written_over(100, 200, 100, 200, &[]));
+
+    // Disjoint and touching ends (half-open intervals do not overlap at shared boundary).
+    assert!(!written_over(100, 200, 0, 50, &[]));
+    assert!(!written_over(100, 200, 250, 300, &[]));
+    assert!(!written_over(100, 200, 200, 300, &[]));
+    assert!(!written_over(200, 300, 100, 200, &[]));
+
+    // Zero-length write strictly inside span, or zero-length span strictly inside write.
+    assert!(!written_over(100, 200, 150, 150, &[]));
+    assert!(!written_over(150, 150, 100, 200, &[]));
+    assert!(!written_over(150, 150, 150, 150, &[]));
+
+    // Wrap / saturating end near usize::MAX must not wrap around to match low addresses.
+    let hi = usize::MAX - 16;
+    let hi_end = hi.saturating_add(64);
+    assert_eq!(hi_end, usize::MAX);
+    assert!(written_over(usize::MAX - 32, usize::MAX, hi, hi_end, &[]));
+    assert!(!written_over(0, 64, hi, hi_end, &[]));
+    assert!(!written_over(usize::MAX - 32, hi, hi, hi_end, &[]));
+
+    // Aliased 64 KiB block: overlap, touching ends, and saturation near usize::MAX.
+    let alias = 0x50_0000;
+    assert!(written_over(alias + page - 1, alias + page + 16, 0x10_0000, 0x10_1000, &[alias]));
+    assert!(!written_over(alias + page, alias + 2 * page, 0x10_0000, 0x10_1000, &[alias]));
+    assert!(!written_over(alias - page, alias, 0x10_0000, 0x10_1000, &[alias]));
+    assert!(!written_over(0, page, 0x10_0000, 0x10_1000, &[usize::MAX - 8]));
+    assert!(written_over(usize::MAX - 16, usize::MAX, 0x10_0000, 0x10_1000, &[usize::MAX - 8]));
+}
+
+#[test]
+fn scoped_write_edge_cases_on_batch() {
+    let mut batch = Batch::default();
+    let (a, b, hi_tex) = (Arc::new(1u32), Arc::new(2u32), Arc::new(3u32));
+    assert!(batch.texture_due_range(&a, 0x10_0000, 0x1000));
+    assert!(batch.texture_due_range(&b, 0x10_1000, 0x1000));
+    assert!(batch.texture_due_range(&hi_tex, usize::MAX - 32, 64));
+    batch.ahead.insert(1, (0x10_0000, 0x10_1000));
+    batch.ahead.insert(2, (0x10_1000, 0x10_2000));
+    batch.ahead.insert(3, (usize::MAX - 32, usize::MAX));
+
+    // Zero-length write inside `a`: scoped leaves everything intact.
+    batch.title_wrote_as(true, 0x10_0500, 0);
+    assert!(!batch.texture_due_range(&a, 0x10_0000, 0x1000));
+    assert!(!batch.texture_due_range(&b, 0x10_1000, 0x1000));
+    assert!(batch.ahead.contains_key(&1) && batch.ahead.contains_key(&2));
+
+    // Touching ends: write `[0x10_0000, 0x10_1000)` evicts `a` only, not `b` starting at `0x10_1000`.
+    batch.title_wrote_as(true, 0x10_0000, 0x1000);
+    assert!(batch.texture_due_range(&a, 0x10_0000, 0x1000));
+    assert!(!batch.texture_due_range(&b, 0x10_1000, 0x1000));
+    assert!(!batch.ahead.contains_key(&1));
+    assert!(batch.ahead.contains_key(&2));
+
+    // Wrap near usize::MAX evicts `hi_tex`/ahead(3) without panicking or evicting `a`/`b`.
+    batch.title_wrote_as(true, usize::MAX - 16, 64);
+    assert!(batch.texture_due_range(&hi_tex, usize::MAX - 32, 64));
+    assert!(!batch.texture_due_range(&a, 0x10_0000, 0x1000));
+    assert!(!batch.texture_due_range(&b, 0x10_1000, 0x1000));
+    assert!(!batch.ahead.contains_key(&3));
+    assert!(batch.ahead.contains_key(&2));
+
+    // Unscoped (`scoped = false`, switch unset) clears everything even on zero-length write.
+    batch.title_wrote_as(false, 0x10_0500, 0);
+    assert!(batch.ahead.is_empty());
+    assert!(batch.textures.is_empty());
+}
+
 /// The hashing a submission does for textures in physical-page memory,
 /// with every list checking the textures it samples (before) and with
 /// each checked once (after). Run with

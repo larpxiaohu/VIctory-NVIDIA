@@ -697,6 +697,111 @@ pub struct UserData {
 /// host passes false for a pipeline whose stages would need more root dwords
 /// than it has with them. False gives the translation as before marks.
 pub fn translate(container: &[u8], marks: bool) -> Result<HostShader, ShaderError> {
+    // fix-sand (SmXme/Victory-NVIDIA e647ece): the program's name as a run's log gives it (the
+    // first 16 hex digits of the container's BLAKE3 hash), for `VICTORY_WAVE_WIDE_ONLY` and
+    // `VICTORY_WAVE_PAIRS_ONLY`.
+    let name = blake3::hash(container).to_hex()[..16].to_owned();
+    let before = PROGRAM_NAME.replace(Some(name));
+    let r = translate_any(container, marks);
+    PROGRAM_NAME.set(before);
+    r
+}
+
+thread_local! {
+    /// The name of the program [`translate`] is translating on this thread.
+    static PROGRAM_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// fix-sand: `VICTORY_WAVE_WIDE_ONLY=<hash>,<hash>`: the wave-wide form (`VICTORY_WAVE_WIDE=1`)
+/// for those programs only (the water programs NVIDIA refuses at 64 lanes), without the risk
+/// the comment at `wide_option` names for every other program.
+fn wave_wide_only() -> bool {
+    let Some(list) = std::env::var_os("VICTORY_WAVE_WIDE_ONLY") else { return false };
+    let list = list.to_string_lossy().to_ascii_lowercase();
+    PROGRAM_NAME.with_borrow(|name| name.as_deref().is_some_and(|name| list.split(',').any(|h| h.trim() == name)))
+}
+
+/// fix-sand (SmXme 1499e0c): `VICTORY_WAVE_PAIRS_ONLY=<hash>,<hash>`: those wave64 compute programs take the
+/// paired form first on a host of 32-lane waves ([`paired`]; the two water programs,
+/// 5dc3b25986622949 and 6f225b641c5b0708, whose sums the wave-wide form gets in another order
+/// and leaves dark patches on the water), the other forms if it refuses them.
+fn wave_pairs_only() -> bool {
+    let Some(list) = std::env::var_os("VICTORY_WAVE_PAIRS_ONLY") else { return false };
+    let list = list.to_string_lossy().to_ascii_lowercase();
+    PROGRAM_NAME.with_borrow(|name| name.as_deref().is_some_and(|name| list.split(',').any(|h| h.trim() == name)))
+}
+
+// fix-sand (SmXme 1499e0c): the paired form, from fxceless/victory-fork origin/main (after PiloteCode #854 and
+// darkworldhm 840243e2): each console wave of 64 run by one host wave of 32, each host thread
+// lowering its two console lanes in turn. Here only for groups of one console wave (the
+// lowering's thread numbering has no counter for several).
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return Err(ShaderError::Unsupported { offset: 0, what: "paired lanes outside compute" });
+    };
+    if crate::spill::is_spilled(native) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 for spilled DispatchX programs is not validated",
+        });
+    }
+    let threads = cs.threads.iter().product::<u32>();
+    if threads != 64 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes in a thread group of other than one console wave",
+        });
+    }
+    if p.blocks.first().is_some_and(|b| !b.preds.is_empty()) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 requires a single-entry wave prologue",
+        });
+    }
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let accesses_lds = insts().any(lower::accesses_lds);
+    if accesses_lds
+        && (cs.lds_bytes() == 0
+            || insts().filter(|i| lower::accesses_lds(i)).any(|i| !lower::supports_paired_lds(i.name())))
+    {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "an LDS operation not supported by paired Wave64",
+        });
+    }
+    let waits = accesses_lds || insts().any(|i| i.name() == "s_barrier");
+    if group_sync() == 0 && waits {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 would require an unavailable group rendezvous",
+        });
+    }
+    // every per-lane branch the wave's; again while that leaves another branch per lane
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::with_paired_lanes(|| emit_program(c, native, p, &st, &io, &res))
+}
+
+fn translate_any(container: &[u8], marks: bool) -> Result<HostShader, ShaderError> {
     // (whether its rays are shadow rays answered as occluded while the
     // structures are not built: `VICTORY_BVH_MISS_SHADE=1`)
     lower::intersect::note_program(container);
@@ -886,6 +991,18 @@ fn emit_once(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // LOCAL (`VICTORY_WAVE_PAIRS_ONLY`): the paired form first for the programs listed
+    if native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 && wave_pairs_only() {
+        match paired(c, native, p) {
+            Ok((shader, Some(32))) => {
+                eprintln!("WAVE64-PAIRS-ONLY translated with paired Wave64");
+                return Ok(shader);
+            }
+            Ok((_, wave)) => eprintln!("WAVE64-PAIRS-ONLY unexpected wave {wave:?}; falling back"),
+            Err(e) => eprintln!("WAVE64-PAIRS-ONLY refused: {e}; falling back"),
+        }
+        lower::take_needs();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -1043,7 +1160,7 @@ fn emit_once(
         let water_portals = std::env::var_os("VICTORY_WATER_VOLUME_PORTALS").is_some_and(|v| v == "1")
             && c.digest == [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
-        let wide_on = wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
+        let wide_on = wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1") || wave_wide_only();
         // CS_DefragHeap_ComputeRelocations: a group of two console waves. Its
         // divergent LDS is read and written in one region, so it only lowers
         // once that region is taken by both halves of a wave. The other wave

@@ -31,6 +31,7 @@ macro_rules! counters {
 }
 
 counters!(
+    LIST_CYCLES,
     FRAMES,
     CHECKS,
     DIRTY,
@@ -53,7 +54,21 @@ counters!(
     MULTI_NS,
     SINGLE_COPIES,
     BATCHED_DESCRIPTORS,
-    UNWRITTEN_TWINS
+    UNWRITTEN_TWINS,
+    ASK_CALLS,
+    ASK_WORK_NS,
+    ASK_KERNEL_NS,
+    ASK_CYCLES,
+    ASK_GWW_CALLS,
+    ASK_GWW_KIB,
+    ASK_GWW_DIRTY4K,
+    ASK_GWW_REFUSED,
+    ASK_REQ_KIB,
+    ALL_GWW_CALLS,
+    ALL_GWW_KIB,
+    ALL_GWW_NS,
+    ALL_GWW_DIRTY4K,
+    ALL_GWW_REFUSED
 );
 
 // Cache probes are hot. Give each thread a separate cache line in the common case.
@@ -63,6 +78,35 @@ static PROBES: [Probes; 128] = [const { Probes([const { Counter::new() }; 5]) };
 static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static PROBE: usize = NEXT_PROBE.fetch_add(1, Relaxed) as usize % PROBES.len();
+}
+
+#[repr(align(64))]
+struct Retirement([Counter; 7]);
+static RETIREMENT: [Retirement; 128] = [const { Retirement([const { Counter::new() }; 7]) }; 128];
+
+pub(crate) fn kept_wait(wait: Option<std::time::Duration>) {
+    let counters = &RETIREMENT[PROBE.with(|i| *i)].0;
+    if let Some(wait) = wait {
+        counters[4].add(1);
+        counters[5].add(wait.as_nanos() as u64);
+    } else {
+        counters[6].add(1);
+    }
+}
+
+pub(crate) fn retirement_slots(n: u64) {
+    RETIREMENT[PROBE.with(|i| *i)].0[0].add(n);
+}
+
+pub(crate) fn retirement_publish(start: Instant) {
+    RETIREMENT[PROBE.with(|i| *i)].0[3].elapsed(start);
+}
+
+pub(crate) fn retirement_lock(wait: std::time::Duration) {
+    let elapsed = wait.as_nanos() as u64;
+    let counters = &RETIREMENT[PROBE.with(|i| *i)].0;
+    counters[1].add(1);
+    counters[2].add(elapsed);
 }
 
 pub(crate) enum Probe { Hit, Collision, Stale, Empty, Dead }
@@ -174,6 +218,8 @@ pub(crate) fn report() {
     let ms = |c: &Counter| count(c) / 1e6;
     let unwritten_twins = UNWRITTEN_TWINS.take();
     let workers = WORKERS.0.load(Relaxed).max(1) as f64;
+    let [slots, locks, ns, publish, kept, wait, skipped]: [f64; 7] = std::array::from_fn(|i| RETIREMENT.iter().map(|p| count(&p.0[i])).sum());
+    tracing::info!("Resource retirements per frame: slots={slots:.1} producer_mutex_locks={locks:.1} acquire_ms={:.5} channel_send_ms={:.5} keep_ref_locks={kept:.1} keep_ref_acquire_ms={:.5} keep_ref_lock_skips={skipped:.1} list_translate_mcycles={:.4} frames={frames}", ns / 1e6, publish / 1e6, wait / 1e6, count(&LIST_CYCLES) / 1e6);
     let probes: [f64; 5] = std::array::from_fn(|i| PROBES.iter().map(|p| count(&p.0[i])).sum());
     tracing::info!("Recording per frame: span_ms={:.4} max_busy_ms={:.4} sum_busy_ms={:.4} long_list_ms={:.4} submit_wait_ms={:.4} lists_max={:.2} lists_mean={:.2} draws_max={:.2} draws_mean={:.2} covered={:.3} workers={workers} lookups={:.1} hits={:.1} collisions={:.1} stale={:.1} first={:.1} dead={:.1} frames={frames}",
         ms(&SPAN), ms(&MAX_BUSY), ms(&SUM_BUSY), ms(&LONG_LIST), ms(&SUBMIT_WAIT),
@@ -202,6 +248,23 @@ pub(crate) fn report() {
         ms(&MULTI_NS),
         count(&SINGLE_COPIES),
         count(&BATCHED_DESCRIPTORS)
+    );
+    tracing::info!(
+        "Write watch per frame: asks={:.2} ask_work_ms={:.4} ask_kernel_ms={:.4} ask_mcycles={:.4} ask_gww_calls={:.2} ask_gww_mb={:.2} ask_req_mb={:.2} ask_dirty4k={:.1} ask_refused={:.2} all_gww_calls={:.2} all_gww_mb={:.2} all_gww_ms={:.4} all_dirty4k={:.1} all_refused={:.2} frames={frames}",
+        count(&ASK_CALLS),
+        ms(&ASK_WORK_NS),
+        ms(&ASK_KERNEL_NS),
+        count(&ASK_CYCLES) / 1e6,
+        count(&ASK_GWW_CALLS),
+        count(&ASK_GWW_KIB) / 1024.0,
+        count(&ASK_REQ_KIB) / 1024.0,
+        count(&ASK_GWW_DIRTY4K),
+        count(&ASK_GWW_REFUSED),
+        count(&ALL_GWW_CALLS),
+        count(&ALL_GWW_KIB) / 1024.0,
+        ms(&ALL_GWW_NS),
+        count(&ALL_GWW_DIRTY4K),
+        count(&ALL_GWW_REFUSED)
     );
 }
 

@@ -134,7 +134,7 @@ fn cpu() -> Option<u64> {
     (ok != 0).then(|| ticks(kernel) + ticks(user))
 }
 
-fn cycles() -> Option<u64> {
+pub(crate) fn cycles() -> Option<u64> {
     let mut count = 0;
     let ok = unsafe {
         windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(

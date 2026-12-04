@@ -261,6 +261,9 @@ function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On
         $gb = { param($mb) ([double]$mb / 1024).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) }
         if ($R.RamMB -gt 0 -and $R.RamMB -lt $checkRamMB) {
             $lines += "Memory: Windows sees $(& $gb $R.RamMB) GB of RAM, under 32 GB: the page file has to make up the rest: let RAM and page file reach about $checkCommitGB GB together, and expect more stutter than with 32 GB."
+            if (Test-SmallRamWindows ($R.RamMB / 1024)) {
+                $lines += '16 GB RAM profile: use PLAY_16GB.cmd (or add VICTORY_RAM16_PROFILE=1 in victory-settings.txt) for Series S, frame generation off and lower memory caps; keep a 40 GB page file on an SSD.'
+            }
         }
         if ($R.CommitMB -gt 0 -and $R.CommitMB -lt $checkCommitMB) {
             $lines += "RAM and page file together reach only about $(& $gb $R.CommitMB) GB. The game alone commits about 28 GB at a load; Windows and other programs come on top, so RAM and page file together should reach about $checkCommitGB GB: make the page file at least $checkCommitGB GB less the RAM (here: $([math]::Ceiling(($checkCommitMB - $R.RamMB) / 1024)) GB), or let Windows manage it on a drive with 40 GB free."

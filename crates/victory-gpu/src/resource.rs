@@ -2307,11 +2307,25 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < line
+            queue_use(used) < line
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// The card's memory in use as the texture queue counts it ([`room`]) and
+/// slot eviction with `VICTORY_SLOT_EVICT_KEPT=1` ([`slot_evict`]): `used`
+/// less what lies free in texture blocks, plus what is kept for card copies of
+/// title buffers and for render targets. Hand-ported from `055615fb3` (Trillazill).
+#[cfg(windows)]
+fn queue_use(used: u64) -> u64 {
+    counted_use(used, crate::pool::texture_room(), crate::shadow::card_room_kept() + targets_room_kept())
+}
+
+/// [`queue_use`] from its parts.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn counted_use(used: u64, free_in_blocks: u64, kept: u64) -> u64 {
+    used.saturating_sub(free_in_blocks) + kept
 }
 
 #[cfg(any(windows, test))]
@@ -3306,6 +3320,7 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    let held = std::time::Instant::now();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -3416,6 +3431,7 @@ pub(crate) fn let_go_idle() {
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
     // card passed its line).
     drop(all);
+    crate::host::sweeper::held(crate::host::sweeper::Held::TexturesLook, held);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -3425,6 +3441,7 @@ pub(crate) fn let_go_idle() {
     // age (`card_idle`); otherwise the sweep's age after the soft budget
     // (`VICTORY_TEXTURE_SOFT_MB` shortens it, as ports had it before the merge).
     let slot_idle = if unmapped_only && sweep_card_rule() { card_idle } else { idle_ms };
+    crate::host::sweeper::slice("the slot eviction");
     slot_evict(memory, slot_idle, IDLE_FRAMES);
     if went > 0 {
         crate::host::trail(|| {
@@ -3514,15 +3531,24 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
-            // Known lock cycles of this path (squad `locks`, 30 Nov 2026): slot eviction holds the
-            // texture registry and asks the shader heaps' read lock and each slot's stripe, while
-            // a thread making a slot holds the stripe and asks the registry (upstream `cf338eab`
-            // try-locks the stripe; not ported); and the heaps' sync drops held views (final
-            // releases take the registry) under the shader heaps' read lock, which with a heap
-            // being made or dropped at that moment closes a three-way wait. Off by default for that.
-            tracing::warn!(
-                "VICTORY_SLOT_EVICT=1: slot eviction has known lock cycles with slot making and the heaps' sync (a freeze is possible); leave it off for play"
-            );
+            if !slot_evict_aside() && !crate::host::sweeper::on() {
+                // Known lock cycles of the legacy inline path (squad `locks`, 30 Nov 2026): slot
+                // eviction holds the texture registry and asks the shader heaps' read lock and
+                // each slot's stripe, while a thread making a slot holds the stripe and asks the
+                // registry; and dropping held views under the shader heaps' read lock closes a
+                // three-way wait. Off by default unless `VICTORY_SLOT_EVICT_ASIDE=1` or
+                // `VICTORY_SWEEP_OFF_THREAD=1` selects the cycle-free split-lock path.
+                tracing::warn!(
+                    "VICTORY_SLOT_EVICT=1: slot eviction has known lock cycles with slot making and the heaps' sync (a freeze is possible); leave it off for play"
+                );
+            } else {
+                tracing::info!(
+                    "VICTORY_SLOT_EVICT=1 active with cycle-free off-thread/split-lock eviction (aside={}, sweep_off_thread={}, kept={})",
+                    slot_evict_aside(),
+                    crate::host::sweeper::on(),
+                    slot_evict_kept(),
+                );
+            }
             let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
             let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
@@ -3604,6 +3630,320 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 /// shortcut: as the sweep's, a thread that took a view of the copy and has
 /// not yet recorded its use is protected by the idle time alone.
 /// Called by the sweep with the table of textures let go; holds it itself.
+/// Whether [`slot_evict`] counts card use through [`queue_use`] (matching
+/// [`room`], including buffer-copy and render-target reserves; `055615fb3`,
+/// Trillazill). Unset = off (`stable-v2.0.2`).
+#[cfg(windows)]
+fn slot_evict_kept() -> bool {
+    crate::asked_for!("VICTORY_SLOT_EVICT_KEPT")
+}
+
+/// Whether [`slot_evict`]'s victim search runs off the submitting thread in
+/// chunked `textures()` holds (`5a1c053fb`, mikey, with `8c82f6e4c`/
+/// `846517fda`/`1de7f34f6` safety checks). Unset = off (`stable-v2.0.2`).
+#[cfg(windows)]
+fn slot_evict_aside() -> bool {
+    crate::asked_for!("VICTORY_SLOT_EVICT_ASIDE")
+}
+
+/// Since the start, of slot eviction aside: looks, their microseconds, the
+/// longest look's; textures let go at the next sweep, those kept at their
+/// second look, and the longest carrying out (microseconds).
+#[cfg(windows)]
+static SLOT_ASIDE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The table's entries looked at under one hold of its lock, aside / on the
+/// sweep thread.
+#[cfg(windows)]
+const SLOT_LOOK_PART: usize = 4096;
+
+/// A look aside is running (one at a time).
+#[cfg(windows)]
+static SLOT_LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The choice of the last look aside, waiting for the next sweep.
+#[cfg(windows)]
+static SLOT_READY: std::sync::Mutex<Option<(SlotJob, Vec<SlotVictim>)>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+static SLOT_HAS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SlotJob {
+    need: u64,
+    evict_idle_ms: u64,
+    frames: u64,
+    frame: u64,
+    cutoff: u64,
+    protect_ms: u64,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SlotLook {
+    copies: Vec<(usize, u64, u64)>,
+    raws: std::collections::HashMap<usize, usize>,
+}
+
+#[cfg(windows)]
+struct SlotVictim {
+    at: usize,
+    raw: usize,
+    slots: Vec<crate::descriptor::EvictionSlot>,
+}
+
+/// Up to `most` entries of the table `all` from `from` on, and where the
+/// next part begins (`None`: that was the last).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn table_part(all: &std::collections::BTreeSet<usize>, from: usize, most: usize) -> (Vec<usize>, Option<usize>) {
+    let part: Vec<usize> = all.range(from..).take(most).copied().collect();
+    let next = match part.last() {
+        Some(&last) if part.len() == most => last.checked_add(1),
+        _ => None,
+    };
+    (part, next)
+}
+
+/// [`slot_evict`]'s look at title texture `at`; the caller holds `textures()`.
+#[cfg(windows)]
+fn slot_look(at: usize, job: &SlotJob, look: &mut SlotLook) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: as in `let_go_idle` (the caller holds `textures()`).
+    let r = unsafe { &*(at as *const Resource) };
+    if !fills(&r.desc) || crate::texture::host_wrote(at) {
+        return;
+    }
+    let back = r.host.slot_returned.load(Relaxed);
+    if back != 0 && !crate::host::long_ago(back, job.protect_ms, 0) {
+        return;
+    }
+    let stamp = r.host.used.load(Relaxed);
+    if stamp == 0 || !crate::host::long_ago(stamp, job.evict_idle_ms, job.frames) {
+        return;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((host, _)) = made.as_ref()
+        && std::sync::Arc::strong_count(host) == 1
+    {
+        look.copies.push((at, stamp & 0xffff_ffff, host.bytes));
+        look.raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
+    }
+}
+
+/// Picks the oldest textures from `look` whose slots are all evictable until
+/// their bytes cover `job.need`. Must be called without `textures()` held.
+#[cfg(windows)]
+fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let SlotLook { mut copies, raws } = look;
+    if copies.is_empty() {
+        return Vec::new();
+    }
+    let held = std::time::Instant::now();
+    let (mut slots, kept, blocked, cold) = crate::descriptor::evictable_slots_checked(&raws, job.frame, job.cutoff);
+    crate::host::sweeper::held(crate::host::sweeper::Held::Heaps, held);
+    crate::host::sweeper::slice("the slot eviction's evicting");
+    SLOT_STATE[3].store(raws.len() as u64, Relaxed);
+    SLOT_STATE[2].store(blocked, Relaxed);
+    SLOT_STATE[1].store(kept, Relaxed);
+    {
+        let cold: std::collections::HashSet<usize> = cold.into_iter().collect();
+        let bytes: u64 = copies.iter().filter(|c| cold.contains(&c.0)).map(|c| c.2).sum();
+        crate::sampled::COLD[0].store(blocked, Relaxed);
+        crate::sampled::COLD[1].store(cold.len() as u64, Relaxed);
+        crate::sampled::COLD[2].store(bytes, Relaxed);
+    }
+    copies.retain(|&(at, ..)| slots.contains_key(&at));
+    let raw_of: std::collections::HashMap<usize, usize> = raws.iter().map(|(&raw, &at)| (at, raw)).collect();
+    oldest_covering(copies, job.need)
+        .into_iter()
+        .filter_map(|at| Some(SlotVictim { at, raw: *raw_of.get(&at)?, slots: slots.remove(&at)? }))
+        .collect()
+}
+
+/// Begins [`slot_evict`]'s look on `victory-slot-look`, unless one is already
+/// running. Clears `SLOT_LOOKING` via a drop guard even on panic.
+#[cfg(windows)]
+fn slot_look_aside(job: SlotJob) {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
+    if SLOT_LOOKING.swap(true, AcqRel) {
+        return;
+    }
+    let look = move || {
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                SLOT_LOOKING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _done = Done;
+        let began = std::time::Instant::now();
+        let mut look = SlotLook::default();
+        let mut from = 0usize;
+        loop {
+            let all = textures();
+            let (part, next) = table_part(&all, from, SLOT_LOOK_PART);
+            for &at in &part {
+                slot_look(at, &job, &mut look);
+            }
+            drop(all);
+            match next {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        // Descriptor heaps are scanned AFTER releasing `textures()`.
+        let victims = slot_choose(look, &job);
+        let us = began.elapsed().as_micros() as u64;
+        SLOT_ASIDE[0].fetch_add(1, Relaxed);
+        SLOT_ASIDE[1].fetch_add(us, Relaxed);
+        SLOT_ASIDE[2].fetch_max(us, Relaxed);
+        if !victims.is_empty() {
+            *SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, victims));
+            SLOT_HAS_READY.store(true, Release);
+        }
+        let n = SLOT_ASIDE[0].load(Relaxed);
+        if n.is_power_of_two() || n.is_multiple_of(64) {
+            let s = SLOT_ASIDE.each_ref().map(|c| c.load(Relaxed));
+            tracing::info!(
+                "slot eviction aside (VICTORY_SLOT_EVICT_ASIDE), since the start: {} looks off the submitting thread, {:.1} ms each, \
+                 the longest {:.1}; {} textures let go at the next sweep, {} kept at their second look, the longest carrying out {:.2} ms",
+                s[0],
+                s[1] as f64 / 1e3 / s[0].max(1) as f64,
+                s[2] as f64 / 1e3,
+                s[3],
+                s[4],
+                s[5] as f64 / 1e3
+            );
+        }
+    };
+    if std::thread::Builder::new().name("victory-slot-look".into()).spawn(look).is_err() {
+        SLOT_LOOKING.store(false, Release);
+    }
+}
+
+/// Carries out the choice a look aside made, if one is ready (`slot_evict_aside`).
+/// Called from `host::sweep()`. Zero-cost single atomic load when unset.
+#[cfg(windows)]
+pub(crate) fn slot_evict_ready() {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    if !SLOT_HAS_READY.load(Acquire) || !SLOT_HAS_READY.swap(false, AcqRel) {
+        return;
+    }
+    let Some((job, victims)) = SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let began = std::time::Instant::now();
+    let (n, bytes) = slot_apply(victims, &job, true, true);
+    SLOT_ASIDE[5].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if n > 0 {
+        crate::host::trail(|| format!("sweep: {n} host copies let go aside with their slots under pressure ({} KiB)", bytes >> 10));
+    }
+}
+
+/// Re-verifies a victim chosen earlier without holding `textures()` and
+/// `SHADER_HEAPS` simultaneously: still in `textures()`, still idle, same host
+/// copy with `Arc::strong_count == 1`, then (after dropping `textures()`) all
+/// recorded slots still live, matching identity, and evictable.
+#[cfg(windows)]
+fn slot_still_victim(victim: &SlotVictim, job: &SlotJob) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let same = {
+        let all = textures();
+        all.contains(&victim.at) && {
+            // SAFETY: in the table, which is held.
+            let r = unsafe { &*(victim.at as *const Resource) };
+            let stamp = r.host.used.load(Relaxed);
+            stamp != 0
+                && crate::host::long_ago(stamp, job.evict_idle_ms, job.frames)
+                && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(host, _)| {
+                    std::sync::Arc::strong_count(host) == 1
+                        && windows::core::Interface::as_raw(&host.texture) as usize == victim.raw
+                })
+        }
+    };
+    // Descriptor heaps checked AFTER releasing `textures()`.
+    same && crate::descriptor::slots_still_evictable(victim.raw, &victim.slots, crate::frame::current(), job.cutoff)
+}
+
+/// Cycle-free victim application: never holds `textures()` across descriptor
+/// operations, uses non-blocking identity-checked slot eviction, drops
+/// `ViewRefs` outside all locks, and retires evicted `HostTexture`s outside
+/// `textures()` and `r.host.made`.
+#[cfg(windows)]
+fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, recheck: bool, count_aside: bool) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let &SlotJob { evict_idle_ms, frames, .. } = job;
+    let (mut n, mut bytes) = (0u64, 0u64);
+    for victim in victims {
+        if recheck && !slot_still_victim(&victim, job) {
+            if count_aside {
+                SLOT_ASIDE[4].fetch_add(1, Relaxed);
+            }
+            continue;
+        }
+        let SlotVictim { at, raw, slots } = victim;
+        // `textures()` is NOT held here; `view_refs` drops after `evict_slots_checked`
+        // has released `SHADER_HEAPS` and `HostHeap::made`.
+        let mut view_refs = Vec::new();
+        let (reset, changed) = crate::descriptor::evict_slots_checked(at, raw, &slots, &mut view_refs);
+        drop(view_refs);
+        SLOT_EVICT[2].fetch_add(reset, Relaxed);
+        let outcome = {
+            let all = textures();
+            if all.contains(&at) {
+                // SAFETY: in the table, which is held.
+                let r = unsafe { &*(at as *const Resource) };
+                let gone = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = !changed
+                        && made.as_ref().is_some_and(|(host, _)| {
+                            crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
+                                && std::sync::Arc::strong_count(host) == 1
+                                && windows::core::Interface::as_raw(&host.texture) as usize == raw
+                        });
+                    if idle {
+                        crate::texture::unstage(at as This);
+                        r.host.wanted.store(u32::MAX, Relaxed);
+                        r.host.used.store(0, Relaxed);
+                        r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+                        r.host.gone.store(true, Relaxed);
+                        made.take()
+                    } else {
+                        None
+                    }
+                };
+                Some(gone)
+            } else {
+                None
+            }
+        };
+        match outcome {
+            Some(Some((host, _))) => {
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                SLOT_EVICT[0].fetch_add(1, Relaxed);
+                SLOT_EVICT[1].fetch_add(host.bytes, Relaxed);
+                n += 1;
+                bytes += host.bytes;
+                if count_aside {
+                    SLOT_ASIDE[3].fetch_add(1, Relaxed);
+                }
+                crate::host::retire(host);
+            }
+            Some(None) => {
+                // Used, busy, or changed meanwhile: restore any reset slots
+                // before the next submission.
+                SLOT_EVICT[6].fetch_add(1, Relaxed);
+                crate::descriptor::texture_made(at);
+            }
+            None => {}
+        }
+    }
+    (n, bytes)
+}
+
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3614,6 +3954,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
+    let kept_mode = slot_evict_kept();
+    let aside_mode = slot_evict_aside();
+    let on_sweeper = crate::host::sweeper::here();
+    let evict_idle_ms = if kept_mode || aside_mode || on_sweeper { idle_ms.min(115_000) } else { idle_ms };
     let cutoff = {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
         // (At most a point a second: the sweep runs at every submission.)
@@ -3623,23 +3967,68 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         while ring.len() > 120 {
             ring.pop_front();
         }
-        frame_at(&ring, now_ms.saturating_sub(idle_ms))
+        frame_at(&ring, now_ms.saturating_sub(evict_idle_ms))
     };
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
-    let high = high.min(line_pct);
-    let low = low.min(high.saturating_sub(5).max(40));
-    let used = used.saturating_sub(crate::pool::texture_room());
+    let (high, low, used) = if kept_mode {
+        // Counted as `room()` counts it (`VICTORY_SLOT_EVICT_KEPT=1`, 055615fb3):
+        // includes buffer-copy and render-target reserves and face headroom.
+        let room_eff = room_line(budget).saturating_sub(face_headroom_bytes());
+        let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
+        let high = high.min(line_pct);
+        let low = low.min(high.saturating_sub(6).max(40));
+        (high, low, queue_use(used))
+    } else {
+        let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
+        let high = high.min(line_pct);
+        let low = low.min(high.saturating_sub(5).max(40));
+        (high, low, used.saturating_sub(crate::pool::texture_room()))
+    };
     let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
     EVICTING.store(on, Relaxed);
     SLOT_STATE[0].store(u64::from(on), Relaxed);
     if need == 0 {
         return;
     }
-    // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
+    // Not yet a frame `evict_idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
         return;
     };
+    if aside_mode || on_sweeper {
+        let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, protect_ms: PROTECT_MS };
+        if !on_sweeper {
+            slot_look_aside(job);
+            return;
+        }
+        // On the sweep's own thread (`VICTORY_SWEEP_OFF_THREAD=1`): scan
+        // `textures()` in `SLOT_LOOK_PART` chunks with yields between chunks,
+        // then apply directly using the cycle-free `slot_apply`.
+        let mut look = SlotLook::default();
+        let mut from = 0usize;
+        loop {
+            let all = textures();
+            let held = std::time::Instant::now();
+            let (part, next) = table_part(&all, from, SLOT_LOOK_PART);
+            for &at in &part {
+                slot_look(at, &job, &mut look);
+            }
+            drop(all);
+            crate::host::sweeper::held(crate::host::sweeper::Held::SlotLook, held);
+            crate::host::sweeper::slice("the slot eviction's look at the textures");
+            match next {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        let victims = slot_choose(look, &job);
+        let (n, bytes) = slot_apply(victims, &job, true, false);
+        if n > 0 {
+            crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
+        }
+        return;
+    }
+    // Legacy `stable-v2.0.2` inline path (when both `VICTORY_SLOT_EVICT_ASIDE`
+    // and `VICTORY_SWEEP_OFF_THREAD` are unset).
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
     let mut view_refs = Vec::new();
@@ -5180,6 +5569,351 @@ mod tests {
         // Under the low line: off, and it stays off until the high one again.
         assert_eq!(slot_plan(true, budget, 750, high, low, cap), (false, 0));
         assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
+    }
+
+    /// #3829's figures (RTX 4060 Ti 8 GB, budget 6,910 MB): the queue said
+    /// "no room" at 5,365 MB against its line of 5,272 MB while eviction,
+    /// without what is kept for card copies (115 MB) and render targets
+    /// (629 MB), saw 4,621 MB against its start line of 76 % and never
+    /// started. Counted through `counted_use` (`VICTORY_SLOT_EVICT_KEPT`),
+    /// eviction starts immediately.
+    #[test]
+    fn slot_eviction_starts_where_the_queue_says_no_room() {
+        let mb = |v: u64| v << 20;
+        let (budget, used, free, kept) = (mb(6910), mb(5494), mb(873), mb(115 + 629));
+        let line = mb(5272);
+        let high = (line * 100 / budget).clamp(50, 97).min(85);
+        let low = 75u64.min(high.saturating_sub(6).max(40));
+        let queue = counted_use(used, free, kept);
+        assert_eq!(queue, mb(5365));
+        assert!(queue >= line, "the queue says no room");
+        let (on, _) = slot_plan(false, budget, counted_use(used, free, 0), high, low, mb(256));
+        assert!(!on, "without what is kept, eviction stays off");
+        let (on, need) = slot_plan(false, budget, queue, high, low, mb(256));
+        assert!(on, "counted as the queue counts it, eviction starts");
+        assert_eq!(need, mb(256), "capped at a pass's bytes");
+    }
+
+    /// The look aside walks the table a part at a time: every entry once,
+    /// in order, whatever the part's size, and an empty table in one part.
+    #[test]
+    fn the_table_is_walked_in_parts_every_entry_once() {
+        let all: std::collections::BTreeSet<usize> = (0..10_000).map(|i| 0x1000 + i * 0x40).collect();
+        for most in [1, 7, 4096, 10_000, 20_000] {
+            let (mut seen, mut from, mut parts) = (Vec::new(), 0usize, 0);
+            loop {
+                let (part, next) = super::table_part(&all, from, most);
+                assert!(part.len() <= most);
+                seen.extend(part);
+                parts += 1;
+                match next {
+                    Some(next) => from = next,
+                    None => break,
+                }
+            }
+            assert_eq!(seen, all.iter().copied().collect::<Vec<_>>(), "parts of {most}");
+            assert!(parts <= all.len() / most + 1);
+        }
+        let (part, next) = super::table_part(&std::collections::BTreeSet::new(), 0, 16);
+        assert!(part.is_empty() && next.is_none());
+        let top: std::collections::BTreeSet<usize> = [usize::MAX].into();
+        assert_eq!(super::table_part(&top, 0, 1), (vec![usize::MAX], None));
+    }
+
+    /// A choice made aside is carried out only for textures still in the
+    /// table: one freed since is kept (counted), never dereferenced.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_freed_since_the_look_aside_is_left_alone() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let job = super::SlotJob {
+            need: 1 << 20,
+            evict_idle_ms: 5000,
+            frames: 4,
+            frame: 100,
+            cutoff: 50,
+            protect_ms: super::PROTECT_MS,
+        };
+        let kept = super::SLOT_ASIDE[4].load(Relaxed);
+        let gone = super::SLOT_ASIDE[3].load(Relaxed);
+        // (An address no resource has: must never be read.)
+        let slot = crate::descriptor::EvictionSlot { heap: 0x30, heap_id: 1, index: 1, indexed: false, key: 1 };
+        let victim = super::SlotVictim { at: 0x10, raw: 0x20, slots: vec![slot] };
+        assert_eq!(super::slot_apply(vec![victim], &job, true, true), (0, 0));
+        assert!(super::SLOT_ASIDE[4].load(Relaxed) > kept);
+        assert_eq!(super::SLOT_ASIDE[3].load(Relaxed), gone);
+    }
+
+    /// When another thread holds a descriptor slot's `Made` stripe lock,
+    /// slot eviction never blocks and retains the host texture.
+    #[cfg(windows)]
+    #[test]
+    fn slot_eviction_keeps_a_texture_when_a_descriptor_is_busy() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let null = std::ptr::null();
+        let mut image = null;
+        let desc = texture(4, 4, 28, 1);
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let raw = {
+            let (host, _) = super::hosted(image, true).expect("test host texture");
+            host.texture.as_raw() as usize
+        };
+        let r = super::resource(image);
+        r.host.used.store(crate::host::moment().max(1), Relaxed);
+        let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0 };
+        let result = crate::descriptor::with_texture_eviction_heap(|heap, host| {
+            let _busy = host.lock_made_for_test(0);
+            let slot = crate::descriptor::EvictionSlot { heap, heap_id: host.id(), index: 0, indexed: false, key: 0 };
+            let victim = super::SlotVictim { at: image as usize, raw, slots: vec![slot] };
+            super::slot_apply(vec![victim], &job, false, false)
+        });
+        let still_made = r
+            .host
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(host, _)| host.texture.as_raw() as usize == raw);
+        assert_eq!(resource_release(image), 0);
+        assert_eq!(result, (0, 0), "a busy descriptor must retain the host texture");
+        assert!(still_made);
+    }
+
+    /// A descriptor rewritten to another texture or another mip, or
+    /// invalidated by `make_again` while still showing the texture, survives
+    /// a stale eviction plan.
+    #[cfg(windows)]
+    #[test]
+    fn a_rewritten_texture_descriptor_survives_a_stale_eviction() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let null = std::ptr::null();
+        let make = || {
+            let desc = texture(8, 8, 28, 2);
+            let mut title = null;
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut title), S_OK);
+            title
+        };
+        let mip1 = [28u32, 4, 0x1688, 0, 1, 1, 0, 0, 0, 0];
+        for same_texture in [false, true] {
+            let original = make();
+            let replacement = if same_texture { original } else { make() };
+            let (result, preserved) = crate::descriptor::with_texture_eviction_heap(|heap, host| {
+                let handle = crate::descriptor::heap(heap as This).start;
+                crate::descriptor::create_srv(null, original, null.cast(), handle);
+                assert!(host.mirror(0, handle, true).is_some());
+                let raw = {
+                    let (texture, _) = super::hosted(original, false).expect("first host texture");
+                    assert_eq!(host.shows(0, &texture.texture), Some(true));
+                    texture.texture.as_raw() as usize
+                };
+                let before = crate::descriptor::record_at(handle).unwrap();
+                let found = host.slots_showing_checked(&std::collections::HashSet::from([raw]), 0, 0);
+                assert_eq!(found.len(), 1);
+                let (index, _, key, _, _, _) = found[0];
+                let slot = crate::descriptor::EvictionSlot { heap, heap_id: host.id(), index, indexed: false, key };
+                let victim = super::SlotVictim { at: original as usize, raw, slots: vec![slot] };
+
+                let next_view: *const [u32; 10] = if same_texture { &mip1 } else { null.cast() };
+                crate::descriptor::create_srv(null, replacement, next_view, handle);
+                assert!(host.mirror(0, handle, true).is_some());
+                assert_ne!(crate::descriptor::record_at(handle).unwrap(), before);
+                super::resource(original).host.used.store(crate::host::moment().max(1), Relaxed);
+                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0 };
+                let result = super::slot_apply(vec![victim], &job, false, false);
+                let (texture, _) = super::hosted(replacement, false).expect("replacement host texture");
+                let preserved = host.texture_slot_made_from(0, handle)
+                    && host.shows(0, &texture.texture) == Some(true);
+
+                let [_, view, generation] = crate::descriptor::record_at(handle).unwrap();
+                let current = crate::descriptor::EvictionSlot {
+                    heap,
+                    heap_id: host.id(),
+                    index: 0,
+                    indexed: false,
+                    key: u64::from(generation) << 32 | u64::from(view),
+                };
+                let replacement_raw = texture.texture.as_raw() as usize;
+                host.clear_made_key_for_test(0);
+                assert!(!host.made(0));
+                assert_eq!(host.shows(0, &texture.texture), Some(true));
+                let mut refs = Vec::new();
+                assert_eq!(
+                    crate::descriptor::evict_slots_checked(replacement as usize, replacement_raw, std::slice::from_ref(&current), &mut refs),
+                    (0, true)
+                );
+                drop(refs);
+                assert!(host.mirror(0, handle, true).is_some());
+                let mut refs = Vec::new();
+                assert_eq!(
+                    crate::descriptor::evict_slots_checked(replacement as usize, replacement_raw, &[current], &mut refs),
+                    (1, false)
+                );
+                drop(refs);
+                assert!(!host.made(0));
+                (result, preserved)
+            });
+            if !same_texture {
+                assert_eq!(resource_release(replacement), 0);
+            }
+            assert_eq!(resource_release(original), 0);
+            assert_eq!((result, preserved), ((0, 0), true), "same texture: {same_texture}");
+        }
+    }
+
+    /// Eviction never frees a texture while any command list (simulated by a
+    /// live `Arc<HostTexture>` handle, `strong_count > 1`) still references it.
+    #[cfg(windows)]
+    #[test]
+    fn slot_eviction_keeps_a_texture_held_by_an_active_list() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let null = std::ptr::null();
+        let mut image = null;
+        let desc = texture(8, 8, 28, 1);
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        // Keep `held_by_list` alive throughout eviction (strong_count == 2).
+        let (held_by_list, _) = super::hosted(image, true).expect("test host texture");
+        let raw = held_by_list.texture.as_raw() as usize;
+        let r = super::resource(image);
+        r.host.used.store(crate::host::moment().max(1), Relaxed);
+        let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0 };
+        let victim = super::SlotVictim { at: image as usize, raw, slots: Vec::new() };
+        assert_eq!(super::slot_apply(vec![victim], &job, false, false), (0, 0));
+        let still_made = r
+            .host
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(host, _)| host.texture.as_raw() as usize == raw);
+        assert!(still_made, "host copy held by a list must stay");
+        drop(held_by_list);
+        assert_eq!(resource_release(image), 0);
+    }
+
+    /// When slot eviction does take an idle host texture (`strong_count == 1`),
+    /// it defers destruction through `host::retire` (kept alive until queued
+    /// and in-flight submissions plus `bury_lag` complete) rather than dropping
+    /// the COM texture immediately while the card could still read it.
+    #[cfg(windows)]
+    #[test]
+    fn slot_eviction_retires_instead_of_dropping_while_card_may_use() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let null = std::ptr::null();
+        let mut image = null;
+        let desc = texture(8, 8, 28, 1);
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let (weak, raw) = {
+            let (host, _) = super::hosted(image, true).expect("test host texture");
+            (std::sync::Arc::downgrade(&host), host.texture.as_raw() as usize)
+        };
+        let r = super::resource(image);
+        r.host.used.store(crate::host::moment().max(1), Relaxed);
+        let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0 };
+        let victim = super::SlotVictim { at: image as usize, raw, slots: Vec::new() };
+        let (evicted, bytes) = super::slot_apply(vec![victim], &job, false, false);
+        assert_eq!(evicted, 1);
+        assert!(bytes > 0);
+        assert!(r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "removed from title texture");
+        assert!(
+            weak.upgrade().is_some(),
+            "evicted HostTexture must stay alive in host::retire until GPU submissions bury it"
+        );
+        assert_eq!(resource_release(image), 0);
+    }
+
+    /// Lock-order proof under real multi-threaded contention: one thread
+    /// repeatedly acquires `HostHeap::made` then `textures()` (the exact lock
+    /// order of `mirror_inner -> texture_at`) while another concurrently runs
+    /// `slot_still_victim`, `evictable_slots_checked`, and `slot_apply` on the
+    /// same heap, slot, and texture. Must complete with zero deadlock.
+    #[cfg(windows)]
+    #[test]
+    fn slot_eviction_lock_order_never_deadlocks_under_contention() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let null = std::ptr::null();
+        let mut image = null;
+        let desc = texture(8, 8, 28, 1);
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let (keep_alive, _) = super::hosted(image, true).expect("test host texture");
+        let raw = keep_alive.texture.as_raw() as usize;
+        super::resource(image).host.used.store(crate::host::moment().max(1), Relaxed);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let at_usize = image as usize;
+        let worker = std::thread::spawn(move || {
+            crate::descriptor::with_texture_eviction_heap(|heap, host| {
+                let null = std::ptr::null();
+                let handle = crate::descriptor::heap(heap as This).start;
+                crate::descriptor::create_srv(null, at_usize as This, null.cast(), handle);
+                assert!(host.mirror(0, handle, true).is_some());
+                let found = host.slots_showing_checked(&std::collections::HashSet::from([raw]), 0, 0);
+                let key = found.first().map_or(0, |f| f.2);
+                let slot = crate::descriptor::EvictionSlot {
+                    heap,
+                    heap_id: host.id(),
+                    index: 0,
+                    indexed: false,
+                    key,
+                };
+                let stop = AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    // Thread A: view-making thread order `Made -> textures()`.
+                    s.spawn(|| {
+                        while !stop.load(Relaxed) {
+                            let _made = host.lock_made_for_test(0);
+                            let _all = super::textures();
+                            std::hint::spin_loop();
+                        }
+                    });
+                    // Thread B: off-thread / aside slot eviction path.
+                    s.spawn(|| {
+                        let job = super::SlotJob {
+                            need: 1,
+                            evict_idle_ms: 0,
+                            frames: 0,
+                            frame: 0,
+                            cutoff: 0,
+                            protect_ms: 0,
+                        };
+                        let raws = std::collections::HashMap::from([(raw, at_usize)]);
+                        for _ in 0..250 {
+                            let _ = crate::descriptor::evictable_slots_checked(&raws, 0, 0);
+                            let victim = super::SlotVictim { at: at_usize, raw, slots: vec![slot] };
+                            let _ = super::slot_still_victim(&victim, &job);
+                            let _ = super::slot_apply(vec![victim], &job, true, false);
+                        }
+                        stop.store(true, Relaxed);
+                    });
+                });
+            });
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("deadlock between Made->textures() and slot eviction");
+        worker.join().unwrap();
+        drop(keep_alive);
+        assert_eq!(resource_release(image), 0);
     }
 
     #[test]
