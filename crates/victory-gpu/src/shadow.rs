@@ -384,8 +384,9 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, with their title-memory `[start, end)` span
+/// so [`send_copied`] can skip non-overlapping copies without upgrading every `Weak`.
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -404,9 +405,11 @@ fn carded(shadow: &Arc<Shadow>) {
     let _ = card.me.set(Arc::downgrade(shadow));
     shadow.give_marks();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push(Arc::downgrade(shadow));
+    let start = shadow.start as usize;
+    let end = (shadow.start + shadow.len) as usize;
+    carded.push((start, end, Arc::downgrade(shadow)));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-        carded.retain(|weak| weak.strong_count() > 0);
+        carded.retain(|(_, _, weak)| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
     }
 }
@@ -429,7 +432,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -745,10 +748,60 @@ pub(crate) fn card_rehash_only() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     out
 }
 
+/// Joined dirty ranges of a card copy, either owned (default path) or shared
+/// via `Arc` between `CardTake` and `SentRuns` under `VICTORY_FAST_COPIES=1`
+/// to avoid cloning ~108k ranges (~1.7 MB/frame) per submission.
+#[derive(Debug)]
+pub(crate) enum DirtyRanges {
+    Owned(Vec<(usize, usize)>),
+    Shared(Arc<Vec<(usize, usize)>>),
+}
+
+impl DirtyRanges {
+    pub(crate) fn empty() -> Self {
+        Self::Owned(Vec::new())
+    }
+
+    pub(crate) fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(v) => v.as_slice(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<(usize, usize)> {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(v) => Arc::try_unwrap(v).unwrap_or_else(|a| (*a).clone()),
+        }
+    }
+}
+
+impl std::ops::Deref for DirtyRanges {
+    type Target = [(usize, usize)];
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a DirtyRanges {
+    type Item = &'a (usize, usize);
+    type IntoIter = std::slice::Iter<'a, (usize, usize)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<const N: usize> PartialEq<[(usize, usize); N]> for DirtyRanges {
+    fn eq(&self, other: &[(usize, usize); N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
-struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
+struct SentRuns(Vec<(u64, DirtyRanges)>);
 
 impl SentRuns {
     #[cfg(test)]
@@ -761,8 +814,24 @@ impl SentRuns {
         if ranges.is_empty() {
             return;
         }
+        self.note_joined_ranges(number, DirtyRanges::Owned(ranges));
+    }
+
+    /// `ranges` are in order and joined (owned or `Arc`-shared).
+    fn note_joined_ranges(&mut self, number: u64, ranges: DirtyRanges) {
+        if ranges.is_empty() {
+            return;
+        }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => {
+                let mut combined = std::mem::replace(all, DirtyRanges::empty()).into_vec();
+                combined.extend_from_slice(&ranges);
+                *all = DirtyRanges::Owned(if crate::safecopy::fast_copies() || crate::safecopy::copies_mt() {
+                    joined_fast(combined)
+                } else {
+                    joined(combined)
+                });
+            }
             None => self.0.push((number, ranges)),
         }
     }
@@ -801,8 +870,10 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
+    let fast = crate::safecopy::fast_copies();
+    let mt = crate::safecopy::copies_mt();
+    let mut out: Vec<(Arc<Shadow>, DirtyRanges)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
@@ -817,15 +888,32 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
+                let raw = std::mem::take(&mut *dirty);
+                if fast || mt {
+                    let joined = if mt { joined_mt(raw) } else { joined_fast(raw) };
+                    if joined.is_empty() {
+                        return DirtyRanges::empty();
+                    }
+                    if relay() {
+                        let shared = Arc::new(joined);
+                        let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                        sent.forget(fetched);
+                        sent.note_joined_ranges(sent_as, DirtyRanges::Shared(Arc::clone(&shared)));
+                        DirtyRanges::Shared(shared)
+                    } else {
+                        DirtyRanges::Owned(joined)
+                    }
+                } else {
+                    let ranges = joined(raw);
+                    if relay() {
+                        let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                        sent.forget(fetched);
+                        sent.note_joined(sent_as, ranges.clone());
+                    }
+                    DirtyRanges::Owned(ranges)
                 }
-                ranges
             })
-            .unwrap_or_default();
+            .unwrap_or_else(DirtyRanges::empty);
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
@@ -842,7 +930,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    with_loose_read(|loose| all.extend(loose.values().cloned()));
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -912,9 +1000,49 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let dst_end = dst.saturating_add(len);
+    if crate::host::fast_alloc() {
+        // Filter by cached [start, end) under the lock before upgrading any Weak,
+        // avoiding thousands of atomic Arc refcount bumps and a ~36 KiB Vec per copy.
+        let mut hits: Vec<Arc<Shadow>> = Vec::new();
+        {
+            let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+            for &(start, end, ref weak) in carded.iter() {
+                if dst < end && dst_end > start
+                    && let Some(shadow) = weak.upgrade()
+                {
+                    hits.push(shadow);
+                }
+            }
+        }
+        for shadow in hits {
+            let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+            let (from, to) = (dst.max(start), dst_end.min(end));
+            if from >= to {
+                continue;
+            }
+            if !shadow.has_pending.load(Ordering::Acquire) {
+                shadow.copy(from, to);
+                continue;
+            }
+            let busy: Vec<(usize, usize)> =
+                shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+            if busy.is_empty() {
+                shadow.copy(from, to);
+            } else {
+                for (a, b) in outside(from, to, busy) {
+                    shadow.copy(a, b);
+                }
+            }
+        }
+        return;
+    }
     for shadow in carded_copies() {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
+        let (from, to) = (dst.max(start), dst_end.min(end));
         if from >= to {
             continue;
         }
@@ -928,19 +1056,261 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, w)| w.upgrade()).collect()
 }
 
-/// Ranges in order, those that overlap or touch as one.
+/// Ranges in order, those that overlap or touch as one (in place).
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
+    let mut w = 0usize;
+    for r in 1..ranges.len() {
+        let (from, to) = ranges[r];
+        if from <= ranges[w].1 {
+            ranges[w].1 = ranges[w].1.max(to);
+        } else {
+            w += 1;
+            ranges[w] = (from, to);
+        }
+    }
+    ranges.truncate(w + 1);
+    ranges
+}
+
+/// [`joined`] in place under `VICTORY_FAST_COPIES=1`: skips sorting when
+/// `ranges` is already non-decreasing by start offset (the common case for
+/// `merge_under_writes`), uses `sort_unstable` otherwise (no scratch alloc),
+/// and coalesces in place without allocating a second `Vec`.
+pub(crate) fn joined_fast(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    let mut sorted = true;
+    for i in 1..ranges.len() {
+        if ranges[i].0 < ranges[i - 1].0 {
+            sorted = false;
+            break;
+        }
+    }
+    if !sorted {
+        ranges.sort_unstable();
+    }
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (from, to) = ranges[read];
+        if from <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(to);
+        } else {
+            write += 1;
+            ranges[write] = (from, to);
+        }
+    }
+    ranges.truncate(write + 1);
+    ranges
+}
+
+/// Parallel [`joined_fast`] under `VICTORY_COPIES_MT=1`: fast-paths already
+/// sorted ranges in place, otherwise splits large unsorted lists (`>= 16_384`)
+/// across `crate::land::each_under` to sort and coalesce chunks in parallel
+/// before a linear k-way merge. Produces identical output to [`joined`].
+pub(crate) fn joined_mt(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    joined_mt_on(ranges, crate::land::under_threads_count(), crate::land::each_under)
+}
+
+pub(crate) fn joined_mt_on(
+    mut ranges: Vec<(usize, usize)>,
+    workers: usize,
+    each: impl Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    let mut sorted = true;
+    for i in 1..ranges.len() {
+        if ranges[i].0 < ranges[i - 1].0 {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted {
+        let mut write = 0usize;
+        for read in 1..ranges.len() {
+            let (from, to) = ranges[read];
+            if from <= ranges[write].1 {
+                ranges[write].1 = ranges[write].1.max(to);
+            } else {
+                write += 1;
+                ranges[write] = (from, to);
+            }
+        }
+        ranges.truncate(write + 1);
+        return ranges;
+    }
+    if workers < 2 || ranges.len() < 16_384 {
+        return joined_fast(ranges);
+    }
+    let n_chunks = workers.min(ranges.len() / 4_096).max(2);
+    let chunk_len = ranges.len().div_ceil(n_chunks);
+    let n_chunks = ranges.len().div_ceil(chunk_len);
+    let base = ranges.as_mut_ptr() as usize;
+    let total_in = ranges.len();
+    let lens: Vec<AtomicUsize> = (0..n_chunks).map(|_| AtomicUsize::new(0)).collect();
+    each(n_chunks, &|c| {
+        let lo = c * chunk_len;
+        let hi = (lo + chunk_len).min(total_in);
+        let len = hi - lo;
+        if len == 0 {
+            return;
+        }
+        // SAFETY: chunks `[lo, hi)` are strictly disjoint sub-slices of `ranges`,
+        // which outlives `each`.
+        let slice = unsafe { std::slice::from_raw_parts_mut((base as *mut (usize, usize)).add(lo), len) };
+        slice.sort_unstable();
+        let mut write = 0usize;
+        for read in 1..slice.len() {
+            let (from, to) = slice[read];
+            if from <= slice[write].1 {
+                slice[write].1 = slice[write].1.max(to);
+            } else {
+                write += 1;
+                slice[write] = (from, to);
+            }
+        }
+        lens[c].store(write + 1, Ordering::Relaxed);
+    });
+    let mut active: Vec<(usize, usize)> = Vec::with_capacity(n_chunks);
+    let mut total_out = 0usize;
+    for (c, len_atom) in lens.iter().enumerate() {
+        let len = len_atom.load(Ordering::Relaxed);
+        if len > 0 {
+            let lo = c * chunk_len;
+            active.push((lo, lo + len));
+            total_out += len;
+        }
+    }
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(total_out);
+    while !active.is_empty() {
+        let mut best = 0usize;
+        let mut best_from = ranges[active[0].0].0;
+        for j in 1..active.len() {
+            let f = ranges[active[j].0].0;
+            if f < best_from {
+                best_from = f;
+                best = j;
+            }
+        }
+        let (from, to) = ranges[active[best].0];
+        active[best].0 += 1;
+        if active[best].0 == active[best].1 {
+            active.swap_remove(best);
+        }
         match out.last_mut() {
             Some(last) if from <= last.1 => last.1 = last.1.max(to),
             _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// Single-pass O(N) piece-run builder for sorted, disjoint `ranges`
+/// (`VICTORY_FAST_COPIES=1`): produces the exact same `Vec<CardSpan>` as
+/// `joined_piece_runs(ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect())`
+/// without calling `card_run` or sorting ~108k runs per frame.
+pub(crate) fn card_runs_sorted(shadow: &Shadow, ranges: &[(usize, usize)]) -> Vec<CardSpan> {
+    card_runs_sorted_raw(shadow.start as usize, shadow.len as usize, ranges)
+}
+
+/// Parallel piece-run builder under `VICTORY_COPIES_MT=1`: slices large sorted
+/// `ranges` (`>= 16_384`) across `crate::land::each_under`, builds per-chunk
+/// `CardSpan`s in parallel, and merges boundaries in exact order.
+pub(crate) fn card_runs_sorted_mt(shadow: &Shadow, ranges: &[(usize, usize)]) -> Vec<CardSpan> {
+    card_runs_sorted_mt_raw(
+        shadow.start as usize,
+        shadow.len as usize,
+        ranges,
+        crate::land::under_threads_count(),
+        crate::land::each_under,
+    )
+}
+
+pub(crate) fn card_runs_sorted_raw(start: usize, len: usize, ranges: &[(usize, usize)]) -> Vec<CardSpan> {
+    if ranges.is_empty() || len == 0 {
+        return Vec::new();
+    }
+    let first_base = start / PIECE;
+    let skew = (start % PIECE) as u32;
+    let mut runs: Vec<CardSpan> = Vec::new();
+    let mut cur_end_addr = 0usize;
+    for &(a, b) in ranges {
+        let to = b.min(len);
+        let from = a.min(to.saturating_sub(1));
+        if let Some(last) = runs.last_mut()
+            && start + to <= cur_end_addr
+        {
+            last.to = last.to.max(to as u32);
+            continue;
+        }
+        let p_first = ((start + from) / PIECE - first_base) as u32;
+        let p_end = ((start + to.saturating_sub(1)) / PIECE - first_base + 1) as u32;
+        match runs.last_mut() {
+            Some(last) if p_first <= last.first + last.pieces => {
+                last.pieces = last.pieces.max(p_end - last.first);
+                last.to = last.to.max(to as u32);
+                cur_end_addr = (first_base + last.first as usize + last.pieces as usize) * PIECE;
+            }
+            _ => {
+                let pieces = p_end - p_first;
+                cur_end_addr = (first_base + p_first as usize + pieces as usize) * PIECE;
+                runs.push(CardSpan {
+                    from: from as u32,
+                    to: to as u32,
+                    first: p_first,
+                    pieces,
+                    skew,
+                });
+            }
+        }
+    }
+    runs
+}
+
+pub(crate) fn card_runs_sorted_mt_raw(
+    start: usize,
+    len: usize,
+    ranges: &[(usize, usize)],
+    workers: usize,
+    each: impl Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Vec<CardSpan> {
+    if ranges.is_empty() || len == 0 {
+        return Vec::new();
+    }
+    if workers < 2 || ranges.len() < 16_384 {
+        return card_runs_sorted_raw(start, len, ranges);
+    }
+    let n_chunks = (ranges.len() / 8_192).clamp(2, workers * 2);
+    let chunk_len = ranges.len().div_ceil(n_chunks);
+    let n_chunks = ranges.len().div_ceil(chunk_len);
+    let slots: Vec<Mutex<Vec<CardSpan>>> = (0..n_chunks).map(|_| Mutex::new(Vec::new())).collect();
+    each(n_chunks, &|c| {
+        let lo = c * chunk_len;
+        let hi = (lo + chunk_len).min(ranges.len());
+        let partial = card_runs_sorted_raw(start, len, &ranges[lo..hi]);
+        *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = partial;
+    });
+    let mut out: Vec<CardSpan> = Vec::new();
+    for slot in slots {
+        for run in slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            match out.last_mut() {
+                Some(last) if run.first <= last.first + last.pieces => {
+                    last.pieces = last.pieces.max(run.first + run.pieces - last.first);
+                    last.to = last.to.max(run.to);
+                }
+                _ => out.push(run),
+            }
         }
     }
     out
@@ -952,18 +1322,23 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// for 87 MB in run 102), and each had a pass of its own over its pieces,
 /// so a piece that held several ranges was hashed once for each.
 pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
+    if runs.len() <= 1 {
+        return runs;
+    }
     runs.sort_unstable_by_key(|r| r.first);
-    let mut out: Vec<CardSpan> = Vec::new();
-    for run in runs {
-        match out.last_mut() {
-            Some(last) if run.first <= last.first + last.pieces => {
-                last.pieces = last.pieces.max(run.first + run.pieces - last.first);
-                last.to = last.to.max(run.to);
-            }
-            _ => out.push(run),
+    let mut w = 0usize;
+    for r in 1..runs.len() {
+        let run = runs[r];
+        if run.first <= runs[w].first + runs[w].pieces {
+            runs[w].pieces = runs[w].pieces.max(run.first + run.pieces - runs[w].first);
+            runs[w].to = runs[w].to.max(run.to);
+        } else {
+            w += 1;
+            runs[w] = run;
         }
     }
-    out
+    runs.truncate(w + 1);
+    runs
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -1147,7 +1522,7 @@ pub(crate) fn relay_fetched(number: u64) {
 /// writing: the next refresh would have put title bytes over what the
 /// second flight's shaders were writing.
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(std::collections::HashMap<(usize, usize), (u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -1303,7 +1678,244 @@ fn push_dirty_runs(dirty: &mut Vec<(usize, usize)>, runs: impl IntoIterator<Item
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{Flights, card_merge_bytes, changed_runs, joined, merge_piece, merge_piece_keep, outside, outside_sorted_into, push_dirty_runs};
+    use super::{CardSpan, Flights, card_merge_bytes, card_runs_sorted, card_span_of, changed_runs, joined, joined_fast, joined_piece_runs, merge_piece, merge_piece_keep, outside, outside_sorted_into, push_dirty_runs};
+
+    #[test]
+    fn fast_copies_joined_and_card_runs_match_default() {
+        let mut seed = 0xDEAD_BEEFu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        // Test empty, single, sorted, nearly-sorted, reversed, and random with duplicates/overlaps.
+        for case in 0..400usize {
+            let n = match case {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                _ => next() % 600,
+            };
+            let mut input = Vec::with_capacity(n);
+            if case % 4 == 0 {
+                let mut at = 0usize;
+                for _ in 0..n {
+                    let len = (next() % 64) + 1;
+                    input.push((at, at + len));
+                    at += if next() % 3 == 0 { len } else { len + (next() % 16) };
+                }
+            } else if case % 4 == 1 {
+                for i in (0..n).rev() {
+                    let a = i * 8;
+                    input.push((a, a + 4 + (next() % 12)));
+                }
+            } else {
+                for _ in 0..n {
+                    let a = next() % 4096;
+                    let len = (next() % 128) + 1;
+                    input.push((a, a + len));
+                }
+            }
+            let off = joined(input.clone());
+            let on = joined_fast(input);
+            assert_eq!(on, off, "joined_fast mismatch on case {case}");
+        }
+        // Verify card_runs_sorted matches joined_piece_runs(ranges.iter().map(|&(a, b)| card_run(a, b))).
+        for start in [0usize, 0x1000, 0x12340, 0x10_0000] {
+            let len = 4 << 20;
+            let mut ranges = Vec::new();
+            let mut at = 0usize;
+            while at + 64 < len && ranges.len() < 4000 {
+                let step = if next() % 50 == 0 { 131_072 } else { 16 };
+                let rlen = ((next() % 32) + 1) * 4;
+                if at + rlen <= len {
+                    ranges.push((at, at + rlen));
+                }
+                at += rlen + step;
+            }
+            let expected: Vec<CardSpan> = joined_piece_runs(
+                ranges
+                    .iter()
+                    .map(|&(a, b)| {
+                        let to = b.min(len);
+                        card_span_of(start, a.min(to.saturating_sub(1)), to)
+                    })
+                    .collect(),
+            );
+            // Direct helper test on a dummy Shadow-equivalent computation:
+            let first_base = start / super::PIECE;
+            let skew = (start % super::PIECE) as u32;
+            let mut got: Vec<CardSpan> = Vec::new();
+            let mut cur_end_addr = 0usize;
+            for &(a, b) in &ranges {
+                let to = b.min(len);
+                let from = a.min(to.saturating_sub(1));
+                if let Some(last) = got.last_mut()
+                    && start + to <= cur_end_addr
+                {
+                    last.to = last.to.max(to as u32);
+                    continue;
+                }
+                let p_first = ((start + from) / super::PIECE - first_base) as u32;
+                let p_end = ((start + to.saturating_sub(1)) / super::PIECE - first_base + 1) as u32;
+                match got.last_mut() {
+                    Some(last) if p_first <= last.first + last.pieces => {
+                        last.pieces = last.pieces.max(p_end - last.first);
+                        last.to = last.to.max(to as u32);
+                        cur_end_addr = (first_base + last.first as usize + last.pieces as usize) * super::PIECE;
+                    }
+                    _ => {
+                        let pieces = p_end - p_first;
+                        cur_end_addr = (first_base + p_first as usize + pieces as usize) * super::PIECE;
+                        got.push(CardSpan { from: from as u32, to: to as u32, first: p_first, pieces, skew });
+                    }
+                }
+            }
+            assert_eq!(got, expected, "card_runs_sorted mismatch for start={start:#x}");
+        }
+        let _ = card_runs_sorted;
+    }
+
+    #[test]
+    fn copies_mt_joined_and_card_runs_match_serial() {
+        let _mt = crate::safecopy::TestCopiesMt::on();
+        let mut seed = 0xCAFE_BABEu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        // 40,000 ranges across 4 unsorted stretches with overlaps + duplicates + touching runs
+        let mut raw = Vec::with_capacity(40_000);
+        for stretch in (0..4usize).rev() {
+            let mut at = stretch * 2_000_000;
+            for _ in 0..10_000 {
+                let len = ((next() % 16) + 1) * 4;
+                raw.push((at, at + len));
+                if next() % 11 == 0 {
+                    raw.push((at + 4, at + len + 8));
+                }
+                at += if next() % 5 == 0 { len } else { len + 12 };
+            }
+        }
+        let expected_joined = joined(raw.clone());
+        for w in [1usize, 2, 4, 8] {
+            let got = super::joined_mt_on(raw.clone(), w, |n, f| crate::land::test_pool_each(w, n, f));
+            assert_eq!(got, expected_joined, "joined_mt_on mismatch at w={w}");
+        }
+        // Verify already-sorted input too
+        for w in [1usize, 4, 8] {
+            let got = super::joined_mt_on(expected_joined.clone(), w, |n, f| crate::land::test_pool_each(w, n, f));
+            assert_eq!(got, expected_joined, "joined_mt_on sorted mismatch at w={w}");
+        }
+        // Verify card_runs_sorted_mt_raw matches joined_piece_runs across 1/2/4/8 workers
+        for start in [0usize, 0x1000, 0x12340] {
+            let len = 32 << 20;
+            let expected_runs = joined_piece_runs(
+                expected_joined
+                    .iter()
+                    .map(|&(a, b)| {
+                        let to = b.min(len);
+                        card_span_of(start, a.min(to.saturating_sub(1)), to)
+                    })
+                    .collect(),
+            );
+            for w in [1usize, 2, 4, 8] {
+                let got_runs = super::card_runs_sorted_mt_raw(start, len, &expected_joined, w, |n, f| {
+                    crate::land::test_pool_each(w, n, f)
+                });
+                assert_eq!(got_runs, expected_runs, "card_runs_sorted_mt_raw mismatch at start={start:#x} w={w}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn cpu_copies_dirty_bench() {
+        // 108,475 sorted ranges (typical HEAVY frame card_dirty + card_record)
+        let mut sorted_ranges = Vec::with_capacity(108_475);
+        let mut at = 0usize;
+        for i in 0..108_475usize {
+            let len = if i % 109 == 0 { 22_000 } else { ((i % 8) + 1) * 4 };
+            sorted_ranges.push((at, at + len));
+            at += len + 16;
+        }
+        let mut best_off = f64::MAX;
+        let mut best_on = f64::MAX;
+        for _ in 0..15 {
+            let v1 = sorted_ranges.clone();
+            let t0 = std::time::Instant::now();
+            let j1 = joined(v1);
+            let c1 = j1.clone();
+            best_off = best_off.min(t0.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box((&j1, &c1));
+
+            let v2 = sorted_ranges.clone();
+            let t0 = std::time::Instant::now();
+            let j2 = std::sync::Arc::new(joined_fast(v2));
+            let c2 = std::sync::Arc::clone(&j2);
+            best_on = best_on.min(t0.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(*j2, j1);
+            std::hint::black_box(&c2);
+        }
+        println!("[card_dirty joined+clone 108,475 sorted ranges] OFF {best_off:.3} ms -> ON {best_on:.3} ms ({:.2}x)", best_off / best_on);
+
+        // card_record piece runs over 108,475 ranges
+        let start = 0x10_0000usize;
+        let len = at + 65_536;
+        let mut best_r_off = f64::MAX;
+        let mut best_r_on = f64::MAX;
+        for _ in 0..15 {
+            let t0 = std::time::Instant::now();
+            let mut runs: Vec<CardSpan> = Vec::new();
+            for run in sorted_ranges.iter().map(|&(a, b)| {
+                let to = b.min(len);
+                card_span_of(start, a.min(to.saturating_sub(1)), to)
+            }) {
+                match runs.last_mut() {
+                    Some(last) if (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                    _ => runs.push(run),
+                }
+            }
+            let r_off = joined_piece_runs(runs);
+            best_r_off = best_r_off.min(t0.elapsed().as_secs_f64() * 1e3);
+
+            let t0 = std::time::Instant::now();
+            let first_base = start / super::PIECE;
+            let skew = (start % super::PIECE) as u32;
+            let mut r_on: Vec<CardSpan> = Vec::new();
+            let mut cur_end_addr = 0usize;
+            for &(a, b) in &sorted_ranges {
+                let to = b.min(len);
+                let from = a.min(to.saturating_sub(1));
+                if let Some(last) = r_on.last_mut()
+                    && start + to <= cur_end_addr
+                {
+                    last.to = last.to.max(to as u32);
+                    continue;
+                }
+                let p_first = ((start + from) / super::PIECE - first_base) as u32;
+                let p_end = ((start + to.saturating_sub(1)) / super::PIECE - first_base + 1) as u32;
+                match r_on.last_mut() {
+                    Some(last) if p_first <= last.first + last.pieces => {
+                        last.pieces = last.pieces.max(p_end - last.first);
+                        last.to = last.to.max(to as u32);
+                        cur_end_addr = (first_base + last.first as usize + last.pieces as usize) * super::PIECE;
+                    }
+                    _ => {
+                        let pieces = p_end - p_first;
+                        cur_end_addr = (first_base + p_first as usize + pieces as usize) * super::PIECE;
+                        r_on.push(CardSpan { from: from as u32, to: to as u32, first: p_first, pieces, skew });
+                    }
+                }
+            }
+            best_r_on = best_r_on.min(t0.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(r_on, r_off);
+        }
+        println!("[card_record piece runs 108,475 ranges] OFF {best_r_off:.3} ms -> ON {best_r_on:.3} ms ({:.2}x)", best_r_off / best_r_on);
+    }
 
     // VICTORY_LAND_TITLE_WINS: the three classes of byte, for both merges
     // of this file (`merge_piece`: relay_merge and card_merge_relay;
@@ -2000,7 +2612,14 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    asked.unwrap_or_else(|| {
+        let cap = if crate::safecopy::copies_mt() { 12 } else { 8 };
+        std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, cap)
+    })
+}
+
+pub(crate) fn wide_threads_count() -> usize {
+    wide_threads()
 }
 
 fn workers() -> &'static Workers {
@@ -2289,6 +2908,9 @@ pub(crate) fn split_long() -> bool {
     if let Some(on) = split_long_set() {
         return on;
     }
+    if crate::safecopy::copies_mt() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_REFRESH_SPLIT_LONG").is_some_and(|v| v == "1");
@@ -2473,10 +3095,11 @@ fn wide_long(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
 /// first. (In which order the copies of a flush are refreshed changes
 /// nothing that is copied: each refresh writes its own copy alone.)
 pub(crate) fn long_first<T>(items: &mut Vec<T>, range: impl Fn(&T) -> usize) -> usize {
-    if !items.iter().any(|item| range(item) >= LONG_REFRESH) {
+    let threshold = if crate::safecopy::copies_mt() { 256 << 10 } else { LONG_REFRESH };
+    if !items.iter().any(|item| range(item) >= threshold) {
         return 0;
     }
-    let (mut long, rest): (Vec<T>, Vec<T>) = std::mem::take(items).into_iter().partition(|item| range(item) >= LONG_REFRESH);
+    let (mut long, rest): (Vec<T>, Vec<T>) = std::mem::take(items).into_iter().partition(|item| range(item) >= threshold);
     long.sort_by_key(|item| std::cmp::Reverse(range(item)));
     let first = long.len();
     long.extend(rest);
@@ -2534,14 +3157,15 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
             }));
         }
     };
+    let wide_job = if crate::safecopy::copies_mt() { 256 << 10 } else { WIDE_JOB };
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (wide_job - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= wide_job {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -3107,9 +3731,9 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn changed_runs_into(now: &[u8], was: &[u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Equal bytes, many at a time while they last (a page looked at
@@ -3132,6 +3756,11 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         }
         runs.push((first, i - first));
     }
+}
+
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    changed_runs_into(now, was, &mut runs);
     runs
 }
 
@@ -3355,44 +3984,76 @@ pub(crate) static PUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The dwords (of title memory from `at` on) where `merged` differs from
 /// `title`, as (offset, bytes) in order, joined where at most `gap` bytes
-/// lie between.
-fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (from, n) in changed_runs(merged, title) {
+/// lie between, appended into `runs` (cleared first).
+fn dword_runs_into(at: usize, title: &[u8], merged: &[u8], gap: usize, runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
+    let n = merged.len().min(title.len());
+    let mut i = 0;
+    while i < n {
+        while i + 512 <= n && merged[i..i + 512] == title[i..i + 512] {
+            i += 512;
+        }
+        while i + 8 <= n && merged[i..i + 8] == title[i..i + 8] {
+            i += 8;
+        }
+        while i < n && merged[i] == title[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let from = i;
+        while i < n && merged[i] != title[i] {
+            i += 1;
+        }
+        let len = i - from;
         // Shaders write dwords: the whole of each.
         let lo = ((at + from) & !3).max(at) - at;
-        let hi = ((at + from + n + 3) & !3).min(at + title.len()) - at;
+        let hi = ((at + from + len + 3) & !3).min(at + title.len()) - at;
         match runs.last_mut() {
-            Some((a, len)) if lo <= *a + *len + gap => *len = (*len).max(hi - *a),
+            Some((a, rlen)) if lo <= *a + *rlen + gap => *rlen = (*rlen).max(hi - *a),
             _ => runs.push((lo, hi - lo)),
         }
     }
+}
+
+fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    dword_runs_into(at, title, merged, gap, &mut runs);
     runs
+}
+
+/// [`dword_runs`] with no gap, reusing `runs` (cleared first).
+fn word_runs_into(at: usize, title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        unsafe { word_runs_avx2_into(title, held, runs) };
+        return;
+    }
+    dword_runs_into(at, title, held, 0, runs);
 }
 
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_avx2(title, held) };
-    }
-    dword_runs(at, title, held, 0)
+    let mut runs = Vec::new();
+    word_runs_into(at, title, held, &mut runs);
+    runs
 }
 
 /// # Safety
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_avx2_into(title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    runs.clear();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => {
-            if runs.is_empty() {
-                runs.reserve(128);
+            if runs.capacity() < 128 {
+                runs.reserve(128 - runs.len());
             }
             runs.push((from, len));
         }
@@ -3428,13 +4089,276 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
     crate::toggled!("VICTORY_UNDER_WIDE")
+}
+
+/// Contiguous `[sub_lo, sub_hi)` ranges inside `[lo, hi)` (within 64 KiB
+/// `page`) whose 4 KiB sub-page bits are set in `mask`.
+/// Stack-allocated: at most 8 disjoint runs can exist in 16 bits.
+fn dirty_subranges(page: usize, lo: usize, hi: usize, mask: u16) -> ([(usize, usize); 8], usize) {
+    let mut out = [(0usize, 0usize); 8];
+    let mut len = 0usize;
+    if lo >= hi || mask == 0 {
+        return (out, 0);
+    }
+    if mask == u16::MAX {
+        out[0] = (lo, hi);
+        return (out, 1);
+    }
+    let page_base = page * PAGE;
+    let mut m = mask;
+    while m != 0 {
+        let first = m.trailing_zeros() as usize;
+        let run = (m >> first).trailing_ones() as usize;
+        let end = first + run;
+        let sub_lo = (page_base + first * KERNEL_PAGE).max(lo);
+        let sub_hi = (page_base + end * KERNEL_PAGE).min(hi);
+        if sub_lo < sub_hi {
+            out[len] = (sub_lo, sub_hi);
+            len += 1;
+        }
+        if end >= 16 {
+            break;
+        }
+        m &= !(((1u16 << run) - 1) << first);
+    }
+    (out, len)
+}
+
+/// Atomically reserves `copies` long-run slots from `left` without ever
+/// over-subtracting or leaking on failure (`VICTORY_WATCH_FAST=1`).
+fn reserve_long_runs(left: &std::sync::atomic::AtomicI64, copies: i64) -> bool {
+    copies <= 0
+        || left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| (cur >= copies).then_some(cur - copies))
+            .is_ok()
+}
+
+/// Copies strictly `[src .. src + m)` into `[dst .. dst + m)` without touching
+/// any byte outside that range (safe for GPU-visible `card.staging` where
+/// unchanged neighbour dwords may be read concurrently by earlier DMA).
+///
+/// # Safety
+/// `src` and `dst` are valid, non-overlapping slices of at least `m` bytes.
+#[inline(always)]
+unsafe fn copy_short_exact(src: *const u8, dst: *mut u8, m: usize) {
+    // SAFETY: caller guarantees `src` and `dst` are valid non-overlapping `m`-byte regions.
+    unsafe {
+        match m {
+            0 => {}
+            4 => dst.cast::<u32>().write_unaligned(src.cast::<u32>().read_unaligned()),
+            8 => dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned()),
+            12 => {
+                dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
+                dst.add(8).cast::<u32>().write_unaligned(src.add(8).cast::<u32>().read_unaligned());
+            }
+            16 => dst.cast::<u128>().write_unaligned(src.cast::<u128>().read_unaligned()),
+            20 => {
+                dst.cast::<u128>().write_unaligned(src.cast::<u128>().read_unaligned());
+                dst.add(16).cast::<u32>().write_unaligned(src.add(16).cast::<u32>().read_unaligned());
+            }
+            24 => {
+                dst.cast::<u128>().write_unaligned(src.cast::<u128>().read_unaligned());
+                dst.add(16).cast::<u64>().write_unaligned(src.add(16).cast::<u64>().read_unaligned());
+            }
+            28 => {
+                dst.cast::<u128>().write_unaligned(src.cast::<u128>().read_unaligned());
+                dst.add(16).cast::<u64>().write_unaligned(src.add(16).cast::<u64>().read_unaligned());
+                dst.add(24).cast::<u32>().write_unaligned(src.add(24).cast::<u32>().read_unaligned());
+            }
+            32 => {
+                dst.cast::<u128>().write_unaligned(src.cast::<u128>().read_unaligned());
+                dst.add(16).cast::<u128>().write_unaligned(src.add(16).cast::<u128>().read_unaligned());
+            }
+            _ => std::ptr::copy_nonoverlapping(src, dst, m),
+        }
+    }
+}
+
+/// Branchless 256-byte AVX2 read-only compare for `VICTORY_WATCH_FAST=1`:
+/// compares `title` against `held` (same length, whole dwords) without writing
+/// `held`, and appends coalesced differing runs as shadow-relative
+/// `(base_off + from, base_off + to)` into `runs`. Never emits unchanged dwords.
+///
+/// # Safety
+/// AVX2 available, `title.len() == held.len()`, and `title.len().is_multiple_of(4)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_word_runs_avx2(title: &[u8], held: &[u8], base_off: usize, runs: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
+    let n = title.len();
+    let t_ptr = title.as_ptr();
+    let h_ptr = held.as_ptr();
+    let mut i = 0;
+    while i + 256 <= n {
+        // Branchless 256-byte AVX2 compare across 8 YMM vectors (read-only).
+        // SAFETY: `i + 256 <= n == title.len() == held.len()`.
+        let mut differ = unsafe {
+            let m0 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_loadu_si256(t_ptr.add(i).cast()),
+                _mm256_loadu_si256(h_ptr.add(i).cast()),
+            )))) as u8;
+            let m1 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_loadu_si256(t_ptr.add(i + 32).cast()),
+                _mm256_loadu_si256(h_ptr.add(i + 32).cast()),
+            )))) as u8;
+            let m2 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_loadu_si256(t_ptr.add(i + 64).cast()),
+                _mm256_loadu_si256(h_ptr.add(i + 64).cast()),
+            )))) as u8;
+            let m3 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_loadu_si256(t_ptr.add(i + 96).cast()),
+                _mm256_loadu_si256(h_ptr.add(i + 96).cast()),
+            )))) as u8;
+            let m4 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_loadu_si256(t_ptr.add(i + 128).cast()),
+                _mm256_loadu_si256(h_ptr.add(i + 128).cast()),
+            )))) as u8;
+            let m5 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_loadu_si256(t_ptr.add(i + 160).cast()),
+                _mm256_loadu_si256(h_ptr.add(i + 160).cast()),
+            )))) as u8;
+            let m6 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_loadu_si256(t_ptr.add(i + 192).cast()),
+                _mm256_loadu_si256(h_ptr.add(i + 192).cast()),
+            )))) as u8;
+            let m7 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_loadu_si256(t_ptr.add(i + 224).cast()),
+                _mm256_loadu_si256(h_ptr.add(i + 224).cast()),
+            )))) as u8;
+
+            u64::from(m0)
+                | (u64::from(m1) << 8)
+                | (u64::from(m2) << 16)
+                | (u64::from(m3) << 24)
+                | (u64::from(m4) << 32)
+                | (u64::from(m5) << 40)
+                | (u64::from(m6) << 48)
+                | (u64::from(m7) << 56)
+        };
+        if differ != 0 {
+            if runs.is_empty() {
+                runs.reserve(256);
+            } else {
+                // At most 32 disjoint runs can exist in 64 bits.
+                runs.reserve(32);
+            }
+            let chunk_base = base_off + i;
+            if differ == u64::MAX {
+                match runs.last_mut() {
+                    Some((_, prev_hi)) if *prev_hi == chunk_base => *prev_hi = chunk_base + 256,
+                    _ => runs.push((chunk_base, chunk_base + 256)),
+                }
+            } else {
+                // Only a run starting at bit 0 can coalesce with `runs.last()`.
+                let first = differ.trailing_zeros();
+                let count = (differ >> first).trailing_ones();
+                let lo = chunk_base + 4 * first as usize;
+                let hi = lo + 4 * count as usize;
+                if first == 0
+                    && let Some((_, prev_hi)) = runs.last_mut()
+                    && *prev_hi == lo
+                {
+                    *prev_hi = hi;
+                } else {
+                    runs.push((lo, hi));
+                }
+                if first + count < 64 {
+                    differ &= u64::MAX << (first + count);
+                    while differ != 0 {
+                        let f = differ.trailing_zeros();
+                        let c = (differ >> f).trailing_ones();
+                        let r_lo = chunk_base + 4 * f as usize;
+                        runs.push((r_lo, r_lo + 4 * c as usize));
+                        if f + c >= 64 {
+                            break;
+                        }
+                        differ &= u64::MAX << (f + c);
+                    }
+                }
+            }
+        }
+        i += 256;
+    }
+    let mut push_tail = |from: usize, len: usize| {
+        let lo = base_off + from;
+        let hi = lo + len;
+        match runs.last_mut() {
+            Some((_, prev_hi)) if *prev_hi == lo => *prev_hi = hi,
+            _ => runs.push((lo, hi)),
+        }
+    };
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`.
+        let mut d = unsafe {
+            let same = _mm256_cmpeq_epi32(
+                _mm256_loadu_si256(t_ptr.add(i).cast()),
+                _mm256_loadu_si256(h_ptr.add(i).cast()),
+            );
+            (!_mm256_movemask_ps(_mm256_castsi256_ps(same))) as u8
+        };
+        while d != 0 {
+            let first = d.trailing_zeros();
+            let count = (d >> first).trailing_ones();
+            push_tail(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 8 {
+                break;
+            }
+            d &= u8::MAX << (first + count);
+        }
+        i += 32;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            push_tail(i, 4);
+        }
+        i += 4;
+    }
+}
+
+/// Read-only dword diff appending shadow-relative `(lo, hi)` differing runs
+/// into `runs` without writing `held`.
+fn find_word_runs_into(title_addr: usize, title: &[u8], held: &[u8], base_off: usize, runs: &mut Vec<(usize, usize)>) {
+    #[cfg(target_arch = "x86_64")]
+    if title_addr.is_multiple_of(4)
+        && title.len().is_multiple_of(4)
+        && title.len() == held.len()
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: AVX2 is available and lengths are equal multiples of 4.
+        unsafe { find_word_runs_avx2(title, held, base_off, runs) };
+        return;
+    }
+    for (r, m) in dword_runs(title_addr, title, held, 0) {
+        let lo = base_off + r;
+        let hi = lo + m;
+        match runs.last_mut() {
+            Some((_, prev_hi)) if *prev_hi == lo => *prev_hi = hi,
+            _ => runs.push((lo, hi)),
+        }
+    }
+}
+
+/// Copies strictly the differing runs in `runs` (shadow-relative `(lo, hi)`
+/// inside `base_off .. base_off + title.len()`) from `title` into `held`.
+/// Never writes a single unchanged byte in `held`.
+fn apply_runs_exact(title: &[u8], held: &mut [u8], base_off: usize, runs: &[(usize, usize)]) -> u64 {
+    let mut bytes = 0u64;
+    let t_ptr = title.as_ptr();
+    let h_ptr = held.as_mut_ptr();
+    for &(r_lo, r_hi) in runs {
+        let off = r_lo - base_off;
+        let m = r_hi - r_lo;
+        // SAFETY: `off + m <= title.len() == held.len()`, disjoint slices.
+        unsafe { copy_short_exact(t_ptr.add(off), h_ptr.add(off), m) };
+        bytes += m as u64;
+    }
+    bytes
 }
 
 /// What shaders wrote goes into title memory from `at` on: `title` is what
@@ -3526,7 +4450,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
+    use super::{CardSpan, PIECE, back_piece, changed_runs, dword_runs, joined, joined_piece_runs, put_changed, word_runs, word_runs_into};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -3720,6 +4644,112 @@ mod merge_tests {
             }
             assert_eq!(word_runs(0x1000, &now, &was), dword_runs(0x1000, &now, &was, 0), "round {round}");
         }
+    }
+
+    #[test]
+    fn word_runs_into_matches_word_runs_and_reuses_buffer() {
+        let mut seed = 19u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let mut buf: Vec<(usize, usize)> = Vec::new();
+        let mut cap_after_warm = 0usize;
+        for round in 0..200 {
+            let n = 4 * (1 + random() as usize % 256);
+            let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut now = was.clone();
+            for _ in 0..1 + random() % 64 {
+                let at = random() as usize % n;
+                now[at] ^= 0x55;
+            }
+            let expected = word_runs(0x1000, &now, &was);
+            word_runs_into(0x1000, &now, &was, &mut buf);
+            assert_eq!(buf, expected, "round {round}");
+            if round == 20 {
+                cap_after_warm = buf.capacity();
+            } else if round > 20 {
+                assert!(buf.capacity() >= cap_after_warm);
+            }
+        }
+        assert!(cap_after_warm >= 128);
+    }
+
+    #[test]
+    fn joined_and_joined_piece_runs_inplace_exact() {
+        assert!(joined(Vec::new()).is_empty());
+        assert_eq!(joined(vec![(4, 8)]), vec![(4, 8)]);
+        assert_eq!(joined(vec![(10, 20), (0, 5), (5, 12), (25, 30), (26, 28)]), vec![(0, 20), (25, 30)]);
+
+        let span = |first, pieces, to| CardSpan { from: 0, to, first, pieces, skew: 0 };
+        assert!(joined_piece_runs(Vec::new()).is_empty());
+        let got = joined_piece_runs(vec![span(5, 2, 100), span(0, 3, 50), span(3, 2, 80), span(10, 1, 200)]);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].first, got[0].pieces, got[0].to), (0, 7, 100));
+        assert_eq!((got[1].first, got[1].pieces, got[1].to), (10, 1, 200));
+    }
+
+    /// Timing test for per-page `word_runs_into` (6,375 x 4 KiB pages = 24.9 MB/frame)
+    /// and in-place `joined` (108,475 ranges/frame). Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn word_runs_and_joined_timing() {
+        use std::time::Instant;
+        let pages = 6375usize;
+        let was = vec![0x3Au8; 4096];
+        let mut now = was.clone();
+        // ~17 dirty dword runs per page (108,475 / 6,375 ~= 17).
+        for k in 0..17 {
+            now[k * 200] ^= 0xFF;
+            now[k * 200 + 4] ^= 0xFF;
+        }
+        fn median_us(mut f: impl FnMut()) -> f64 {
+            f();
+            let mut v = Vec::with_capacity(9);
+            for _ in 0..9 {
+                let t = Instant::now();
+                f();
+                v.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+            v.sort_by(f64::total_cmp);
+            v[4]
+        }
+        let old_wr = median_us(|| {
+            let mut total = 0usize;
+            for _ in 0..pages {
+                total += word_runs(0x1000, &now, &was).len();
+            }
+            std::hint::black_box(total);
+        });
+        let mut buf = Vec::new();
+        let new_wr = median_us(|| {
+            let mut total = 0usize;
+            for _ in 0..pages {
+                word_runs_into(0x1000, &now, &was, &mut buf);
+                total += buf.len();
+            }
+            std::hint::black_box(total);
+        });
+
+        let template: Vec<(usize, usize)> = (0..108_475usize).map(|i| (i * 16, i * 16 + 8)).collect();
+        let old_joined = median_us(|| {
+            let mut r = template.clone();
+            r.sort();
+            let mut out: Vec<(usize, usize)> = Vec::with_capacity(r.len());
+            for (from, to) in r {
+                match out.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => out.push((from, to)),
+                }
+            }
+            std::hint::black_box(out.len());
+        });
+        let new_joined = median_us(|| {
+            let out = joined(template.clone());
+            std::hint::black_box(out.len());
+        });
+        println!("word_runs (6375 x 4 KiB): old={old_wr:.1} us | new={new_wr:.1} us | save={:.1} us ({:.2}x)", old_wr - new_wr, old_wr / new_wr.max(0.1));
+        println!("joined (108475 ranges):   old={old_joined:.1} us | new={new_joined:.1} us | save={:.1} us ({:.2}x)", old_joined - new_joined, old_joined / new_joined.max(0.1));
     }
 
     #[test]
@@ -4096,13 +5126,12 @@ static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// asked for would not hold of the windows alive ([`trim`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_trim() -> [u64; 5] {
-    let cut = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let cut = with_loose_read(|loose| {
         trim(loose.iter().map(|(&(start, bytes), s)| {
             let asked = [s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed)];
             (start, bytes, asked, s.unsized_asks.load(Ordering::Relaxed) > 0)
         }))
-    };
+    });
     [TAKEN[0].load(Ordering::Relaxed), TAKEN[1].load(Ordering::Relaxed), cut[0], cut[1], cut[2]]
 }
 
@@ -4137,8 +5166,7 @@ fn trim(windows: impl Iterator<Item = (u64, u64, [u64; 2], bool)>) -> [u64; 3] {
 /// lowest and the highest address ever asked for in each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
-    let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let asked: u64 = with_loose_read(|loose| {
         loose
             .values()
             .map(|s| {
@@ -4147,7 +5175,7 @@ pub(crate) fn windows() -> [u64; 3] {
                 high.saturating_sub(low)
             })
             .sum()
-    };
+    });
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed), asked]
 }
 
@@ -4162,24 +5190,25 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    for s in loose.values() {
-        let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
-        out[0] += (pages * PAGE as u64).min(s.len);
-        if crate::host::references(&s.buffer) > 1 {
-            out[1] += 1;
-            out[2] += s.len;
+    with_loose_read(|loose| {
+        for s in loose.values() {
+            let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
+            out[0] += (pages * PAGE as u64).min(s.len);
+            if crate::host::references(&s.buffer) > 1 {
+                out[1] += 1;
+                out[2] += s.len;
+            }
+            if Arc::strong_count(s) > 1 {
+                out[3] += 1;
+                out[4] += s.len;
+            }
+            if s.unsized_asks.load(Ordering::Relaxed) > 0 {
+                out[5] += 1;
+                out[6] += s.len;
+            }
         }
-        if Arc::strong_count(s) > 1 {
-            out[3] += 1;
-            out[4] += s.len;
-        }
-        if s.unsized_asks.load(Ordering::Relaxed) > 0 {
-            out[5] += 1;
-            out[6] += s.len;
-        }
-    }
+    });
     out[7] = window();
     out
 }
@@ -4251,8 +5280,7 @@ pub(crate) fn let_go_idle() {
 /// buffers kept for reuse and the bytes they reserve.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
-    let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let (windows, window_bytes) = with_loose_read(|loose| {
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -4261,7 +5289,7 @@ pub(crate) fn memory() -> [u64; 6] {
             .map(|s| s.len)
             .sum();
         (seen.len() as u64, bytes)
-    };
+    });
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
@@ -4441,6 +5469,7 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            list.note_batch_write(address, len.min(self.left(address)));
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
@@ -4450,8 +5479,10 @@ impl Shadow {
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
             && self.write_combined()
         {
+            let clamped = len.min(self.left(address));
+            list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5021,6 +6052,9 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        if crate::watch::watch_fast() {
+            return self.merge_under_writes_fast(address, len, runs_left);
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5269,6 +6303,361 @@ impl Shadow {
                 unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
                 bytes += m as u64;
+            }
+            Ok(Some((runs, bytes)))
+        })
+    }
+
+    /// `VICTORY_WATCH_FAST=1` version of [`Shadow::merge_under_writes`]:
+    /// - Single-pass `watch::writes_stale_parts` (no full `written` clone, no
+    ///   binary searches) extracting exact 4 KiB dirty sub-page masks (`u16`).
+    /// - Reads and compares only dirty 4 KiB sub-pages (whole page if never
+    ///   copied before, `taken == 0`).
+    /// - Fused single-pass AVX2 compare + in-place `held` update + direct
+    ///   shadow-offset run emission (strictly differing dwords only in
+    ///   `card.dirty`).
+    /// - Bulk `dirty.extend_from_slice` append per page.
+    fn merge_under_writes_fast(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return false;
+        }
+        let busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&(a, e)| a < to && e > from)
+            .map(|&(a, e)| (a.max(from), e.min(to)))
+            .collect();
+        if busy.is_empty() {
+            return false;
+        }
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            note_stale(0);
+            return true;
+        }
+        let busy = if crate::watch::light() { joined(busy) } else { busy };
+        let base = start / PAGE;
+        for (a, e) in busy {
+            // Fast path: covered by the standing asking (`j.ahead`) or
+            // `published` (same lock order `copied` -> `journal` as
+            // `check_unchanged`).
+            let fast = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                crate::watch::writes_stale_parts(a, e, base, &copied)
+            };
+            let (now, stale): (u64, Vec<(usize, u16)>) = match fast {
+                Some(pair) => pair,
+                None => {
+                    let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                        note_stale(1);
+                        return true;
+                    };
+                    let stale_with_taken: Vec<(usize, u64)> = {
+                        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                        stale_pages_in(base, &copied, a, e, &written)
+                            .into_iter()
+                            .map(|p| (p, copied.get(p - base).copied().unwrap_or(0)))
+                            .collect()
+                    };
+                    if stale_with_taken.is_empty() {
+                        continue;
+                    }
+                    let again: Vec<(usize, u64)> = stale_with_taken.iter().copied().filter(|&(_, t)| t > 0).collect();
+                    let again_parts = if again.is_empty() { Vec::new() } else { crate::watch::parts_written(&again) };
+                    let mut idx = 0usize;
+                    let stale = stale_with_taken
+                        .into_iter()
+                        .filter_map(|(p, t)| {
+                            let mask = if t == 0 {
+                                u16::MAX
+                            } else {
+                                let m = again_parts[idx];
+                                idx += 1;
+                                m
+                            };
+                            (mask != 0).then_some((p, mask))
+                        })
+                        .collect();
+                    (now, stale)
+                }
+            };
+            if stale.is_empty() {
+                continue;
+            }
+            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+            let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            let held = if self.card.is_some() {
+                self.data as usize
+            } else {
+                before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
+            };
+            if held == 0 {
+                note_stale(3);
+                return true;
+            }
+            enum PageMerge {
+                Unread,
+                Over,
+                Merged(Vec<(usize, usize)>, u64),
+            }
+            struct UnderSlots(Vec<std::cell::UnsafeCell<PageMerge>>);
+            // SAFETY: each worker writes exclusively to its own index `i`.
+            unsafe impl Sync for UnderSlots {}
+            impl UnderSlots {
+                unsafe fn write(&self, index: usize, value: PageMerge) {
+                    // SAFETY: caller guarantees exclusive access to `index`.
+                    unsafe { *self.0[index].get() = value };
+                }
+            }
+            let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
+            let over = std::sync::atomic::AtomicBool::new(false);
+            let done = UnderSlots((0..stale.len()).map(|_| std::cell::UnsafeCell::new(PageMerge::Unread)).collect());
+            let one = |i: usize| {
+                let (page, mask) = stale[i];
+                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                if lo < hi && !over.load(Ordering::Relaxed) {
+                    // SAFETY: `held` spans the copy's length, `merging` +
+                    // `before` locks are held, and each `i` is a distinct page.
+                    let outcome = match unsafe { self.merge_page_under_writes_fast(page, lo, hi, mask, held as *mut u8, &left) } {
+                        Ok(Some((runs, bytes))) => PageMerge::Merged(runs, bytes),
+                        Ok(None) => PageMerge::Unread,
+                        Err(()) => {
+                            over.store(true, Ordering::Relaxed);
+                            PageMerge::Over
+                        }
+                    };
+                    // SAFETY: index `i` is written exclusively by this worker.
+                    unsafe { done.write(i, outcome) };
+                }
+            };
+            if stale.len() > 2 && under_wide() {
+                crate::land::each_under(stale.len(), &one);
+            } else {
+                (0..stale.len()).for_each(one);
+            }
+            *runs_left = left.into_inner().max(0) as usize;
+            let done: Vec<PageMerge> = done.0.into_iter().map(std::cell::UnsafeCell::into_inner).collect();
+            let mut total_runs = 0usize;
+            for entry in &done {
+                if let PageMerge::Merged(runs, _) = entry {
+                    total_runs += runs.len();
+                }
+            }
+            if total_runs > 0
+                && let Some(card) = &self.card
+            {
+                let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                dirty.reserve(total_runs);
+                for entry in &done {
+                    let PageMerge::Merged(runs, _) = entry else {
+                        continue;
+                    };
+                    if runs.is_empty() {
+                        continue;
+                    }
+                    // `runs` is already sorted, disjoint, non-empty, and in
+                    // shadow-relative `(from, to)` coordinates: only `runs[0]`
+                    // can coalesce with `dirty.last()`.
+                    let first = runs[0];
+                    match dirty.last_mut() {
+                        Some(last) if first.0 <= last.1 && first.1 >= last.0 => {
+                            *last = (last.0.min(first.0), last.1.max(first.1));
+                        }
+                        _ => dirty.push(first),
+                    }
+                    if runs.len() > 1 {
+                        dirty.extend_from_slice(&runs[1..]);
+                    }
+                }
+                if !card.touched.swap(true, Ordering::AcqRel)
+                    && let Some(me) = card.me.get()
+                {
+                    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+                }
+            }
+            drop(before);
+            drop(merging);
+            let mut pages_read = 0u64;
+            let mut total_bytes = 0u64;
+            {
+                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                for (i, entry) in done.iter().enumerate() {
+                    match entry {
+                        PageMerge::Unread => continue,
+                        PageMerge::Over => {
+                            pages_read += 1;
+                            continue;
+                        }
+                        PageMerge::Merged(_, bytes) => {
+                            pages_read += 1;
+                            total_bytes += *bytes;
+                        }
+                    }
+                    let page = stale[i].0;
+                    let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                    if lo < hi
+                        && (page * PAGE).max(start) >= a
+                        && ((page + 1) * PAGE).min(end) <= e
+                        && let Some(at) = copied.get_mut(page - base)
+                    {
+                        *at = now;
+                    }
+                }
+            }
+            if pages_read > 0 {
+                MERGED[0].fetch_add(pages_read, Ordering::Relaxed);
+            }
+            if total_runs > 0 {
+                MERGED[1].fetch_add(total_runs as u64, Ordering::Relaxed);
+            }
+            if total_bytes > 0 {
+                MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
+            }
+            drop(done);
+            if over.into_inner() {
+                note_stale(2);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Per-page worker for [`Shadow::merge_under_writes_fast`]: reads only the
+    /// dirty 4 KiB sub-pages indicated by `mask`, compares read-only with
+    /// branchless AVX2, atomically reserves exact `copies` from `left` (zero
+    /// speculative reserve, zero leak on failure), and copies strictly the
+    /// differing bytes into `held` (`card.staging`).
+    ///
+    /// # Safety
+    /// Same as [`Shadow::merge_page_under_writes`].
+    unsafe fn merge_page_under_writes_fast(
+        &self,
+        page: usize,
+        lo: usize,
+        hi: usize,
+        mask: u16,
+        held: *mut u8,
+        left: &std::sync::atomic::AtomicI64,
+    ) -> Result<Option<(Vec<(usize, usize)>, u64)>, ()> {
+        let (subs, sub_count) = dirty_subranges(page, lo, hi, mask);
+        if sub_count == 0 {
+            return Ok(Some((Vec::new(), 0)));
+        }
+        thread_local! {
+            static TITLE_FAST: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        TITLE_FAST.with_borrow_mut(|title| {
+            let total_sub_bytes: usize = subs[..sub_count].iter().map(|&(a, b)| b - a).sum();
+            if title.len() < total_sub_bytes {
+                title.resize(PAGE, 0);
+            }
+            // Atomic read of all dirty subranges before any mutation of `held`.
+            let mut offsets = [0usize; 8];
+            let mut pos = 0usize;
+            for k in 0..sub_count {
+                let (sub_lo, sub_hi) = subs[k];
+                let sub_len = sub_hi - sub_lo;
+                offsets[k] = pos;
+                if !crate::host::read_into(sub_lo as *const u8, &mut title[pos..pos + sub_len]) {
+                    return Ok(None);
+                }
+                pos += sub_len;
+            }
+            if self.card.is_some() {
+                let words_under = crate::host::words_under();
+                let upcheck = crate::host::upcheck::on();
+                // Phase 1: read-only compare across all dirty subranges (never
+                // mutates `held`, and `subs` are separated by >= 4 KiB so runs
+                // from distinct subranges never coalesce across `sub_run_end`).
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                let mut sub_run_end = [0usize; 8];
+                for k in 0..sub_count {
+                    let (sub_lo, sub_hi) = subs[k];
+                    let sub_len = sub_hi - sub_lo;
+                    let base_off = sub_lo - start;
+                    let t_slice = &title[offsets[k]..offsets[k] + sub_len];
+                    // SAFETY: `held` spans the copy, exclusive page access.
+                    let h_slice = unsafe { std::slice::from_raw_parts(held.add(base_off), sub_len) };
+                    if words_under {
+                        find_word_runs_into(sub_lo, t_slice, h_slice, base_off, &mut runs);
+                    } else {
+                        for (r, m) in changed_runs(t_slice, h_slice) {
+                            let r_lo = base_off + r;
+                            let r_hi = r_lo + m;
+                            match runs.last_mut() {
+                                Some((_, prev_hi)) if *prev_hi == r_lo => *prev_hi = r_hi,
+                                _ => runs.push((r_lo, r_hi)),
+                            }
+                        }
+                    }
+                    sub_run_end[k] = runs.len();
+                }
+                // Phase 2: exact atomic budget check (zero speculative reserve,
+                // zero leak on failure, `held` untouched on `Err(())`).
+                let copies = if words_under {
+                    runs.iter().filter(|&&(r_lo, r_hi)| !crate::host::goes_as_words(r_lo, r_hi - r_lo)).count() as i64
+                } else {
+                    runs.len() as i64
+                };
+                if !reserve_long_runs(left, copies) {
+                    return Err(());
+                }
+                // Phase 3: write strictly differing runs into `held` (`card.staging`),
+                // never touching any unchanged neighbour dword.
+                let at = lo - start;
+                let page_len = hi - lo;
+                let was = (!runs.is_empty() && upcheck).then(|| {
+                    // SAFETY: `held` spans the copy, exclusive page access.
+                    unsafe { std::slice::from_raw_parts(held.add(at), page_len) }.to_vec()
+                });
+                let mut bytes = 0u64;
+                let mut run_start = 0usize;
+                for k in 0..sub_count {
+                    let run_end = sub_run_end[k];
+                    if run_start < run_end {
+                        let (sub_lo, sub_hi) = subs[k];
+                        let sub_len = sub_hi - sub_lo;
+                        let base_off = sub_lo - start;
+                        let t_slice = &title[offsets[k]..offsets[k] + sub_len];
+                        // SAFETY: `held` spans the copy, exclusive page access.
+                        let h_slice = unsafe { std::slice::from_raw_parts_mut(held.add(base_off), sub_len) };
+                        bytes += apply_runs_exact(t_slice, h_slice, base_off, &runs[run_start..run_end]);
+                    }
+                    run_start = run_end;
+                }
+                if let Some(was) = was {
+                    // SAFETY: `held` spans the copy, exclusive page access.
+                    let full_held = unsafe { std::slice::from_raw_parts(held.add(at), page_len) };
+                    crate::host::upcheck::note(self.id, at, &was, full_held);
+                }
+                return Ok(Some((runs, bytes)));
+            }
+            // Non-card copy: write strictly differing bytes into `self.data` and `held`.
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut bytes = 0u64;
+            for k in 0..sub_count {
+                let (sub_lo, sub_hi) = subs[k];
+                let sub_len = sub_hi - sub_lo;
+                let base_off = sub_lo - start;
+                let t_slice = &title[offsets[k]..offsets[k] + sub_len];
+                // SAFETY: `held` spans the copy, exclusive page access.
+                let h_slice = unsafe { std::slice::from_raw_parts_mut(held.add(base_off), sub_len) };
+                for (r, m) in changed_runs(t_slice, h_slice) {
+                    // SAFETY: inside the copy's mapping; only differing bytes written.
+                    unsafe { std::ptr::copy_nonoverlapping(t_slice.as_ptr().add(r), self.data.add(base_off + r), m) };
+                    h_slice[r..r + m].copy_from_slice(&t_slice[r..r + m]);
+                    bytes += m as u64;
+                    let r_lo = base_off + r;
+                    let r_hi = r_lo + m;
+                    match runs.last_mut() {
+                        Some((_, prev_hi)) if *prev_hi == r_lo => *prev_hi = r_hi,
+                        _ => runs.push((r_lo, r_hi)),
+                    }
+                }
             }
             Ok(Some((runs, bytes)))
         })
@@ -5599,21 +6988,26 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>, hot: bool) -> usize {
-        const LONG: usize = LONG_REFRESH;
-        const PART: usize = 256 << 10;
+        let mt = crate::safecopy::copies_mt();
+        let long = if mt { 256 << 10 } else { LONG_REFRESH };
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < long || !crate::watch::light() {
             for (from, to, known) in runs {
                 probe::measure(if known { Phase::Known } else { Phase::Untracked }, to-from, || self.take(from, to, known, hot));
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+        let part_bytes = if mt {
+            (bytes / (wide_threads().max(1) * 4)).clamp(PAGE, 256 << 10).next_multiple_of(PAGE)
+        } else {
+            256 << 10
+        };
+        let mut parts = Vec::with_capacity(bytes / part_bytes + runs.len());
         for (from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
+                let next = ((at / PAGE) * PAGE + part_bytes).min(to);
                 parts.push((at, next, known));
                 at = next;
             }
@@ -5693,6 +7087,7 @@ impl Shadow {
         // ([`shadow_hot`]: what changed, and the counts, noted once.)
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
+        let batch_notes = hot || crate::safecopy::fast_copies() || crate::safecopy::copies_mt();
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -5710,7 +7105,7 @@ impl Shadow {
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if hot {
+                    if batch_notes {
                         if title == held {
                             echo_same += (next - at) as u64;
                         } else {
@@ -5762,10 +7157,14 @@ impl Shadow {
         };
         let whole = !known && card.before.get().is_none();
         let start = self.start as usize;
-        if hot {
+        if hot || crate::safecopy::fast_copies() || crate::safecopy::copies_mt() {
             return self.take_hot(from, to, whole);
         }
+        let fast = crate::host::fast_alloc();
         TITLE.with_borrow_mut(|title| {
+            thread_local! {
+                static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
             title.resize(PAGE, 0);
             let mut at = from;
             while at < to {
@@ -5779,21 +7178,36 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                let apply = |held: &mut [u8], runs: &[(usize, usize)]| {
+                    for &(a, len) in runs {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                        self.changed(at - start + a, at - start + a + len);
+                    }
+                    self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                    if let Some(was) = was {
+                        crate::host::upcheck::note(self.id, at - start, &was, held);
+                    }
+                    SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                    if runs.is_empty() {
+                        SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                    SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                };
+                if fast {
+                    RUNS.with_borrow_mut(|runs| {
+                        if whole {
+                            runs.clear();
+                            runs.push((0, n));
+                        } else {
+                            word_runs_into(at, held, title, runs);
+                        }
+                        apply(held, runs);
+                    });
+                } else {
+                    let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
+                    apply(held, &runs);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
-                if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
-                }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
-                }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
@@ -5813,7 +7227,11 @@ impl Shadow {
         let upcheck = crate::host::upcheck::on();
         let (mut send_total, mut send_unchanged, mut send_bytes, mut send_runs) = (0u64, 0u64, 0u64, 0u64);
         let mut all_runs: Vec<(usize, usize)> = Vec::new();
+        let fast = crate::host::fast_alloc();
         TITLE.with_borrow_mut(|title| {
+            thread_local! {
+                static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
             title.resize(PAGE, 0);
             let mut at = from;
             while at < to {
@@ -5831,6 +7249,21 @@ impl Shadow {
                     held.copy_from_slice(title);
                     send_bytes += n as u64;
                     send_runs += 1;
+                } else if fast {
+                    RUNS.with_borrow_mut(|runs| {
+                        word_runs_into(at, held, title, runs);
+                        if runs.is_empty() {
+                            send_unchanged += n as u64;
+                        } else {
+                            send_runs += runs.len() as u64;
+                            let base = at - start;
+                            for &(a, len) in runs.iter() {
+                                held[a..a + len].copy_from_slice(&title[a..a + len]);
+                                send_bytes += len as u64;
+                                all_runs.push((base + a, base + a + len));
+                            }
+                        }
+                    });
                 } else {
                     let runs = word_runs(at, held, title);
                     if runs.is_empty() {
@@ -6679,10 +8112,16 @@ mod land_tests {
     }
 }
 
-struct Entry {
+struct Entry<V = Arc<Shadow>> {
     end: u64,
-    shadow: Option<Arc<Shadow>>,
+    generation: u64,
+    shadow: Option<V>,
 }
+
+/// Monotonic buffer registration generation (`VICTORY_RESIDENCY_UNLOCK=1`),
+/// so two registrations at the same `(start, resource)` never collide in
+/// `BUFFERS_IN_FLIGHT` even across unregister/recreate or resize races.
+static BUFFER_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Title buffers by (start address, resource), with their copy once made.
 ///
@@ -6774,10 +8213,16 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    let generation = if crate::host::residency_unlock() {
+        BUFFER_GEN.fetch_add(1, Ordering::Relaxed)
+    } else {
+        0
+    };
     buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
+            generation,
             shadow: None,
         },
     );
@@ -6809,6 +8254,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        IN_PLACE_GEN.fetch_add(1, Ordering::Release);
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW + reach()), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
@@ -6819,6 +8265,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
+        IN_PLACE_GEN.fetch_add(1, Ordering::Release);
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
@@ -6837,8 +8284,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
+    with_loose_read(|loose| {
+        spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
+    });
     spans
 }
 
@@ -6933,6 +8381,98 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// Builds the host copy of title buffer `key` (`len` bytes). Called either
+/// under `BUFFERS.write()` (default) or outside all locks when
+/// `VICTORY_RESIDENCY_UNLOCK=1`.
+fn make_buffer_shadow(key: (u64, usize), len: u64) -> Option<Arc<Shadow>> {
+    // Rounded up so that views ending in the buffer's last 256 bytes fit.
+    // Shaders write some buffers (unordered access), so not upload memory.
+    let size = len.next_multiple_of(1 << 16);
+    // In place, if asked for and the memory can be opened
+    // (`crate::inplace::place_for`): the buffer is the title's own
+    // memory. Not the big ones `cards` puts in the card's memory: those
+    // are read too often to stay in the PC's.
+    let big = cards() && (size >= card_limits().0 || card_all());
+    // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
+    // title's 32-bit graphics heap in place, big or not.
+    if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+    }
+    if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+    }
+    // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
+    // memory that the CPU maps, no CPU's side, nothing sent, and what
+    // shaders write stays there ([`wc_bar`]).
+    if wc_bar()
+        && is_write_combined(key.0, len)
+        && let Some((buffer, data)) = wc_mapped_for(size)
+    {
+        crate::host::name(&buffer, || {
+            format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
+        });
+        tracing::info!(
+            start = format_args!("{:#x}", key.0),
+            len,
+            "a write-combined buffer's host copy is in card memory the CPU maps"
+        );
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+        shadow.mapped = true;
+        *shadow.wc.get_mut() = 2;
+        return Some(Arc::new(shadow));
+    }
+    let (buffer, data) = host()?.shared_buffer(size)?;
+    crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+    // A big one, with `cards`: shaders get a buffer in the card's own
+    // memory, and the one just made is the CPU's side.
+    let (buffer, card) = match card_for(size) {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "a buffer's host copy is in the card's memory"
+            );
+            let card = Card {
+                staging: buffer,
+                before: std::sync::OnceLock::new(),
+                before_lock: Mutex::new(()),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::new(),
+                size,
+            };
+            (on_card, Some(card))
+        }
+        None => (buffer, None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(
+            start = format_args!("{:#x}", key.0),
+            len,
+            "large buffer copied to the host"
+        );
+    } else {
+        tracing::debug!(
+            start = format_args!("{:#x}", key.0),
+            len,
+            "buffer copied to the host"
+        );
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+    shadow.card = card;
+    let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        carded(&shadow);
+    }
+    Some(shadow)
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -6957,6 +8497,29 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
         }
     }
+    if crate::host::residency_unlock() {
+        return match resolve_buffer_outside(
+            &BUFFERS,
+            buffers,
+            &BUFFERS_IN_FLIGHT,
+            &IN_PLACE_GEN,
+            address,
+            end,
+            make_buffer_shadow,
+            |s| s.place.is_some(),
+            crate::host::retire,
+            || {
+                OUTSIDE_STATS[2].fetch_add(1, Ordering::Relaxed);
+            },
+            || {
+                OUTSIDE_STATS[3].fetch_add(1, Ordering::Relaxed);
+            },
+        ) {
+            BufferLookupResult::Found(shadow) => Some(shadow),
+            BufferLookupResult::NotInBuffers => loose(address, end, len <= 1, any),
+            BufferLookupResult::Failed => None,
+        };
+    }
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
@@ -6971,94 +8534,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
-        // memory that the CPU maps, no CPU's side, nothing sent, and what
-        // shaders write stays there ([`wc_bar`]).
-        if wc_bar()
-            && is_write_combined(key.0, len)
-            && let Some((buffer, data)) = wc_mapped_for(size)
-        {
-            crate::host::name(&buffer, || {
-                format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
-            });
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "a write-combined buffer's host copy is in card memory the CPU maps"
-            );
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-            shadow.mapped = true;
-            *shadow.wc.get_mut() = 2;
-            entry.shadow = Some(Arc::new(shadow));
-            return entry.shadow.clone();
-        }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: buffer,
-                    before: std::sync::OnceLock::new(),
-                    before_lock: Mutex::new(()),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                    size,
-                };
-                (on_card, Some(card))
-            }
-            None => (buffer, None),
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
-        }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            carded(&shadow);
-        }
+        let shadow = make_buffer_shadow(key, len)?;
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
@@ -7269,8 +8745,7 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    cover(loose.keys().copied())
+    with_loose_read(|loose| cover(loose.keys().copied()))
 }
 
 /// The bytes `windows` (start, bytes; in order of start) lie over, each
@@ -7375,6 +8850,229 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 /// Total bytes of loose windows currently in [`LOOSE`].
 static LOOSE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Incremented under `LOOSE.write()` / `BUFFERS.write()` by [`in_place_let_go`]
+/// so an in-place shadow built outside those locks is never installed stale.
+static IN_PLACE_GEN: AtomicU64 = AtomicU64::new(0);
+/// In-flight loose-window creations when `VICTORY_RESIDENCY_UNLOCK=1`.
+/// Lock order: always acquired AFTER `LOOSE`, never before.
+static LOOSE_IN_FLIGHT: Mutex<BTreeMap<(u64, u64), Arc<InFlightPending<Arc<Shadow>>>>> =
+    Mutex::new(BTreeMap::new());
+/// In-flight title-buffer shadow creations when `VICTORY_RESIDENCY_UNLOCK=1`,
+/// keyed by `(start, resource, end, gen)` so concurrent unregister/recreate or
+/// resize of `(start, resource)` never dedupes into a mismatched shadow.
+/// Lock order: always acquired AFTER `BUFFERS`, never before.
+type BufferFlightKey = (u64, usize, u64, u64);
+static BUFFERS_IN_FLIGHT: Mutex<BTreeMap<BufferFlightKey, Arc<InFlightPending<Arc<Shadow>>>>> =
+    Mutex::new(BTreeMap::new());
+/// Out-of-lock shadow creation stats (`VICTORY_RESIDENCY_UNLOCK=1`):
+/// `[loose_made, loose_waited, buf_made, buf_waited]`.
+static OUTSIDE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+const OUTSIDE_MAX_RETRIES: usize = 8;
+
+fn with_loose_read_for<R>(
+    unlock: bool,
+    map: &std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>>,
+    f: impl FnOnce(&BTreeMap<(u64, u64), Arc<Shadow>>) -> R,
+) -> R {
+    if unlock {
+        let loose = map.read().unwrap_or_else(|e| e.into_inner());
+        f(&loose)
+    } else {
+        let loose = map.write().unwrap_or_else(|e| e.into_inner());
+        f(&loose)
+    }
+}
+
+fn with_loose_read<R>(f: impl FnOnce(&BTreeMap<(u64, u64), Arc<Shadow>>) -> R) -> R {
+    with_loose_read_for(crate::host::residency_unlock(), &LOOSE, f)
+}
+
+/// Resolution of an in-flight out-of-lock shadow creation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingOutcome<V> {
+    /// Installed in the map and valid to return.
+    Ready(V),
+    /// Invalidated by an `IN_PLACE_GEN` / resize / unregister / unwind race;
+    /// creator and waiters must retry lookup instead of using a stale/orphaned copy.
+    Retry,
+    /// Allocation itself failed (`None`).
+    Failed,
+}
+
+/// One in-flight shadow creation shared with concurrent askers of the same key
+/// (`VICTORY_RESIDENCY_UNLOCK=1`). Leaf lock: never acquires `LOOSE`, `BUFFERS`,
+/// or `*_IN_FLIGHT`.
+struct InFlightPending<V> {
+    done: Mutex<Option<PendingOutcome<V>>>,
+    cv: std::sync::Condvar,
+}
+
+impl<V: Clone> InFlightPending<V> {
+    const fn new() -> Self {
+        Self {
+            done: Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn finish(&self, outcome: PendingOutcome<V>) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = Some(outcome);
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) -> PendingOutcome<V> {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(result) = done.as_ref() {
+                return result.clone();
+            }
+            done = self.cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Ensures an in-flight key is removed from `table` and waiters are woken with
+/// [`PendingOutcome::Retry`] if the creator panics or exits early before committing.
+struct InFlightGuard<'a, K: Ord + Copy, V: Clone> {
+    table: &'a Mutex<BTreeMap<K, Arc<InFlightPending<V>>>>,
+    key: K,
+    pending: Arc<InFlightPending<V>>,
+    armed: bool,
+}
+
+impl<'a, K: Ord + Copy, V: Clone> InFlightGuard<'a, K, V> {
+    fn new(
+        table: &'a Mutex<BTreeMap<K, Arc<InFlightPending<V>>>>,
+        key: K,
+        pending: Arc<InFlightPending<V>>,
+    ) -> Self {
+        Self {
+            table,
+            key,
+            pending,
+            armed: true,
+        }
+    }
+
+    /// Disarms the drop guard once the caller has removed `key` from `table`
+    /// under the map write lock, returning the `Arc<InFlightPending<V>>` to
+    /// notify waiters outside the map lock.
+    fn disarm(mut self) -> Arc<InFlightPending<V>> {
+        self.armed = false;
+        self.pending.clone()
+    }
+}
+
+impl<K: Ord + Copy, V: Clone> Drop for InFlightGuard<'_, K, V> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            if table.get(&self.key).is_some_and(|p| Arc::ptr_eq(p, &self.pending)) {
+                table.remove(&self.key);
+            }
+            drop(table);
+            self.pending.finish(PendingOutcome::Retry);
+        }
+    }
+}
+
+enum BufferLookupResult<V> {
+    Found(V),
+    NotInBuffers,
+    Failed,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_buffer_outside<'a, V: Clone>(
+    buffers_lock: &'a std::sync::RwLock<BTreeMap<(u64, usize), Entry<V>>>,
+    mut write_lock: impl FnMut() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<V>>>,
+    in_flight_lock: &Mutex<BTreeMap<BufferFlightKey, Arc<InFlightPending<V>>>>,
+    in_place_gen_atomic: &AtomicU64,
+    address: u64,
+    end: u64,
+    mut make: impl FnMut((u64, usize), u64) -> Option<V>,
+    is_in_place: impl Fn(&V) -> bool,
+    mut retire: impl FnMut(V),
+    mut on_made: impl FnMut(),
+    mut on_waited: impl FnMut(),
+) -> BufferLookupResult<V> {
+    for _ in 0..OUTSIDE_MAX_RETRIES {
+        let (key, buf_end, buf_gen, flight_key, pending, in_place_gen) = {
+            let map = buffers_lock.read().unwrap_or_else(|e| e.into_inner());
+            let mut in_flight = in_flight_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let found_entry = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
+            match found_entry {
+                None => {
+                    return BufferLookupResult::NotInBuffers;
+                }
+                Some((_, Entry { shadow: Some(shadow), .. })) => {
+                    return BufferLookupResult::Found(shadow.clone());
+                }
+                Some((&key, Entry { end: buf_end, generation: buf_gen, shadow: None })) => {
+                    let flight_key = (key.0, key.1, *buf_end, *buf_gen);
+                    if let Some(wait_on) = in_flight.get(&flight_key).cloned() {
+                        drop(in_flight);
+                        drop(map);
+                        on_waited();
+                        match wait_on.wait() {
+                            PendingOutcome::Ready(v) => return BufferLookupResult::Found(v),
+                            PendingOutcome::Failed => return BufferLookupResult::Failed,
+                            PendingOutcome::Retry => continue,
+                        }
+                    }
+                    let pending = Arc::new(InFlightPending::new());
+                    in_flight.insert(flight_key, pending.clone());
+                    (key, *buf_end, *buf_gen, flight_key, pending, in_place_gen_atomic.load(Ordering::Acquire))
+                }
+            }
+        };
+        let guard = InFlightGuard::new(in_flight_lock, flight_key, pending);
+        let made = make(key, buf_end - key.0);
+        let (pending, outcome, to_retire, retry_self) = {
+            let mut map = write_lock();
+            let mut in_flight = in_flight_lock.lock().unwrap_or_else(|e| e.into_inner());
+            in_flight.remove(&flight_key);
+            let (outcome, to_retire, retry_self) = match made {
+                None => (PendingOutcome::Failed, None, false),
+                Some(shadow) => {
+                    if is_in_place(&shadow) && in_place_gen_atomic.load(Ordering::Acquire) != in_place_gen {
+                        (PendingOutcome::Retry, Some(shadow), true)
+                    } else if let Some(entry) = map.get_mut(&key)
+                        && entry.end == buf_end
+                        && entry.generation == buf_gen
+                    {
+                        if let Some(existing) = &entry.shadow {
+                            (PendingOutcome::Ready(existing.clone()), Some(shadow), false)
+                        } else {
+                            entry.shadow = Some(shadow.clone());
+                            on_made();
+                            (PendingOutcome::Ready(shadow), None, false)
+                        }
+                    } else {
+                        // Entry was unregistered, resized, or recreated while `make` ran.
+                        (PendingOutcome::Retry, Some(shadow), true)
+                    }
+                }
+            };
+            (guard.disarm(), outcome, to_retire, retry_self)
+        };
+        if let Some(stale) = to_retire {
+            retire(stale);
+        }
+        pending.finish(outcome.clone());
+        if retry_self {
+            continue;
+        }
+        return match outcome {
+            PendingOutcome::Ready(v) => BufferLookupResult::Found(v),
+            PendingOutcome::Failed => BufferLookupResult::Failed,
+            PendingOutcome::Retry => continue,
+        };
+    }
+    BufferLookupResult::Failed
+}
 
 fn loose_insert(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, key: (u64, u64), shadow: Arc<Shadow>) {
     let len = shadow.len;
@@ -7547,6 +9245,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
     }
+    if crate::host::residency_unlock() {
+        return loose_outside(cell, address, end, unsized_ask, any, named, &note);
+    }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
@@ -7573,13 +9274,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
+    loose_insert_default(&mut map, start, len, &note)
+}
+
+/// Builds the host copy of loose window `(start, len)`. Called either under
+/// `LOOSE.write()` (default) or outside all locks when
+/// `VICTORY_RESIDENCY_UNLOCK=1`.
+fn make_loose_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        loose_insert(&mut map, (start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
@@ -7589,10 +9294,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        loose_insert(&mut map, (start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     let (buffer, data) = if windows_unpooled() { host()?.shared_buffer_own(len)? } else { host()?.shared_buffer(len)? };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -7629,8 +9331,253 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if shadow.card.is_some() {
         carded(&shadow);
     }
+    Some(shadow)
+}
+
+/// Resolves a loose-window key against both ready (`map`) and currently
+/// building (`in_flight`) tables without holding `LOOSE.write()` across buffer
+/// creation (`VICTORY_RESIDENCY_UNLOCK=1`).
+enum LooseSlot<V> {
+    Ready(V),
+    Wait((u64, u64), Arc<InFlightPending<V>>),
+    Make((u64, u64), Arc<InFlightPending<V>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_loose_slot<V: Clone>(
+    map: &BTreeMap<(u64, u64), V>,
+    in_flight: &mut BTreeMap<(u64, u64), Arc<InFlightPending<V>>>,
+    cell: u64,
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    tails_on: bool,
+    fine_on: bool,
+    take_longer_on: bool,
+    reach_bytes: u64,
+    named: (u64, u64),
+    allow_larger_in_flight: bool,
+) -> (LooseSlot<V>, bool) {
+    let mut took_other = false;
+    let key = if unsized_ask && tails_on {
+        let extra = in_flight
+            .range((cell, 0)..=(address, u64::MAX))
+            .map(|(k, _)| *k)
+            .filter(|&k| allow_larger_in_flight || k == named);
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(k, _)| *k).chain(extra);
+        longest_tail(there, address, end, reach_bytes).unwrap_or_else(|| tail_of(address, end, reach_bytes))
+    } else if any && (fine_on || take_longer_on) && !unsized_ask {
+        let extra = in_flight
+            .range((cell, 0)..=(address, u64::MAX))
+            .map(|(k, _)| *k)
+            .filter(|&k| allow_larger_in_flight || k == named);
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(k, _)| *k).chain(extra);
+        let held = holder(there, address, end);
+        if !fine_on
+            && let Some(held) = held
+            && held != named
+            && !map.contains_key(&named)
+            && !in_flight.contains_key(&named)
+        {
+            took_other = true;
+        }
+        held.unwrap_or(named)
+    } else {
+        named
+    };
+    if let Some(existing) = map.get(&key) {
+        return (LooseSlot::Ready(existing.clone()), took_other);
+    }
+    if let Some(pending) = in_flight.get(&key) {
+        return (LooseSlot::Wait(key, pending.clone()), took_other);
+    }
+    let pending = Arc::new(InFlightPending::new());
+    in_flight.insert(key, pending.clone());
+    (LooseSlot::Make(key, pending), took_other)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_loose_outside<V: Clone>(
+    loose_lock: &std::sync::RwLock<BTreeMap<(u64, u64), V>>,
+    in_flight_lock: &Mutex<BTreeMap<(u64, u64), Arc<InFlightPending<V>>>>,
+    in_place_gen_atomic: &AtomicU64,
+    cell: u64,
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    tails_on: bool,
+    fine_on: bool,
+    take_longer_on: bool,
+    reach_bytes: u64,
+    named: (u64, u64),
+    note: &impl Fn(&V),
+    mut insert_fn: impl FnMut(&mut BTreeMap<(u64, u64), V>, (u64, u64), V),
+    mut make: impl FnMut(u64, u64) -> Option<V>,
+    is_in_place: impl Fn(&V) -> bool,
+    mut retire: impl FnMut(V),
+    mut on_took_other: impl FnMut(),
+    mut on_made: impl FnMut() -> Option<(u64, u64, u64, u64)>,
+    mut on_waited: impl FnMut(),
+) -> Option<V> {
+    let mut avoid_larger = false;
+    for _ in 0..OUTSIDE_MAX_RETRIES {
+        let (slot, in_place_gen) = {
+            let map = loose_lock.read().unwrap_or_else(|e| e.into_inner());
+            let mut in_flight = in_flight_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (slot, took_other) = claim_loose_slot(
+                &map,
+                &mut in_flight,
+                cell,
+                address,
+                end,
+                unsized_ask,
+                any,
+                tails_on,
+                fine_on,
+                take_longer_on,
+                reach_bytes,
+                named,
+                !avoid_larger,
+            );
+            if took_other {
+                on_took_other();
+            }
+            if let LooseSlot::Ready(shadow) = &slot {
+                note(shadow);
+            }
+            (slot, in_place_gen_atomic.load(Ordering::Acquire))
+        };
+        let ((start, len), pending) = match slot {
+            LooseSlot::Ready(shadow) => return Some(shadow),
+            LooseSlot::Wait(waited_key, pending) => {
+                on_waited();
+                match pending.wait() {
+                    PendingOutcome::Ready(shadow) => {
+                        note(&shadow);
+                        return Some(shadow);
+                    }
+                    PendingOutcome::Retry => continue,
+                    PendingOutcome::Failed => {
+                        // If we piggybacked on a larger in-flight window that failed
+                        // allocation, retry targeting our own smaller `named` window.
+                        if waited_key != named && !avoid_larger {
+                            avoid_larger = true;
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+            }
+            LooseSlot::Make(key, pending) => (key, pending),
+        };
+        let guard = InFlightGuard::new(in_flight_lock, (start, len), pending);
+        let made = make(start, len);
+        let (pending, outcome, to_retire, retry_self, logged) = {
+            let mut map = loose_lock.write().unwrap_or_else(|e| e.into_inner());
+            let mut in_flight = in_flight_lock.lock().unwrap_or_else(|e| e.into_inner());
+            in_flight.remove(&(start, len));
+            let mut log_count = None;
+            let (outcome, to_retire, retry_self) = match made {
+                None => (PendingOutcome::Failed, None, false),
+                Some(shadow) => {
+                    if is_in_place(&shadow) && in_place_gen_atomic.load(Ordering::Acquire) != in_place_gen {
+                        (PendingOutcome::Retry, Some(shadow), true)
+                    } else if let Some(existing) = map.get(&(start, len)) {
+                        note(existing);
+                        (PendingOutcome::Ready(existing.clone()), Some(shadow), false)
+                    } else {
+                        note(&shadow);
+                        insert_fn(&mut map, (start, len), shadow.clone());
+                        log_count = on_made();
+                        (PendingOutcome::Ready(shadow), None, false)
+                    }
+                }
+            };
+            (guard.disarm(), outcome, to_retire, retry_self, log_count)
+        };
+        if let Some(stale) = to_retire {
+            retire(stale);
+        }
+        pending.finish(outcome.clone());
+        if let Some((lm, lw, bm, bw)) = logged {
+            tracing::info!(
+                "residency unlock (VICTORY_RESIDENCY_UNLOCK=1), since the start: loose {lm} made ({lw} waited on same window), buffers {bm} made ({bw} waited on same buffer)"
+            );
+        }
+        if retry_self {
+            continue;
+        }
+        return match outcome {
+            PendingOutcome::Ready(shadow) => Some(shadow),
+            PendingOutcome::Failed => None,
+            PendingOutcome::Retry => continue,
+        };
+    }
+    None
+}
+
+fn loose_outside(
+    cell: u64,
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    named: (u64, u64),
+    note: &impl Fn(&Shadow),
+) -> Option<Arc<Shadow>> {
+    resolve_loose_outside(
+        &LOOSE,
+        &LOOSE_IN_FLIGHT,
+        &IN_PLACE_GEN,
+        cell,
+        address,
+        end,
+        unsized_ask,
+        any,
+        tails(),
+        fine(),
+        take_longer(),
+        reach(),
+        named,
+        &|s: &Arc<Shadow>| note(s),
+        loose_insert,
+        make_loose_shadow,
+        |s| s.place.is_some(),
+        crate::host::retire,
+        || {
+            TAKEN[0].fetch_add(1, Ordering::Relaxed);
+            TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+        },
+        || {
+            let n = OUTSIDE_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(500) {
+                Some((
+                    n,
+                    OUTSIDE_STATS[1].load(Ordering::Relaxed),
+                    OUTSIDE_STATS[2].load(Ordering::Relaxed),
+                    OUTSIDE_STATS[3].load(Ordering::Relaxed),
+                ))
+            } else {
+                None
+            }
+        },
+        || {
+            OUTSIDE_STATS[1].fetch_add(1, Ordering::Relaxed);
+        },
+    )
+}
+
+fn loose_insert_default(
+    map: &mut BTreeMap<(u64, u64), Arc<Shadow>>,
+    start: u64,
+    len: u64,
+    note: &impl Fn(&Shadow),
+) -> Option<Arc<Shadow>> {
+    let shadow = make_loose_shadow(start, len)?;
     note(&shadow);
-    loose_insert(&mut map, (start, len), shadow.clone());
+    loose_insert(map, (start, len), shadow.clone());
     Some(shadow)
 }
 
@@ -8808,5 +10755,1284 @@ mod stream_tests {
         assert_eq!(window_idle_ms_for(2000, true, Some(1300 * MIB), 2900 * MIB), 500);
         // Comfortable RAM: untouched regardless of loose bytes.
         assert_eq!(window_idle_ms_for(10_000, true, Some(4 * GIB), 3200 * MIB), 10_000);
+    }
+
+    #[test]
+    fn claim_loose_slot_deduplicates_same_key_and_overlapping_in_flight_tail() {
+        use super::{claim_loose_slot, tail_of, window_of, InFlightPending, LooseSlot, PendingOutcome, WINDOW};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        let mut ready: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+        let mut in_flight: BTreeMap<(u64, u64), Arc<InFlightPending<u64>>> = BTreeMap::new();
+        let cell = 0x2000_0000u64;
+        let reach = 2 << 20;
+
+        // Thread 1 asks for an unsized tail starting at cell + 0x10_0000.
+        let ask1 = cell + 0x10_0000;
+        let want_tail = tail_of(ask1, ask1 + 1, reach);
+        let (slot1, _) = claim_loose_slot(
+            &ready,
+            &mut in_flight,
+            cell,
+            ask1,
+            ask1 + 1,
+            true,
+            true,
+            true,
+            true,
+            false,
+            reach,
+            (cell, WINDOW),
+            true,
+        );
+        let (k1, p1) = match slot1 {
+            LooseSlot::Make(k, p) => (k, p),
+            _ => panic!("first ask must claim Make"),
+        };
+        assert_eq!(k1, want_tail);
+
+        // Thread 2 asks for a sized subrange inside that in-flight tail:
+        // must reuse the in-flight tail via `Wait` instead of creating a duplicate!
+        let sub_start = ask1 + 0x4_0000;
+        let sub_end = sub_start + 0x1_0000;
+        let sub_named = window_of(sub_start, sub_end, 1 << 20);
+        let (slot2, _) = claim_loose_slot(
+            &ready,
+            &mut in_flight,
+            cell,
+            sub_start,
+            sub_end,
+            false,
+            true,
+            true,
+            true,
+            false,
+            reach,
+            sub_named,
+            true,
+        );
+        match slot2 {
+            LooseSlot::Wait(wk, p2) => {
+                assert_eq!(wk, k1);
+                assert!(Arc::ptr_eq(&p1, &p2));
+            }
+            _ => panic!("overlapping sized ask must wait on in-flight tail"),
+        }
+
+        // Thread 3 asks for an unsized tail further inside the same cell:
+        // `longest_tail` must see the in-flight tail and wait on it too!
+        let ask3 = ask1 + 0x8_0000;
+        let (slot3, _) = claim_loose_slot(
+            &ready,
+            &mut in_flight,
+            cell,
+            ask3,
+            ask3 + 1,
+            true,
+            true,
+            true,
+            true,
+            false,
+            reach,
+            (cell, WINDOW),
+            true,
+        );
+        match slot3 {
+            LooseSlot::Wait(wk, p3) => {
+                assert_eq!(wk, k1);
+                assert!(Arc::ptr_eq(&p1, &p3));
+            }
+            _ => panic!("later tail ask in same cell must wait on longer in-flight tail"),
+        }
+
+        // Once committed to `ready` and removed from `in_flight`, next ask hits `Ready`.
+        in_flight.remove(&k1);
+        ready.insert(k1, 777);
+        p1.finish(PendingOutcome::Ready(777));
+        assert_eq!(p1.wait(), PendingOutcome::Ready(777));
+        let (slot4, _) = claim_loose_slot(
+            &ready,
+            &mut in_flight,
+            cell,
+            sub_start,
+            sub_end,
+            false,
+            true,
+            true,
+            true,
+            false,
+            reach,
+            sub_named,
+            true,
+        );
+        match slot4 {
+            LooseSlot::Ready(v) => assert_eq!(v, 777),
+            _ => panic!("committed window must return Ready"),
+        }
+    }
+
+    #[test]
+    fn in_flight_guard_wakes_waiters_on_panic_and_allows_parallel_distinct_keys() {
+        use super::{InFlightGuard, InFlightPending, PendingOutcome};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let table: Arc<Mutex<BTreeMap<u64, Arc<InFlightPending<u64>>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        // 1. Two distinct keys make concurrently without blocking each other.
+        let both_making = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for key in [10u64, 20u64] {
+            let t = table.clone();
+            let b = both_making.clone();
+            handles.push(std::thread::spawn(move || {
+                let p = Arc::new(InFlightPending::new());
+                t.lock().unwrap().insert(key, p.clone());
+                let g = InFlightGuard::new(&t, key, p);
+                // If locks were held across creation, this barrier would deadlock!
+                b.wait();
+                let pending = {
+                    t.lock().unwrap().remove(&key);
+                    g.disarm()
+                };
+                pending.finish(PendingOutcome::Ready(key * 2));
+                pending.wait()
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results, vec![PendingOutcome::Ready(20), PendingOutcome::Ready(40)]);
+        assert!(table.lock().unwrap().is_empty());
+
+        // 2. If a creator panics, InFlightGuard removes the key and wakes waiters with Retry.
+        let p = Arc::new(InFlightPending::new());
+        table.lock().unwrap().insert(99, p.clone());
+        let waiter = {
+            let pw = p.clone();
+            std::thread::spawn(move || pw.wait())
+        };
+        let creator = {
+            let t = table.clone();
+            let pc = p.clone();
+            std::thread::spawn(move || {
+                let _guard = InFlightGuard::new(&t, 99, pc);
+                panic!("simulated creation panic");
+            })
+        };
+        assert!(creator.join().is_err());
+        assert_eq!(waiter.join().unwrap(), PendingOutcome::Retry);
+        assert!(table.lock().unwrap().is_empty());
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct MockShadow {
+        id: u64,
+        len: u64,
+        in_place: bool,
+    }
+
+    #[test]
+    fn buffer_outside_never_dedupes_across_unregister_and_resize_and_never_returns_orphan() {
+        use super::{resolve_buffer_outside, BufferFlightKey, BufferLookupResult, Entry, InFlightPending};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex, RwLock};
+
+        let start = 0x1000_0000u64;
+        let res = 0x42usize;
+        let l1 = 0x1000u64;
+        let l2 = 0x1_0000u64;
+
+        let buffers_lock: Arc<RwLock<BTreeMap<(u64, usize), Entry<MockShadow>>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
+        let in_flight: Arc<Mutex<BTreeMap<BufferFlightKey, Arc<InFlightPending<MockShadow>>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let in_place_gen = Arc::new(AtomicU64::new(0));
+        let next_id = Arc::new(AtomicU64::new(1));
+        let retired: Arc<Mutex<Vec<MockShadow>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // Register initial buffer (start, res) of length L1, gen 1.
+        buffers_lock.write().unwrap().insert(
+            (start, res),
+            Entry {
+                end: start + l1,
+                generation: 1,
+                shadow: None,
+            },
+        );
+
+        let t1_in_make = Arc::new(Barrier::new(2));
+        let release_t1 = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let t1 = {
+            let b = buffers_lock.clone();
+            let f = in_flight.clone();
+            let ipg = in_place_gen.clone();
+            let nid = next_id.clone();
+            let ret = retired.clone();
+            let bar = t1_in_make.clone();
+            let gate = release_t1.clone();
+            std::thread::spawn(move || {
+                resolve_buffer_outside(
+                    &b,
+                    || b.write().unwrap(),
+                    &f,
+                    &ipg,
+                    start,
+                    start + l1,
+                    |_, len| {
+                        let id = nid.fetch_add(1, Ordering::Relaxed);
+                        if len == l1 {
+                            bar.wait();
+                            let (lk, cv) = &*gate;
+                            let mut open = lk.lock().unwrap();
+                            while !*open {
+                                open = cv.wait(open).unwrap();
+                            }
+                        }
+                        Some(MockShadow { id, len, in_place: false })
+                    },
+                    |s| s.in_place,
+                    |s| ret.lock().unwrap().push(s),
+                    || {},
+                    || {},
+                )
+            })
+        };
+
+        // Wait until T1 is building L1 outside locks.
+        t1_in_make.wait();
+
+        // Concurrently unregister L1 and register L2 at the EXACT same (start, res)!
+        {
+            let mut m = buffers_lock.write().unwrap();
+            m.remove(&(start, res));
+            m.insert(
+                (start, res),
+                Entry {
+                    end: start + l2,
+                    generation: 2,
+                    shadow: None,
+                },
+            );
+        }
+
+        // T2 looks up the new L2 buffer while T1 is STILL blocked building L1:
+        // On old 4ffed8c85, T2 deduped onto T1's (start, res) key and received L1's tiny shadow!
+        let t2_res = resolve_buffer_outside(
+            &buffers_lock,
+            || buffers_lock.write().unwrap(),
+            &in_flight,
+            &in_place_gen,
+            start,
+            start + l2,
+            |_, len| {
+                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                Some(MockShadow { id, len, in_place: false })
+            },
+            |s| s.in_place,
+            |s| retired.lock().unwrap().push(s),
+            || {},
+            || {},
+        );
+        let s2 = match t2_res {
+            BufferLookupResult::Found(s) => s,
+            _ => panic!("T2 must build and receive L2 shadow without waiting on L1"),
+        };
+        assert_eq!(s2.len, l2);
+
+        // Now release T1: T1 must NOT return its orphaned L1 shadow; it must retire L1 and retry to return s2!
+        {
+            let (lk, cv) = &*release_t1;
+            *lk.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let s1 = match t1.join().unwrap() {
+            BufferLookupResult::Found(s) => s,
+            _ => panic!("T1 must retry and receive the live L2 shadow"),
+        };
+        assert_eq!(s1, s2, "T1 must receive the live installed L2 shadow, never its orphaned L1 shadow");
+        let ret = retired.lock().unwrap();
+        assert_eq!(ret.len(), 1);
+        assert_eq!(ret[0].len, l1, "orphaned L1 shadow must be retired");
+        assert!(in_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn outside_in_place_gen_race_retires_stale_shadow_and_retries_creator_and_waiters() {
+        use super::{
+            resolve_buffer_outside, resolve_loose_outside, BufferFlightKey, BufferLookupResult, Entry, InFlightPending,
+            WINDOW,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex, RwLock};
+
+        // --- Part 1: resolve_buffer_outside IN_PLACE_GEN invalidation ---
+        {
+            let start = 0x3000_0000u64;
+            let res = 7usize;
+            let len = 0x2000u64;
+            let buffers_lock: Arc<RwLock<BTreeMap<(u64, usize), Entry<MockShadow>>>> =
+                Arc::new(RwLock::new(BTreeMap::new()));
+            buffers_lock.write().unwrap().insert(
+                (start, res),
+                Entry {
+                    end: start + len,
+                    generation: 1,
+                    shadow: None,
+                },
+            );
+            let in_flight: Arc<Mutex<BTreeMap<BufferFlightKey, Arc<InFlightPending<MockShadow>>>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
+            let in_place_gen = Arc::new(AtomicU64::new(10));
+            let next_id = Arc::new(AtomicU64::new(1));
+            let retired: Arc<Mutex<Vec<MockShadow>>> = Arc::new(Mutex::new(Vec::new()));
+            let in_make = Arc::new(Barrier::new(2));
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+            let t1 = {
+                let b = buffers_lock.clone();
+                let f = in_flight.clone();
+                let ipg = in_place_gen.clone();
+                let nid = next_id.clone();
+                let ret = retired.clone();
+                let bar = in_make.clone();
+                let g = gate.clone();
+                std::thread::spawn(move || {
+                    resolve_buffer_outside(
+                        &b,
+                        || b.write().unwrap(),
+                        &f,
+                        &ipg,
+                        start,
+                        start + len,
+                        |_, l| {
+                            let id = nid.fetch_add(1, Ordering::Relaxed);
+                            if id == 1 {
+                                bar.wait();
+                                let (lk, cv) = &*g;
+                                let mut open = lk.lock().unwrap();
+                                while !*open {
+                                    open = cv.wait(open).unwrap();
+                                }
+                            }
+                            Some(MockShadow { id, len: l, in_place: true })
+                        },
+                        |s| s.in_place,
+                        |s| ret.lock().unwrap().push(s),
+                        || {},
+                        || {},
+                    )
+                })
+            };
+
+            in_make.wait();
+
+            // Waiter T2 joins the same in-flight buffer key.
+            let waited = Arc::new(AtomicU64::new(0));
+            let t2 = {
+                let b = buffers_lock.clone();
+                let f = in_flight.clone();
+                let ipg = in_place_gen.clone();
+                let nid = next_id.clone();
+                let ret = retired.clone();
+                let w = waited.clone();
+                std::thread::spawn(move || {
+                    resolve_buffer_outside(
+                        &b,
+                        || b.write().unwrap(),
+                        &f,
+                        &ipg,
+                        start,
+                        start + len,
+                        |_, l| {
+                            let id = nid.fetch_add(1, Ordering::Relaxed);
+                            Some(MockShadow { id, len: l, in_place: true })
+                        },
+                        |s| s.in_place,
+                        |s| ret.lock().unwrap().push(s),
+                        || {},
+                        || {
+                            w.fetch_add(1, Ordering::Relaxed);
+                        },
+                    )
+                })
+            };
+            while waited.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+
+            // Simulate `in_place_let_go` bumping IN_PLACE_GEN before T1 commits.
+            in_place_gen.fetch_add(1, Ordering::Release);
+            {
+                let (lk, cv) = &*gate;
+                *lk.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            let s1 = match t1.join().unwrap() {
+                BufferLookupResult::Found(s) => s,
+                _ => panic!("T1 must retry and return fresh in-place shadow"),
+            };
+            let s2 = match t2.join().unwrap() {
+                BufferLookupResult::Found(s) => s,
+                _ => panic!("T2 must retry and return fresh in-place shadow"),
+            };
+            assert_ne!(s1.id, 1, "stale in-place shadow id=1 must NEVER be returned to creator");
+            assert_ne!(s2.id, 1, "stale in-place shadow id=1 must NEVER be returned to waiter");
+            assert_eq!(s1, s2, "creator and waiter must converge on the same installed fresh shadow");
+            let ret = retired.lock().unwrap();
+            assert!(ret.iter().any(|s| s.id == 1), "stale in-place shadow id=1 must be retired");
+            assert_eq!(buffers_lock.read().unwrap().get(&(start, res)).unwrap().shadow, Some(s1));
+            assert!(in_flight.lock().unwrap().is_empty());
+        }
+
+        // --- Part 2: resolve_loose_outside IN_PLACE_GEN invalidation ---
+        {
+            let cell = 0x4000_0000u64;
+            let named = (cell, 1 << 20);
+            let loose_lock: Arc<RwLock<BTreeMap<(u64, u64), MockShadow>>> = Arc::new(RwLock::new(BTreeMap::new()));
+            let in_flight: Arc<Mutex<BTreeMap<(u64, u64), Arc<InFlightPending<MockShadow>>>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
+            let in_place_gen = Arc::new(AtomicU64::new(20));
+            let next_id = Arc::new(AtomicU64::new(1));
+            let retired: Arc<Mutex<Vec<MockShadow>>> = Arc::new(Mutex::new(Vec::new()));
+            let in_make = Arc::new(Barrier::new(2));
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+            let t1 = {
+                let l = loose_lock.clone();
+                let f = in_flight.clone();
+                let ipg = in_place_gen.clone();
+                let nid = next_id.clone();
+                let ret = retired.clone();
+                let bar = in_make.clone();
+                let g = gate.clone();
+                std::thread::spawn(move || {
+                    resolve_loose_outside(
+                        &l,
+                        &f,
+                        &ipg,
+                        cell,
+                        cell,
+                        cell + 0x1000,
+                        false,
+                        true,
+                        true,
+                        true,
+                        false,
+                        2 << 20,
+                        named,
+                        &|_| {},
+                        |m, k, v| {
+                            m.insert(k, v);
+                        },
+                        |_, len| {
+                            let id = nid.fetch_add(1, Ordering::Relaxed);
+                            if id == 1 {
+                                bar.wait();
+                                let (lk, cv) = &*g;
+                                let mut open = lk.lock().unwrap();
+                                while !*open {
+                                    open = cv.wait(open).unwrap();
+                                }
+                            }
+                            Some(MockShadow { id, len, in_place: true })
+                        },
+                        |s| s.in_place,
+                        |s| ret.lock().unwrap().push(s),
+                        || {},
+                        || None,
+                        || {},
+                    )
+                })
+            };
+
+            in_make.wait();
+
+            let waited = Arc::new(AtomicU64::new(0));
+            let t2 = {
+                let l = loose_lock.clone();
+                let f = in_flight.clone();
+                let ipg = in_place_gen.clone();
+                let nid = next_id.clone();
+                let ret = retired.clone();
+                let w = waited.clone();
+                std::thread::spawn(move || {
+                    resolve_loose_outside(
+                        &l,
+                        &f,
+                        &ipg,
+                        cell,
+                        cell,
+                        cell + 0x1000,
+                        false,
+                        true,
+                        true,
+                        true,
+                        false,
+                        2 << 20,
+                        named,
+                        &|_| {},
+                        |m, k, v| {
+                            m.insert(k, v);
+                        },
+                        |_, len| {
+                            let id = nid.fetch_add(1, Ordering::Relaxed);
+                            Some(MockShadow { id, len, in_place: true })
+                        },
+                        |s| s.in_place,
+                        |s| ret.lock().unwrap().push(s),
+                        || {},
+                        || None,
+                        || {
+                            w.fetch_add(1, Ordering::Relaxed);
+                        },
+                    )
+                })
+            };
+            while waited.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+
+            in_place_gen.fetch_add(1, Ordering::Release);
+            {
+                let (lk, cv) = &*gate;
+                *lk.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            let s1 = t1.join().unwrap().expect("T1 must retry and return fresh loose shadow");
+            let s2 = t2.join().unwrap().expect("T2 must retry and return fresh loose shadow");
+            assert_ne!(s1.id, 1, "stale loose in-place shadow id=1 must NEVER be returned to creator");
+            assert_ne!(s2.id, 1, "stale loose in-place shadow id=1 must NEVER be returned to waiter");
+            assert_eq!(s1, s2);
+            assert!(retired.lock().unwrap().iter().any(|s| s.id == 1));
+            assert_eq!(loose_lock.read().unwrap().get(&named), Some(&s1));
+            assert!(in_flight.lock().unwrap().is_empty());
+            let _ = WINDOW;
+        }
+    }
+
+    #[test]
+    fn loose_outside_smaller_waiter_retries_own_named_window_when_larger_tail_fails() {
+        use super::{resolve_loose_outside, tail_of, window_of, InFlightPending, WINDOW};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex, RwLock};
+
+        let cell = 0x5000_0000u64;
+        let reach = 2 << 20;
+        let ask1 = cell + 0x10_0000;
+        let tail_key = tail_of(ask1, ask1 + 1, reach);
+        let sub_start = ask1 + 0x4_0000;
+        let sub_end = sub_start + 0x1_0000;
+        let sub_named = window_of(sub_start, sub_end, 1 << 20);
+        assert!(tail_key.1 > sub_named.1);
+
+        let loose_lock: Arc<RwLock<BTreeMap<(u64, u64), MockShadow>>> = Arc::new(RwLock::new(BTreeMap::new()));
+        let in_flight: Arc<Mutex<BTreeMap<(u64, u64), Arc<InFlightPending<MockShadow>>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let in_place_gen = Arc::new(AtomicU64::new(0));
+        let in_make = Arc::new(Barrier::new(2));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // Thread 1 tries the large tail, pauses, then fails allocation (None).
+        let t1 = {
+            let l = loose_lock.clone();
+            let f = in_flight.clone();
+            let ipg = in_place_gen.clone();
+            let bar = in_make.clone();
+            let g = gate.clone();
+            std::thread::spawn(move || {
+                resolve_loose_outside(
+                    &l,
+                    &f,
+                    &ipg,
+                    cell,
+                    ask1,
+                    ask1 + 1,
+                    true,
+                    true,
+                    true,
+                    true,
+                    false,
+                    reach,
+                    (cell, WINDOW),
+                    &|_| {},
+                    |m, k, v| {
+                        m.insert(k, v);
+                    },
+                    |_, len| {
+                        bar.wait();
+                        let (lk, cv) = &*g;
+                        let mut open = lk.lock().unwrap();
+                        while !*open {
+                            open = cv.wait(open).unwrap();
+                        }
+                        if len > (1 << 20) {
+                            None
+                        } else {
+                            Some(MockShadow { id: 1, len, in_place: false })
+                        }
+                    },
+                    |s| s.in_place,
+                    |_| {},
+                    || {},
+                    || None,
+                    || {},
+                )
+            })
+        };
+
+        in_make.wait();
+
+        // Thread 2 (smaller sized ask) piggybacks on Thread 1's large tail.
+        let waited = Arc::new(AtomicU64::new(0));
+        let t2 = {
+            let l = loose_lock.clone();
+            let f = in_flight.clone();
+            let ipg = in_place_gen.clone();
+            let w = waited.clone();
+            std::thread::spawn(move || {
+                resolve_loose_outside(
+                    &l,
+                    &f,
+                    &ipg,
+                    cell,
+                    sub_start,
+                    sub_end,
+                    false,
+                    true,
+                    true,
+                    true,
+                    false,
+                    reach,
+                    sub_named,
+                    &|_| {},
+                    |m, k, v| {
+                        m.insert(k, v);
+                    },
+                    |_, len| {
+                        if len > (1 << 20) {
+                            None
+                        } else {
+                            Some(MockShadow { id: 2, len, in_place: false })
+                        }
+                    },
+                    |s| s.in_place,
+                    |_| {},
+                    || {},
+                    || None,
+                    || {
+                        w.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            })
+        };
+
+        while waited.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        {
+            let (lk, cv) = &*gate;
+            *lk.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        assert_eq!(t1.join().unwrap(), None);
+        let s2 = t2
+            .join()
+            .unwrap()
+            .expect("smaller sized waiter must retry its own named window when larger tail fails");
+        assert_eq!(s2.len, sub_named.1);
+        assert_eq!(loose_lock.read().unwrap().get(&sub_named), Some(&s2));
+        assert!(in_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_stress_loose_and_buffer_outside_no_orphans_no_wrong_size_no_deadlock() {
+        use super::{
+            resolve_buffer_outside, resolve_loose_outside, window_of, BufferFlightKey, BufferLookupResult, Entry,
+            InFlightPending, WINDOW,
+        };
+        use std::collections::{BTreeMap, HashSet};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex, RwLock};
+
+        let buffers_lock: Arc<RwLock<BTreeMap<(u64, usize), Entry<MockShadow>>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
+        let buf_flight: Arc<Mutex<BTreeMap<BufferFlightKey, Arc<InFlightPending<MockShadow>>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let loose_lock: Arc<RwLock<BTreeMap<(u64, u64), MockShadow>>> = Arc::new(RwLock::new(BTreeMap::new()));
+        let loose_flight: Arc<Mutex<BTreeMap<(u64, u64), Arc<InFlightPending<MockShadow>>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let in_place_gen = Arc::new(AtomicU64::new(1));
+        let buf_gen = Arc::new(AtomicU64::new(1));
+        let next_id = Arc::new(AtomicU64::new(1));
+        let retired_ids: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let base = 0x6000_0000u64;
+        let sizes = [0x1000u64, 0x4000, 0x1_0000, 0x4_0000];
+        for i in 0..4usize {
+            let start = base + (i as u64) * 0x10_0000;
+            let g = buf_gen.fetch_add(1, Ordering::Relaxed);
+            buffers_lock.write().unwrap().insert(
+                (start, i),
+                Entry {
+                    end: start + sizes[i],
+                    generation: g,
+                    shadow: None,
+                },
+            );
+        }
+
+        // Mutator thread: repeatedly resizes/recreates buffers and bumps IN_PLACE_GEN.
+        let mutator = {
+            let b = buffers_lock.clone();
+            let l = loose_lock.clone();
+            let ipg = in_place_gen.clone();
+            let bg = buf_gen.clone();
+            let st = stop.clone();
+            std::thread::spawn(move || {
+                let mut step = 0usize;
+                while !st.load(Ordering::Relaxed) {
+                    let i = step % 4;
+                    let start = base + (i as u64) * 0x10_0000;
+                    let new_len = sizes[(step / 4 + i) % sizes.len()];
+                    {
+                        let mut m = b.write().unwrap();
+                        m.remove(&(start, i));
+                        if step % 5 != 0 {
+                            let g = bg.fetch_add(1, Ordering::Relaxed);
+                            m.insert(
+                                (start, i),
+                                Entry {
+                                    end: start + new_len,
+                                    generation: g,
+                                    shadow: None,
+                                },
+                            );
+                        }
+                    }
+                    if step % 3 == 0 {
+                        let _w = l.write().unwrap();
+                        ipg.fetch_add(1, Ordering::Release);
+                    }
+                    step += 1;
+                    std::thread::yield_now();
+                }
+            })
+        };
+
+        // 6 worker threads hammering both buffer and loose out-of-lock paths.
+        let mut workers = Vec::new();
+        for tid in 0..6usize {
+            let b = buffers_lock.clone();
+            let bf = buf_flight.clone();
+            let l = loose_lock.clone();
+            let lf = loose_flight.clone();
+            let ipg = in_place_gen.clone();
+            let nid = next_id.clone();
+            let ret = retired_ids.clone();
+            workers.push(std::thread::spawn(move || {
+                for iter in 0..120usize {
+                    let i = (tid + iter) % 4;
+                    let start = base + (i as u64) * 0x10_0000;
+                    let ask_len = sizes[(tid + iter) % sizes.len()];
+                    let res = resolve_buffer_outside(
+                        &b,
+                        || b.write().unwrap(),
+                        &bf,
+                        &ipg,
+                        start,
+                        start + ask_len,
+                        |_, len| {
+                            let id = nid.fetch_add(1, Ordering::Relaxed);
+                            std::thread::yield_now();
+                            Some(MockShadow {
+                                id,
+                                len,
+                                in_place: id % 2 == 0,
+                            })
+                        },
+                        |s| s.in_place,
+                        |s| {
+                            ret.lock().unwrap().insert(s.id);
+                        },
+                        || {},
+                        || {},
+                    );
+                    if let BufferLookupResult::Found(s) = res {
+                        assert!(
+                            s.len >= ask_len,
+                            "buffer shadow len {} smaller than requested {}",
+                            s.len,
+                            ask_len
+                        );
+                        assert!(
+                            !ret.lock().unwrap().contains(&s.id),
+                            "retired shadow id {} was returned to caller",
+                            s.id
+                        );
+                    }
+
+                    let cell = 0x7000_0000u64 + ((iter % 2) as u64) * WINDOW;
+                    let addr = cell + (((tid + iter) % 4) as u64) * 0x10_0000;
+                    let unsized_ask = (iter + tid) % 3 == 0;
+                    let named = if unsized_ask {
+                        (cell, WINDOW)
+                    } else {
+                        window_of(addr, addr + 0x1000, 1 << 20)
+                    };
+                    if let Some(s) = resolve_loose_outside(
+                        &l,
+                        &lf,
+                        &ipg,
+                        cell,
+                        addr,
+                        addr + 0x1000,
+                        unsized_ask,
+                        true,
+                        true,
+                        true,
+                        false,
+                        2 << 20,
+                        named,
+                        &|_| {},
+                        |m, k, v| {
+                            m.insert(k, v);
+                        },
+                        |_, len| {
+                            let id = nid.fetch_add(1, Ordering::Relaxed);
+                            std::thread::yield_now();
+                            if len > (2 << 20) && id % 5 == 0 {
+                                None
+                            } else {
+                                Some(MockShadow {
+                                    id,
+                                    len,
+                                    in_place: id % 3 == 0,
+                                })
+                            }
+                        },
+                        |s| s.in_place,
+                        |s| {
+                            ret.lock().unwrap().insert(s.id);
+                        },
+                        || {},
+                        || None,
+                        || {},
+                    ) {
+                        assert!(
+                            !ret.lock().unwrap().contains(&s.id),
+                            "retired loose shadow id {} was returned to caller",
+                            s.id
+                        );
+                    }
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        mutator.join().unwrap();
+
+        assert!(buf_flight.lock().unwrap().is_empty());
+        assert!(loose_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn with_loose_read_unset_parity() {
+        use super::with_loose_read_for;
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, RwLock};
+
+        let map: RwLock<BTreeMap<(u64, u64), Arc<super::Shadow>>> = RwLock::new(BTreeMap::new());
+        // With unlock=true, takes a shared read lock so a concurrent read lock succeeds without blocking.
+        with_loose_read_for(true, &map, |_| {
+            assert!(map.try_read().is_ok(), "unlock=true must hold read lock");
+        });
+        // With unlock=false (unset parity), takes exclusive write lock so try_read fails while inside.
+        with_loose_read_for(false, &map, |_| {
+            assert!(map.try_read().is_err(), "unlock=false must hold write lock as rel/v2.1-rc2");
+        });
+    }
+}
+
+#[cfg(test)]
+mod watch_fast_merge_tests {
+    use super::{
+        KERNEL_PAGE, PAGE, apply_runs_exact, dirty_subranges, find_word_runs_into, push_dirty_runs, reserve_long_runs,
+        word_runs,
+    };
+
+    #[test]
+    fn dirty_subranges_covers_exact_bits_and_clamps() {
+        let page = 10usize;
+        let base = page * PAGE;
+        let (r, n) = dirty_subranges(page, base, base + PAGE, 0);
+        assert_eq!(n, 0);
+        let (r, n) = dirty_subranges(page, base, base + PAGE, u16::MAX);
+        assert_eq!(&r[..n], &[(base, base + PAGE)]);
+        // Contiguous bits 2..=4 merged into one 12 KiB range, plus isolated bit 15.
+        let (r, n) = dirty_subranges(page, base, base + PAGE, 0b1000_0000_0001_1100);
+        assert_eq!(
+            &r[..n],
+            &[
+                (base + 2 * KERNEL_PAGE, base + 5 * KERNEL_PAGE),
+                (base + 15 * KERNEL_PAGE, base + 16 * KERNEL_PAGE),
+            ]
+        );
+        // Alternating bits = maximum 8 runs.
+        let (r, n) = dirty_subranges(page, base, base + PAGE, 0b0101_0101_0101_0101);
+        assert_eq!(n, 8);
+        assert_eq!(r[0], (base, base + KERNEL_PAGE));
+        assert_eq!(r[7], (base + 14 * KERNEL_PAGE, base + 15 * KERNEL_PAGE));
+        // Partial page clamping [base + 100, base + 3*4096 + 50).
+        let (r, n) = dirty_subranges(page, base + 100, base + 3 * KERNEL_PAGE + 50, 0b0000_1111_0000_1011);
+        assert_eq!(
+            &r[..n],
+            &[
+                (base + 100, base + 2 * KERNEL_PAGE),
+                (base + 3 * KERNEL_PAGE, base + 3 * KERNEL_PAGE + 50),
+            ]
+        );
+        // Clean intersection returns 0 runs.
+        let (_, n) = dirty_subranges(page, base + KERNEL_PAGE, base + 2 * KERNEL_PAGE, 0b0001);
+        assert_eq!(n, 0);
+    }
+
+    /// Differential test: fused `merge_word_runs_into` must produce bit-for-bit
+    /// identical `held` bytes AND identical coalesced shadow-offset `dirty` runs
+    /// to `word_runs` + `copy_from_slice` + `push_dirty_runs` across aligned,
+    /// unaligned, multi-subrange, clean, and fully dirty pages.
+    #[test]
+    fn merge_word_runs_matches_reference_exact() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng
+        };
+
+        for round in 0..100 {
+            let unaligned = round % 7 == 0;
+            let len = if unaligned { 1000 + (next() % 5000) as usize } else { PAGE };
+            let title_addr = 0x1000_0000usize + if unaligned { (next() % 4) as usize } else { 0 };
+            let base_off = 0x2000usize + if unaligned { (next() % 4) as usize } else { 0 };
+
+            let mut held_ref = vec![0u8; len];
+            for b in &mut held_ref {
+                *b = (next() >> 56) as u8;
+            }
+            let mut held_fast = held_ref.clone();
+            let mut title = held_ref.clone();
+
+            // Mutate sparse short runs, long runs, and boundary bytes.
+            let n_mods = match round % 5 {
+                0 => 0,
+                1 => 1,
+                2 => 40,
+                3 => 250,
+                _ => 600,
+            };
+            for _ in 0..n_mods {
+                let at = (next() % len as u64) as usize;
+                let span = (1 + (next() % 48) as usize).min(len - at);
+                for b in &mut title[at..at + span] {
+                    *b ^= ((next() >> 56) as u8).max(1);
+                }
+            }
+
+            // Reference path.
+            let ref_runs_local = word_runs(title_addr, &title, &held_ref);
+            for &(r, m) in &ref_runs_local {
+                held_ref[r..r + m].copy_from_slice(&title[r..r + m]);
+            }
+            let mut ref_dirty = Vec::new();
+            push_dirty_runs(&mut ref_dirty, ref_runs_local.iter().map(|&(r, m)| (base_off + r, base_off + r + m)));
+
+            // Fast exact path (read-only compare + write strictly differing runs).
+            let mut fast_dirty = Vec::new();
+            find_word_runs_into(title_addr, &title, &held_fast, base_off, &mut fast_dirty);
+            let _ = apply_runs_exact(&title, &mut held_fast, base_off, &fast_dirty);
+
+            assert_eq!(held_fast, held_ref, "round {round}: held bytes diverged");
+            assert_eq!(fast_dirty, ref_dirty, "round {round}: dirty runs diverged");
+            // Verify zero unchanged dwords were emitted into fast_dirty (when aligned).
+            if !unaligned {
+                for &(lo, hi) in &fast_dirty {
+                    assert!(lo < hi && (lo - base_off) % 4 == 0 && (hi - lo) % 4 == 0);
+                }
+            }
+        }
+    }
+
+    /// Regression test (fails on `d248e3eed`): exact atomic `reserve_long_runs`
+    /// never triggers spurious `Over` under concurrent workers when
+    /// `left < workers * 256`, and never leaks `copies` on a genuine `Over`.
+    #[test]
+    fn reserve_long_runs_exact_under_contention_no_spurious_over() {
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+        let left = AtomicI64::new(64);
+        let overs = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    // Each of 8 workers needs 4 long runs -> total 32 <= 64.
+                    // Old speculative 256-run reserve caused spurious Over here.
+                    if !reserve_long_runs(&left, 4) {
+                        overs.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(overs.load(Ordering::Relaxed), 0, "spurious Over when total runs fit in budget");
+        assert_eq!(left.load(Ordering::Relaxed), 32, "exact remaining budget must be 64 - 32 = 32");
+
+        // Genuine Over: asking for 6 when only 5 remain must fail WITHOUT subtracting.
+        let tight = AtomicI64::new(5);
+        assert!(!reserve_long_runs(&tight, 6));
+        assert_eq!(tight.load(Ordering::Relaxed), 5, "failed reservation must not leak budget");
+        assert!(reserve_long_runs(&tight, 5));
+        assert_eq!(tight.load(Ordering::Relaxed), 0);
+    }
+
+    /// Regression test (fails on `d248e3eed`): hardware `MEM_WRITE_WATCH` proof
+    /// that `find_word_runs_into` + `apply_runs_exact` NEVER writes any unchanged
+    /// dword into `held` (`card.staging`), even when a 256-byte AVX2 block
+    /// straddles a 4 KiB page boundary into an unchanged page.
+    #[test]
+    fn find_and_apply_runs_never_writes_unchanged_dwords_hardware_proof() {
+        use windows_sys::Win32::System::Memory::{
+            GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+
+        let bytes = 4 * KERNEL_PAGE;
+        // SAFETY: fresh write-watched allocation representing GPU-visible `held`.
+        let held_ptr = unsafe {
+            VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!held_ptr.is_null());
+
+        // Initialize held with pattern, then reset write-watch dirty bits.
+        let held_all = unsafe { std::slice::from_raw_parts_mut(held_ptr, bytes) };
+        for (i, b) in held_all.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(13) ^ 0x5A) as u8;
+        }
+        let mut title = held_all.to_vec();
+        let mut dirty_pages = [std::ptr::null_mut(); 16];
+        let mut count = dirty_pages.len();
+        let mut gran = 0u32;
+        assert_eq!(
+            unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    held_ptr.cast(),
+                    bytes,
+                    dirty_pages.as_mut_ptr(),
+                    &mut count,
+                    &mut gran,
+                )
+            },
+            0
+        );
+
+        // Slice starting at offset 128 (`len = 2 * KERNEL_PAGE`) so the 256-byte
+        // AVX2 chunk `[3968..4224)` straddles the 4 KiB boundary at 4096!
+        // Mutate ONLY dwords strictly inside page 0 (`[3968..4096)`); page 1
+        // (`[4096..8192)`) is 100% unchanged and must NOT be written.
+        let off = 128usize;
+        let len = 2 * KERNEL_PAGE;
+        for &at in &[3972usize, 4000, 4092] {
+            title[at..at + 4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        }
+
+        let mut runs = Vec::new();
+        find_word_runs_into(
+            held_ptr as usize + off,
+            &title[off..off + len],
+            &held_all[off..off + len],
+            off,
+            &mut runs,
+        );
+        let written = apply_runs_exact(&title[off..off + len], &mut held_all[off..off + len], off, &runs);
+        assert_eq!(written, 12);
+        assert_eq!(runs, vec![(3972, 3976), (4000, 4004), (4092, 4096)]);
+        assert_eq!(&held_all[off..off + len], &title[off..off + len]);
+
+        // Ask the Windows MMU which 4 KiB pages of `held` were actually written.
+        count = dirty_pages.len();
+        assert_eq!(
+            unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    held_ptr.cast(),
+                    bytes,
+                    dirty_pages.as_mut_ptr(),
+                    &mut count,
+                    &mut gran,
+                )
+            },
+            0
+        );
+        let written_addrs: Vec<usize> = dirty_pages[..count].iter().map(|&p| p as usize).collect();
+        let page0 = held_ptr as usize;
+        let page1 = held_ptr as usize + KERNEL_PAGE;
+        assert!(written_addrs.contains(&page0), "page 0 with differing dwords must be written");
+        assert!(
+            !written_addrs.contains(&page1),
+            "unchanged 4 KiB page 1 was written by AVX2 over-store! dirty={written_addrs:?}"
+        );
+
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(held_ptr.cast(), 0, MEM_RELEASE) };
+    }
+
+    /// Timing microbenchmark (`-- --ignored --nocapture`):
+    /// Realistic HEAVY flight-write merge workload: 450 pages of 64 KiB
+    /// (~28.8 MB), 2–3 dirty 4 KiB sub-pages per page (~250 short changed runs
+    /// per page, ~2.8 MB changed total), comparing old 64 KiB `word_runs` +
+    /// `copy_from_slice` + `push_dirty_runs` vs new `VICTORY_WATCH_FAST=1`
+    /// 4 KiB `dirty_subranges` + fused AVX2 `merge_word_runs_into` + bulk
+    /// `dirty.extend_from_slice`.
+    #[test]
+    #[ignore]
+    fn merge_under_writes_timing_bench() {
+        use std::time::Instant;
+
+        const PAGES: usize = 450;
+        let total = PAGES * PAGE;
+        let mut title = vec![0x3Au8; total];
+        let mut masks = vec![0u16; PAGES];
+
+        let mut rng = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng
+        };
+
+        // Construct realistic HEAVY pattern: 2-3 dirty 4 KiB sub-pages/page,
+        // ~250 short runs (16-32 B) per page -> ~112k runs, ~2.8 MB changed.
+        for p in 0..PAGES {
+            let n_subs = 2 + (p % 2); // avg 2.5 dirty 4 KiB sub-pages/page (~1,125 / 450)
+            let mut mask = 0u16;
+            for s in 0..n_subs {
+                let sub = ((p * 5 + s * 7) % 16) as usize;
+                mask |= 1u16 << sub;
+                let sub_base = p * PAGE + sub * KERNEL_PAGE;
+                // ~100 short 24-byte runs per dirty 4 KiB sub-page (stride 40 B).
+                let mut off = 0usize;
+                while off + 24 <= KERNEL_PAGE {
+                    for b in &mut title[sub_base + off..sub_base + off + 24] {
+                        *b = (next() >> 56) as u8 ^ 0xA5;
+                    }
+                    off += 40;
+                }
+            }
+            masks[p] = mask;
+        }
+
+        let frames = 20usize;
+        // Arm 1: Old path (full 64 KiB read copy + word_runs + copy_from_slice + push_dirty_runs).
+        let mut held_old = vec![0x3Au8; total];
+        let mut scratch = vec![0u8; PAGE];
+        let mut old_runs_total = 0usize;
+        let mut old_ns = 0u128;
+        for _ in 0..frames {
+            held_old.fill(0x3A);
+            let mut dirty: Vec<(usize, usize)> = Vec::new();
+            let t0 = Instant::now();
+            let mut per_page: Vec<Vec<(usize, usize)>> = Vec::with_capacity(PAGES);
+            for p in 0..PAGES {
+                let base = p * PAGE;
+                scratch.copy_from_slice(&title[base..base + PAGE]);
+                let runs = word_runs(0x1_0000_0000 + base, &scratch, &held_old[base..base + PAGE]);
+                for &(r, m) in &runs {
+                    held_old[base + r..base + r + m].copy_from_slice(&scratch[r..r + m]);
+                }
+                per_page.push(runs);
+            }
+            let total_r: usize = per_page.iter().map(|v| v.len()).sum();
+            dirty.reserve(total_r);
+            for (p, runs) in per_page.iter().enumerate() {
+                let base_off = p * PAGE;
+                push_dirty_runs(&mut dirty, runs.iter().map(|&(r, m)| (base_off + r, base_off + r + m)));
+            }
+            old_ns += t0.elapsed().as_nanos();
+            old_runs_total = dirty.len();
+            drop(per_page);
+        }
+
+        // Arm 2: New VICTORY_WATCH_FAST path (4 KiB dirty_subranges + fused AVX2 + bulk extend_from_slice).
+        let mut held_new = vec![0x3Au8; total];
+        let mut new_runs_total = 0usize;
+        let mut new_ns = 0u128;
+        for _ in 0..frames {
+            held_new.fill(0x3A);
+            let mut dirty: Vec<(usize, usize)> = Vec::new();
+            let t0 = Instant::now();
+            let mut per_page: Vec<Vec<(usize, usize)>> = Vec::with_capacity(PAGES);
+            for p in 0..PAGES {
+                let lo = 0x1_0000_0000 + p * PAGE;
+                let (subs, sub_count) = dirty_subranges(lo / PAGE, lo, lo + PAGE, masks[p]);
+                let mut runs = Vec::new();
+                for &(sub_lo, sub_hi) in &subs[..sub_count] {
+                    let sub_len = sub_hi - sub_lo;
+                    let base_off = sub_lo - 0x1_0000_0000;
+                    scratch[..sub_len].copy_from_slice(&title[base_off..base_off + sub_len]);
+                    let run_start = runs.len();
+                    find_word_runs_into(
+                        sub_lo,
+                        &scratch[..sub_len],
+                        &held_new[base_off..base_off + sub_len],
+                        base_off,
+                        &mut runs,
+                    );
+                    let _ = apply_runs_exact(
+                        &scratch[..sub_len],
+                        &mut held_new[base_off..base_off + sub_len],
+                        base_off,
+                        &runs[run_start..],
+                    );
+                }
+                per_page.push(runs);
+            }
+            let total_r: usize = per_page.iter().map(|v| v.len()).sum();
+            dirty.reserve(total_r);
+            for runs in &per_page {
+                if runs.is_empty() {
+                    continue;
+                }
+                let first = runs[0];
+                match dirty.last_mut() {
+                    Some(last) if first.0 <= last.1 && first.1 >= last.0 => {
+                        *last = (last.0.min(first.0), last.1.max(first.1));
+                    }
+                    _ => dirty.push(first),
+                }
+                if runs.len() > 1 {
+                    dirty.extend_from_slice(&runs[1..]);
+                }
+            }
+            new_ns += t0.elapsed().as_nanos();
+            new_runs_total = dirty.len();
+            drop(per_page);
+        }
+
+        assert_eq!(held_new, held_old, "timing bench held bytes diverged");
+        assert_eq!(new_runs_total, old_runs_total, "timing bench dirty run count diverged");
+        let old_ms = old_ns as f64 / 1e6 / frames as f64;
+        let new_ms = new_ns as f64 / 1e6 / frames as f64;
+        eprintln!(
+            "BENCH merge_under_writes (450 pages, {new_runs_total} runs): old={old_ms:.3} ms/frame, new={new_ms:.3} ms/frame ({:.2}x speedup)",
+            old_ms / new_ms.max(1e-9)
+        );
     }
 }

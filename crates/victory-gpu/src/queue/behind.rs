@@ -805,6 +805,34 @@ pub(crate) fn next_run() -> Result<(u64, Vec<*const crate::host::HostList>), usi
     }
 }
 
+/// Contiguous prefix of ready `Job::Run` entries at the front of `LANE`
+/// (before any wait, present, or non-run item), as `(entry_number, list_count)`.
+/// Used under `VICTORY_WATCH_FAST=1` right BEFORE a submission's `GetWriteWatch`
+/// asking begins: every entry in this prefix was already submitted by the title
+/// with no wait ahead of it, so its CPU writes are already visible to that asking.
+/// Never blocks on `LANE.state` (`try_lock`).
+pub(crate) fn ready_runs_prefix() -> Vec<(u64, usize)> {
+    if !OURS.get() {
+        return Vec::new();
+    }
+    if PRESENTS_GONE.load(Relaxed) < FORCED_UNTIL.load(Relaxed) {
+        return Vec::new();
+    }
+    let state = match LANE.state.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for entry in &state.items {
+        match &entry.what {
+            Job::Run(_, _, order) => out.push((entry.number, order.len())),
+            _ => break,
+        }
+    }
+    out
+}
+
 /// Submissions and presents in the line that have not been given to the host
 /// yet.
 static QUEUED: AtomicU64 = AtomicU64::new(0);

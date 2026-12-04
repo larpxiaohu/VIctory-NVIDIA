@@ -244,13 +244,330 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_changed_fast",
+    ".globl victory_safe_changed_fast_at1",
+    ".globl victory_safe_changed_fast_after1",
+    ".globl victory_safe_changed_fast_at4",
+    ".globl victory_safe_changed_fast_after4",
+    ".globl victory_safe_changed_fast_at_tail",
+    ".globl victory_safe_changed_fast_after_tail",
+    ".globl victory_safe_changed_fast_failed",
+    // As `victory_safe_changed`, aligning `rcx` to 128 bytes and comparing 4
+    // records (128 bytes) per iteration with Win64 volatile ymm0..ymm5.
+    // Every 4-record block stays inside a single 128-byte aligned span, so it
+    // never crosses a 4 KiB page boundary; each title record is read at most once.
+    "victory_safe_changed_fast:",
+    "xor r10d, r10d",
+    "test r8, r8",
+    "jz 29f",
+    "20:",
+    "cmp r10, r8",
+    "jae 29f",
+    "test cl, 127",
+    "jz 22f",
+    "victory_safe_changed_fast_at1:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_safe_changed_fast_after1:",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "je 21f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "bts qword ptr [r9], r10",
+    "21:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "jmp 20b",
+    "22:",
+    "mov r11, r8",
+    "sub r11, r10",
+    "cmp r11, 4",
+    "jb 26f",
+    "mov r11, r8",
+    "sub r11, 4",
+    "23:",
+    "victory_safe_changed_fast_at4:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rcx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rcx + 96]",
+    "victory_safe_changed_fast_after4:",
+    "vpcmpeqb ymm4, ymm0, ymmword ptr [rdx]",
+    "vpcmpeqb ymm5, ymm1, ymmword ptr [rdx + 32]",
+    "vpand ymm4, ymm4, ymm5",
+    "vpcmpeqb ymm5, ymm2, ymmword ptr [rdx + 64]",
+    "vpand ymm4, ymm4, ymm5",
+    "vpcmpeqb ymm5, ymm3, ymmword ptr [rdx + 96]",
+    "vpand ymm4, ymm4, ymm5",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 24f",
+    "vpcmpeqb ymm4, ymm0, ymmword ptr [rdx]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 31f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "bts qword ptr [r9], r10",
+    "31:",
+    "vpcmpeqb ymm4, ymm1, ymmword ptr [rdx + 32]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 32f",
+    "vmovdqu ymmword ptr [rdx + 32], ymm1",
+    "lea rax, [r10 + 1]",
+    "bts qword ptr [r9], rax",
+    "32:",
+    "vpcmpeqb ymm4, ymm2, ymmword ptr [rdx + 64]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 33f",
+    "vmovdqu ymmword ptr [rdx + 64], ymm2",
+    "lea rax, [r10 + 2]",
+    "bts qword ptr [r9], rax",
+    "33:",
+    "vpcmpeqb ymm4, ymm3, ymmword ptr [rdx + 96]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 24f",
+    "vmovdqu ymmword ptr [rdx + 96], ymm3",
+    "lea rax, [r10 + 3]",
+    "bts qword ptr [r9], rax",
+    "24:",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r10, 4",
+    "cmp r10, r11",
+    "jbe 23b",
+    "26:",
+    "cmp r10, r8",
+    "jae 29f",
+    "27:",
+    "victory_safe_changed_fast_at_tail:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_safe_changed_fast_after_tail:",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "je 28f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "bts qword ptr [r9], r10",
+    "28:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "cmp r10, r8",
+    "jb 27b",
+    "29:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_changed_fast_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl victory_safe_copy_fast",
+    ".globl victory_safe_copy_fast_at",
+    ".globl victory_safe_copy_fast_after",
+    ".globl victory_safe_copy_fast_failed",
+    // rcx destination, rdx source, r8 bytes, r9 the AVX2 small-copy limit;
+    // eax: whether all were copied. Leaf function; uses only volatile regs.
+    "victory_safe_copy_fast:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "victory_safe_copy_fast_at:",
+    "cmp rcx, r9",
+    "jae 77f",
+    "cmp rcx, 64",
+    "jb 71f",
+    "70:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "add rsi, 64",
+    "add rdi, 64",
+    "sub rcx, 64",
+    "cmp rcx, 64",
+    "jae 70b",
+    "71:",
+    "cmp rcx, 32",
+    "jb 72f",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "72:",
+    "cmp rcx, 16",
+    "jb 73f",
+    "vmovdqu xmm0, xmmword ptr [rsi]",
+    "vmovdqu xmmword ptr [rdi], xmm0",
+    "add rsi, 16",
+    "add rdi, 16",
+    "sub rcx, 16",
+    "73:",
+    "cmp rcx, 8",
+    "jb 74f",
+    "mov rax, qword ptr [rsi]",
+    "mov qword ptr [rdi], rax",
+    "add rsi, 8",
+    "add rdi, 8",
+    "sub rcx, 8",
+    "74:",
+    "cmp rcx, 4",
+    "jb 75f",
+    "mov eax, dword ptr [rsi]",
+    "mov dword ptr [rdi], eax",
+    "add rsi, 4",
+    "add rdi, 4",
+    "sub rcx, 4",
+    "75:",
+    "test rcx, rcx",
+    "jz 78f",
+    "76:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 76b",
+    "78:",
+    "vzeroupper",
+    "jmp victory_safe_copy_fast_after",
+    "77:",
+    "rep movsb",
+    "victory_safe_copy_fast_after:",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_copy_fast_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    ".globl victory_safe_merge_fast",
+    ".globl victory_safe_merge_fast_at",
+    ".globl victory_safe_merge_fast_after",
+    ".globl victory_safe_merge_fast_failed",
+    // rcx title memory, rdx now (card), r8 held (CPU side), r9 blocks of 32B,
+    // [rsp + 40] scratch (*mut MergeScratch: counts[3] at +0, dwords[8] at +32,
+    // saved_rdx at +64, saved_mask at +72). Mode 0 only (AVX2 + BMI1 + POPCNT).
+    // 128-byte (4x32B) unchanged fast-skip + scalar dword stores (no vpmaskmovd).
+    // Returns rax = remaining blocks (0 on complete success).
+    "victory_safe_merge_fast:",
+    "mov r10, qword ptr [rsp + 40]",
+    "test r9, r9",
+    "jz 99f",
+    "10:",
+    "cmp r9, 4",
+    "jb 20f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vpxor ymm0, ymm0, ymmword ptr [r8]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vpxor ymm1, ymm1, ymmword ptr [r8 + 32]",
+    "vpor ymm0, ymm0, ymm1",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vpxor ymm2, ymm2, ymmword ptr [r8 + 64]",
+    "vpor ymm0, ymm0, ymm2",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vpxor ymm3, ymm3, ymmword ptr [r8 + 96]",
+    "vpor ymm0, ymm0, ymm3",
+    "vptest ymm0, ymm0",
+    "jnz 20f",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r8, 128",
+    "sub r9, 4",
+    "jnz 10b",
+    "jmp 99f",
+    "20:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "je 50f",
+    "victory_safe_merge_fast_at:",
+    "vmovdqu ymm2, ymmword ptr [rcx]",
+    "vpblendvb ymm3, ymm0, ymm2, ymm1",
+    "vpcmpeqd ymm4, ymm3, ymm2",
+    "vmovmskps eax, ymm4",
+    "xor eax, 255",
+    "jz 40f",
+    "cmp eax, 255",
+    "je 30f",
+    "vmovdqa ymmword ptr [r10 + 32], ymm3",
+    "mov qword ptr [r10 + 64], rdx",
+    "mov dword ptr [r10 + 72], eax",
+    "25:",
+    "tzcnt r11d, eax",
+    "mov edx, dword ptr [r10 + 32 + r11 * 4]",
+    "mov dword ptr [rcx + r11 * 4], edx",
+    "blsr eax, eax",
+    "jnz 25b",
+    "mov rdx, qword ptr [r10 + 64]",
+    "mov eax, dword ptr [r10 + 72]",
+    "jmp 35f",
+    "30:",
+    "vmovdqu ymmword ptr [rcx], ymm3",
+    "victory_safe_merge_fast_after:",
+    "35:",
+    "popcnt eax, eax",
+    "add qword ptr [r10 + 8], rax",
+    "40:",
+    "inc qword ptr [r10]",
+    "vmovdqu ymmword ptr [r8], ymm0",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jnz 10b",
+    "jmp 99f",
+    "50:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jnz 20b",
+    "99:",
+    "victory_safe_merge_fast_failed:",
+    "vzeroupper",
+    "mov rax, r9",
+    "ret",
 );
+
+#[repr(C, align(32))]
+#[derive(Default)]
+struct MergeScratch {
+    counts: [u64; 3],
+    _pad: u64,
+    dwords: [u32; 8],
+    saved_rdx: u64,
+    saved_mask: u32,
+    _pad2: u32,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(MergeScratch, counts) == 0);
+    assert!(std::mem::offset_of!(MergeScratch, dwords) == 32);
+    assert!(std::mem::offset_of!(MergeScratch, saved_rdx) == 64);
+    assert!(std::mem::offset_of!(MergeScratch, saved_mask) == 72);
+};
 
 unsafe extern "system" {
     fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_copy_fast(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
+    fn victory_safe_copy_fast_at();
+    fn victory_safe_copy_fast_after();
+    fn victory_safe_copy_fast_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -259,10 +576,22 @@ unsafe extern "system" {
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
+    fn victory_safe_merge_fast(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, scratch: *mut MergeScratch) -> usize;
+    fn victory_safe_merge_fast_at();
+    fn victory_safe_merge_fast_after();
+    fn victory_safe_merge_fast_failed();
     fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_changed_fast(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
+    fn victory_safe_changed_fast_at1();
+    fn victory_safe_changed_fast_after1();
+    fn victory_safe_changed_fast_at4();
+    fn victory_safe_changed_fast_after4();
+    fn victory_safe_changed_fast_at_tail();
+    fn victory_safe_changed_fast_after_tail();
+    fn victory_safe_changed_fast_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -280,6 +609,18 @@ pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bi
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+}
+
+/// As [`changed`], comparing 4 records (128 bytes) at a time on 128-byte
+/// aligned spans (`VICTORY_HEAP_SYNC_TRIM=1`).
+///
+/// # Safety
+/// Same as [`changed`].
+pub(crate) unsafe fn changed_fast(title: *const u8, seen: *mut u8, records: usize, bits: &mut [u64]) -> bool {
+    assert!(bits.len() >= records.div_ceil(64));
+    // SAFETY: a fault reading title memory leaves through the failing exit
+    // ([`failing_exit`]); the rest is the caller's.
+    unsafe { victory_safe_changed_fast(title, seen, records, bits.as_mut_ptr()) != 0 }
 }
 
 /// What [`merge`] did.
@@ -359,6 +700,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         }
         let into = address % 32;
         let mut counts = [0u64; 3];
+        let use_fast = mode == 0 && fast_copies() && avx2_bmi1();
         if into != 0 || left < 32 {
             // Part of a block: in a block of its own, equal beside the part.
             let n = (32 - into).min(left) & !3;
@@ -369,7 +711,14 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             unsafe {
                 std::ptr::copy_nonoverlapping(now.add(at), new.as_mut_ptr().add(into), n);
                 std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr().add(into), n);
-                let stuck = victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts, mode);
+                let stuck = if use_fast {
+                    let mut scratch = MergeScratch::default();
+                    let s = victory_safe_merge_fast(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut scratch);
+                    counts = scratch.counts;
+                    s
+                } else {
+                    victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts, mode)
+                };
                 out.there &= stuck == 0;
                 let from = if stuck != 0 && take { new.as_ptr() } else { old.as_ptr() };
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
@@ -378,7 +727,16 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         } else {
             let blocks = left / 32;
             // SAFETY: whole blocks of the stretch.
-            let stuck = unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts, mode) };
+            let stuck = unsafe {
+                if use_fast {
+                    let mut scratch = MergeScratch::default();
+                    let s = victory_safe_merge_fast(title.add(at), now.add(at), held.add(at), blocks, &mut scratch);
+                    counts = scratch.counts;
+                    s
+                } else {
+                    victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts, mode)
+                }
+            };
             if stuck != 0 {
                 out.there = false;
                 if take {
@@ -429,6 +787,210 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
     }
     // SAFETY: the bytes behind the blocks.
     (len / 32 * 32..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
+}
+
+/// Returns the first 32-byte-aligned offset (`<= first differing byte`) where
+/// `a` and `b` differ within `len` bytes, or `None` if all `len` bytes are
+/// equal. Used by `crate::land` under `VICTORY_FAST_COPIES=1` so `merge` skips
+/// the unchanged prefix of a differing page instead of scanning it twice.
+///
+/// # Safety
+/// Both are `len` bytes that can be read; the card may be writing them.
+pub(crate) unsafe fn differ_first(a: *const u8, b: *const u8, len: usize) -> Option<usize> {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256};
+    #[target_feature(enable = "avx2")]
+    unsafe fn blocks(a: *const u8, b: *const u8, n: usize) -> Option<usize> {
+        let mut at = 0;
+        while at < n {
+            let mut any = _mm256_setzero_si256();
+            let end = n.min(at + 4);
+            for k in at..end {
+                // SAFETY: block `k`, inside both.
+                let (x, y) = unsafe {
+                    (_mm256_loadu_si256(a.add(k * 32).cast::<__m256i>()), _mm256_loadu_si256(b.add(k * 32).cast::<__m256i>()))
+                };
+                any = _mm256_or_si256(any, _mm256_xor_si256(x, y));
+            }
+            if _mm256_testz_si256(any, any) == 0 {
+                // Narrow down to the exact first differing 32-byte block in [at, end).
+                for k in at..end {
+                    let (x, y) = unsafe {
+                        (_mm256_loadu_si256(a.add(k * 32).cast::<__m256i>()), _mm256_loadu_si256(b.add(k * 32).cast::<__m256i>()))
+                    };
+                    let d = _mm256_xor_si256(x, y);
+                    if _mm256_testz_si256(d, d) == 0 {
+                        return Some(k * 32);
+                    }
+                }
+                return Some(at * 32);
+            }
+            at += 4;
+        }
+        None
+    }
+    // SAFETY: the caller's.
+    if let Some(off) = unsafe { blocks(a, b, len / 32) } {
+        return Some(off);
+    }
+    let tail = len / 32 * 32;
+    // SAFETY: the bytes behind the blocks.
+    if (tail..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() }) {
+        return Some(tail);
+    }
+    None
+}
+
+/// Whether `VICTORY_FAST_COPIES=1` is active (off when unset; unset = today's
+/// code path untouched). Supports live `VICTORY_AB` toggling.
+pub(crate) fn fast_copies() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_FAST_COPIES.get() {
+        return forced;
+    }
+    crate::asked_for!("VICTORY_FAST_COPIES")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAST_COPIES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestFastCopies(Option<bool>);
+
+#[cfg(test)]
+impl TestFastCopies {
+    pub(crate) fn set(on: bool) -> Self {
+        let prev = TEST_FAST_COPIES.replace(Some(on));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestFastCopies {
+    fn drop(&mut self) {
+        TEST_FAST_COPIES.set(self.0);
+    }
+}
+
+/// Whether `VICTORY_COPIES_MT=1` is active (off when unset; unset = v2.1 exact).
+/// Enables multicore parallelization of host copies, upload fills, card-copy
+/// dirty-range/layout/piece-run building, big refresh splitting, and
+/// core-scaled fine-grained lock-free landing pools.
+pub(crate) fn copies_mt() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_COPIES_MT.get() {
+        return forced;
+    }
+    crate::asked_for!("VICTORY_COPIES_MT")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COPIES_MT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestCopiesMt(Option<bool>);
+
+#[cfg(test)]
+impl TestCopiesMt {
+    pub(crate) fn set(on: bool) -> Self {
+        let prev = TEST_COPIES_MT.replace(Some(on));
+        Self(prev)
+    }
+
+    pub(crate) fn on() -> Self {
+        Self::set(true)
+    }
+
+    pub(crate) fn off() -> Self {
+        Self::set(false)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCopiesMt {
+    fn drop(&mut self) {
+        TEST_COPIES_MT.set(self.0);
+    }
+}
+
+/// Whether the host CPU supports AVX2 + BMI1 + POPCNT (cached once).
+pub(crate) fn avx2_bmi1() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("bmi1")
+                && std::arch::is_x86_feature_detected!("popcnt")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+/// Streaming (non-temporal) copy into write-combined (WC) upload memory using
+/// aligned AVX2 `vmovntdq` stores (128 bytes/iter). Caller MUST issue
+/// [`stream_fence`] once after all streaming stores in a task complete.
+///
+/// # Safety
+/// `src` and `dst` are valid, non-overlapping ranges of `len` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn copy_to_wc_stream(dst: *mut u8, src: *const u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+    if len < 256 {
+        // SAFETY: caller guarantees valid non-overlapping ranges.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+        return;
+    }
+    let align_off = dst.addr().wrapping_neg() & 31;
+    let mut i = 0;
+    if align_off > 0 {
+        // SAFETY: align_off < 32 <= len.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, align_off) };
+        i = align_off;
+    }
+    while i + 128 <= len {
+        // SAFETY: dst + i is 32-byte aligned and i + 128 <= len.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.add(i).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(i + 32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src.add(i + 64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src.add(i + 96).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(i).cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(i + 32).cast::<__m256i>(), v1);
+            _mm256_stream_si256(dst.add(i + 64).cast::<__m256i>(), v2);
+            _mm256_stream_si256(dst.add(i + 96).cast::<__m256i>(), v3);
+        }
+        i += 128;
+    }
+    while i + 32 <= len {
+        // SAFETY: dst + i is 32-byte aligned and i + 32 <= len.
+        unsafe {
+            let v = _mm256_loadu_si256(src.add(i).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(i).cast::<__m256i>(), v);
+        }
+        i += 32;
+    }
+    if i < len {
+        // SAFETY: remainder < 32 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src.add(i), dst.add(i), len - i) };
+    }
+}
+
+/// Store fence to pair with [`copy_to_wc_stream`].
+#[inline]
+pub(crate) fn stream_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is guaranteed on x86_64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
 }
 
 /// Puts `now` at `dst` where it differs from `was`, whole dwords (as `dst`
@@ -490,6 +1052,12 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if (fast_copies() || copies_mt()) && avx2_bmi1() {
+        let limit = small_copy();
+        let limit = if limit == 0 { SMALL_COPY_ON } else { limit };
+        // SAFETY: a fault on either side leaves through `victory_safe_copy_fast_failed`.
+        return unsafe { victory_safe_copy_fast(dst, src, len, limit) != 0 };
+    }
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { copy_under(dst, src, len, small_copy()) }
@@ -544,6 +1112,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
     }
+    let (from, to) = (victory_safe_copy_fast_at as *const () as usize, victory_safe_copy_fast_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_fast_failed as *const () as usize);
+    }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_put_failed as *const () as usize);
@@ -552,8 +1124,21 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
     }
+    for (from, to) in [
+        (victory_safe_changed_fast_at1 as *const () as usize, victory_safe_changed_fast_after1 as *const () as usize),
+        (victory_safe_changed_fast_at4 as *const () as usize, victory_safe_changed_fast_after4 as *const () as usize),
+        (victory_safe_changed_fast_at_tail as *const () as usize, victory_safe_changed_fast_after_tail as *const () as usize),
+    ] {
+        if (from..to).contains(&at) {
+            return Some(victory_safe_changed_fast_failed as *const () as usize);
+        }
+    }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_merge_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_merge_fast_at as *const () as usize, victory_safe_merge_fast_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_merge_fast_failed as *const () as usize)
 }
 
 #[cfg(test)]
@@ -1096,5 +1681,1274 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn changed_fast_matches_changed_across_alignments_and_densities() {
+        assert!(on());
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+        let mut title_buf = vec![0u8; 4096 * 32 + 256];
+        let mut base_seen = vec![0u8; 4096 * 32 + 256];
+        for b in &mut base_seen {
+            *b = next() as u8;
+        }
+        // Test empty, small, exact multiples of 4, non-multiples, and full 64 KiB page (2048 records),
+        // across 32-byte offsets 0/32/64/96 and unaligned offsets 1/16.
+        for &offset in &[0usize, 32, 64, 96, 1, 16] {
+            for &count in &[0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 2048] {
+                for &density in &[0usize, 1, 5, 50, 100] {
+                    let bytes = count * 32;
+                    title_buf[offset..offset + bytes].copy_from_slice(&base_seen[offset..offset + bytes]);
+                    for r in 0..count {
+                        if density == 100 || (density > 0 && next() % 100 < density) {
+                            let byte = next() % 32;
+                            title_buf[offset + r * 32 + byte] ^= 1 + (next() % 255) as u8;
+                        }
+                    }
+                    let mut seen_old = base_seen[offset..offset + bytes].to_vec();
+                    let mut seen_new = seen_old.clone();
+                    let words = count.div_ceil(64).max(1);
+                    let mut bits_old = vec![0u64; words];
+                    let mut bits_new = vec![0u64; words];
+                    // SAFETY: buffers cover `count * 32` bytes and `bits` covers `count.div_ceil(64)` words.
+                    let ok_old = unsafe { changed(title_buf.as_ptr().add(offset), seen_old.as_mut_ptr(), count, &mut bits_old) };
+                    let ok_new = unsafe { changed_fast(title_buf.as_ptr().add(offset), seen_new.as_mut_ptr(), count, &mut bits_new) };
+                    assert!(ok_old && ok_new);
+                    assert_eq!(bits_new, bits_old, "bits mismatch at offset={offset} count={count} density={density}");
+                    assert_eq!(seen_new, seen_old, "seen mismatch at offset={offset} count={count} density={density}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_copies_unset_is_off() {
+        // Without VICTORY_FAST_COPIES set in env, fast_copies() must be false.
+        assert!(!fast_copies(), "VICTORY_FAST_COPIES must default to off");
+        let _on = TestFastCopies::set(true);
+        assert!(fast_copies());
+        let _off = TestFastCopies::set(false);
+        assert!(!fast_copies());
+    }
+
+    #[test]
+    fn fast_copies_merge_matches_default_on_random_inputs() {
+        assert!(on());
+        let pages_off = Pages::new(1 << 12);
+        let pages_on = Pages::new(1 << 12);
+        let mut seed = 0x5EED_1234u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..4000u32 {
+            let at = random() as usize % 96;
+            let len = random() as usize % 512;
+            let (from, to) = (at, (at + len).min(4096));
+            let n = to - from;
+            let base: Vec<u8> = (0..4096).map(|_| random() as u8).collect();
+            let was: Vec<u8> = base[from..to].to_vec();
+            let mut held_off = was.clone();
+            let mut held_on = was.clone();
+            let mut now = was.clone();
+            let mut title_init = base.clone();
+            // Mix sparse, partial-block, full-block, and unchanged cases.
+            let mode_pat = round % 5;
+            if mode_pat != 0 {
+                let stride = match mode_pat {
+                    1 => 1,
+                    2 => 7,
+                    3 => 37,
+                    _ => 113,
+                };
+                for i in (0..n).step_by(stride) {
+                    if random() % 3 != 0 {
+                        now[i] ^= (random() as u8) | 1;
+                    }
+                }
+            }
+            // Concurrent title writes on some bytes.
+            for i in (0..n).step_by(19) {
+                if random() % 2 == 0 {
+                    title_init[from + i] ^= 0x3C;
+                }
+            }
+            // SAFETY: inside our allocations.
+            unsafe {
+                std::ptr::copy_nonoverlapping(title_init.as_ptr(), pages_off.0, 4096);
+                std::ptr::copy_nonoverlapping(title_init.as_ptr(), pages_on.0, 4096);
+                let res_off = {
+                    let _g = TestFastCopies::set(false);
+                    merge(pages_off.0.add(from), now.as_ptr(), held_off.as_mut_ptr(), n, false, false)
+                };
+                let res_on = {
+                    let _g = TestFastCopies::set(true);
+                    merge(pages_on.0.add(from), now.as_ptr(), held_on.as_mut_ptr(), n, false, false)
+                };
+                let t_off = std::slice::from_raw_parts(pages_off.0, 4096);
+                let t_on = std::slice::from_raw_parts(pages_on.0, 4096);
+                assert_eq!(res_on, res_off, "round {round} at {from} n {n}");
+                assert_eq!(held_on, held_off, "round {round} held at {from} n {n}");
+                assert_eq!(t_on, t_off, "round {round} title at {from} n {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_copies_merge_faults_match_default() {
+        assert!(on());
+        let pages = Pages::new(2 << 12);
+        let mut old = 0;
+        for (missing, take) in [(true, false), (true, true), (false, false), (false, true)] {
+            for (at, len) in [(0usize, 4096usize), (32, 256), (4, 64), (7, 1), (40, 100)] {
+                let was = vec![1u8; len];
+                let mut now = was.clone();
+                now[len - 1] = 9;
+                let (mut held_off, mut held_on) = (was.clone(), was.clone());
+                // SAFETY: our allocation.
+                let (done_off, done_on) = unsafe {
+                    if missing {
+                        VirtualFree(pages.0.cast(), 4096, MEM_DECOMMIT);
+                    } else {
+                        VirtualProtect(pages.0.cast(), 4096, PAGE_READONLY, &mut old);
+                    }
+                    let done_off = {
+                        let _g = TestFastCopies::set(false);
+                        merge(pages.0.add(at), now.as_ptr(), held_off.as_mut_ptr(), len, take, false)
+                    };
+                    let done_on = {
+                        let _g = TestFastCopies::set(true);
+                        merge(pages.0.add(at), now.as_ptr(), held_on.as_mut_ptr(), len, take, false)
+                    };
+                    VirtualAlloc(pages.0.cast(), 4096, MEM_COMMIT, PAGE_READWRITE);
+                    VirtualProtect(pages.0.cast(), 4096, PAGE_READWRITE, &mut old);
+                    (done_off, done_on)
+                };
+                assert_eq!(done_on, done_off, "{missing} {take} {at} {len}");
+                assert_eq!(held_on, held_off, "{missing} {take} {at} {len}");
+                assert!(!done_on.there);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_copies_merge_concurrent_writers() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        assert!(on());
+        let _g = TestFastCopies::set(true);
+        let pages = Pages::new(1 << 12);
+        let base = pages.0 as usize;
+        // SAFETY: committed, aligned memory.
+        let dword = |i: usize| unsafe { &*((base + i * 4) as *const AtomicU32) };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..2usize)
+                .map(|w| {
+                    let stop = &stop;
+                    s.spawn(move || {
+                        let mut value = 1u32;
+                        while !stop.load(Ordering::Relaxed) {
+                            for i in (w..1024).step_by(4) {
+                                assert_eq!(dword(i).load(Ordering::Relaxed), value - 1, "dword {i}");
+                                dword(i).store(value, Ordering::Relaxed);
+                            }
+                            value += 1;
+                        }
+                    })
+                })
+                .collect();
+            let mut held = vec![0u8; 4096];
+            for round in 1..3000u32 {
+                let mut now = held.clone();
+                for i in (2..1024).step_by(4) {
+                    if i * 7 % 5 != round as usize % 5 {
+                        now[i * 4..i * 4 + 4].copy_from_slice(&(round + i as u32).to_le_bytes());
+                    }
+                }
+                // SAFETY: the allocation, whole.
+                let done = unsafe { merge(base as *mut u8, now.as_ptr(), held.as_mut_ptr(), 4096, false, false) };
+                assert!(done.there);
+                for i in (2..1024).step_by(4) {
+                    let expect = u32::from_le_bytes(now[i * 4..i * 4 + 4].try_into().unwrap());
+                    assert_eq!(dword(i).load(Ordering::Relaxed), expect);
+                }
+                for i in (3..1024).step_by(4) {
+                    assert_eq!(dword(i).load(Ordering::Relaxed), 0);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            for w in writers {
+                w.join().expect("no write was undone");
+            }
+        });
+    }
+
+    #[test]
+    fn fast_copies_copy_and_faults() {
+        assert!(on());
+        let _g = TestFastCopies::set(true);
+        let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
+        a.fill();
+        for len in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 513, 1023, 1024, 1025, 4096, 60_000] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
+                // SAFETY: inside our allocations.
+                unsafe {
+                    std::ptr::write_bytes(b.0, 0xEE, b.1);
+                    assert!(copy(b.0.add(da), a.0.add(sa), len));
+                    let (to, from) = (std::slice::from_raw_parts(b.0, b.1), std::slice::from_raw_parts(a.0, a.1));
+                    assert_eq!(to[da..da + len], from[sa..sa + len]);
+                    assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
+                }
+            }
+        }
+        // Fault checks across the AVX2 small-copy and rep-movsb paths.
+        let (p, q) = (Pages::new(3 << 12), Pages::new(3 << 12));
+        p.fill();
+        let mut old = 0;
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualProtect(p.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            assert!(!copy(q.0, p.0.add(4096 - 48), 96));
+            assert!(!copy(q.0, p.0.add(4096 - 12), 24));
+            assert!(!copy(q.0, p.0.add(4096 - 1), 2));
+            assert!(!copy(q.0, p.0, 8192));
+            assert!(copy(q.0, p.0.add(4096 - 64), 64));
+            VirtualProtect(p.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+            VirtualProtect(q.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old);
+            assert!(!copy(q.0.add(4096 - 32), p.0, 64));
+            assert!(!copy(q.0, p.0, 8192));
+            VirtualProtect(q.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+        }
+    }
+
+    #[test]
+    fn changed_fast_faults_cleanly_at_page_boundary() {
+        assert!(on());
+        let pages = Pages::new(3 << 12);
+        pages.fill();
+        let mut old_prot = 0;
+        // Make the middle 4 KiB page unreadable.
+        // SAFETY: page 1 of our 3-page allocation.
+        unsafe { VirtualProtect(pages.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old_prot) };
+        // Start at 32-byte offsets 0, 32, 64, 96 inside page 0 and scan across into page 1.
+        for &slot_off in &[0usize, 1, 2, 3] {
+            let start_off = slot_off * 32;
+            let readable = (4096 - start_off) / 32;
+            let total = readable + 128; // crosses into forbidden page 1
+            let mut seen_old = vec![0u8; total * 32];
+            let mut seen_new = vec![0u8; total * 32];
+            let mut bits_old = vec![0u64; total.div_ceil(64)];
+            let mut bits_new = vec![0u64; total.div_ceil(64)];
+            // SAFETY: page 0 is readable, page 1 is PAGE_NOACCESS (caught by failing_exit).
+            let ok_old = unsafe { changed(pages.0.add(start_off), seen_old.as_mut_ptr(), total, &mut bits_old) };
+            let ok_new = unsafe { changed_fast(pages.0.add(start_off), seen_new.as_mut_ptr(), total, &mut bits_new) };
+            assert!(!ok_old && !ok_new, "expected fault at slot_off={slot_off}");
+            assert_eq!(bits_new, bits_old, "fault bits mismatch at slot_off={slot_off}");
+            assert_eq!(seen_new, seen_old, "fault seen mismatch at slot_off={slot_off}");
+            // Every readable record before the fault must have been copied and marked changed.
+            for r in 0..readable {
+                assert_ne!(bits_new[r / 64] & (1u64 << (r % 64)), 0, "record {r} missed at slot_off={slot_off}");
+            }
+            for r in readable..total {
+                assert_eq!(bits_new[r / 64] & (1u64 << (r % 64)), 0, "record {r} past fault set at slot_off={slot_off}");
+            }
+        }
+        // SAFETY: restore protection before Drop frees the pages.
+        unsafe { VirtualProtect(pages.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old_prot) };
+    }
+
+    /// CPU microbenchmark (ignored): compare `changed` vs `changed_fast` on a
+    /// realistic frame of 256 dirty 64 KiB pages (524,288 x 32-byte slots = 16 MiB)
+    /// at 0%, 5% (measured game rate), and 20% changed density.
+    #[test]
+    #[ignore]
+    fn changed_fast_timing() {
+        assert!(on());
+        const PAGES: usize = 256;
+        const PER_PAGE: usize = 2048;
+        const TOTAL_BYTES: usize = PAGES * PER_PAGE * 32; // 16 MiB
+        let title = Pages::new(TOTAL_BYTES);
+        title.fill();
+        let mut base_seen = vec![0u8; TOTAL_BYTES];
+        // SAFETY: `title` holds `TOTAL_BYTES`.
+        unsafe { std::ptr::copy_nonoverlapping(title.0, base_seen.as_mut_ptr(), TOTAL_BYTES) };
+        let mut seen = vec![0u8; TOTAL_BYTES];
+        let mut bits = vec![0u64; PER_PAGE.div_ceil(64)];
+        for &pct in &[0usize, 5, 20] {
+            // Prepare title with `pct`% records changed.
+            let mut mut_title = base_seen.clone();
+            if pct > 0 {
+                let stride = (100 / pct).max(1);
+                for r in (0..PAGES * PER_PAGE).step_by(stride) {
+                    mut_title[r * 32] ^= 0x5A;
+                }
+            }
+            let title_ptr = mut_title.as_ptr();
+            let mut measure = |fast: bool, iters: usize| -> f64 {
+                let mut best = f64::MAX;
+                for _ in 0..iters {
+                    seen.copy_from_slice(&base_seen);
+                    let t0 = std::time::Instant::now();
+                    for p in 0..PAGES {
+                        bits.fill(0);
+                        let off = p * PER_PAGE * 32;
+                        // SAFETY: within `mut_title` and `seen`.
+                        let ok = unsafe {
+                            if fast {
+                                changed_fast(title_ptr.add(off), seen.as_mut_ptr().add(off), PER_PAGE, &mut bits)
+                            } else {
+                                changed(title_ptr.add(off), seen.as_mut_ptr().add(off), PER_PAGE, &mut bits)
+                            }
+                        };
+                        assert!(ok);
+                    }
+                    best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                best
+            };
+            let old_ms = measure(false, 8);
+            let new_ms = measure(true, 8);
+            println!(
+                "changed_fast_timing ({PAGES} pages / 16 MiB, {pct:>2}% changed): old={old_ms:.3} ms, fast={new_ms:.3} ms, speedup={:.2}x ({:.1}% less)",
+                old_ms / new_ms,
+                (1.0 - new_ms / old_ms) * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn fast_copies_differ_first_matches_differ() {
+        for len in [0usize, 1, 31, 32, 33, 127, 128, 129, 256, 4096] {
+            let a = vec![7u8; len];
+            // SAFETY: valid slices.
+            assert_eq!(unsafe { differ_first(a.as_ptr(), a.as_ptr(), len) }, None);
+            for at in (0..len).step_by(if len > 256 { 13 } else { 1 }) {
+                let mut b = a.clone();
+                b[at] = 8;
+                // SAFETY: valid slices.
+                let first = unsafe { differ_first(a.as_ptr(), b.as_ptr(), len) };
+                assert_eq!(first, Some((at / 32) * 32), "len={len} at={at}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_copies_wc_stream_byte_identical() {
+        let src: Vec<u8> = (0usize..131_072 + 128).map(|i| (i.wrapping_mul(37).wrapping_add(11)) as u8).collect();
+        let mut dst = vec![0xA5u8; src.len() + 128];
+        for len in [0usize, 1, 7, 31, 32, 63, 64, 127, 128, 255, 256, 257, 300, 512, 1023, 4096, 65_536, 131_072] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (16, 3), (31, 7), (32, 19)] {
+                dst.fill(0xA5);
+                // SAFETY: valid non-overlapping buffers.
+                unsafe {
+                    copy_to_wc_stream(dst.as_mut_ptr().add(da), src.as_ptr().add(sa), len);
+                    stream_fence();
+                }
+                assert_eq!(&dst[da..da + len], &src[sa..sa + len], "len={len} da={da} sa={sa}");
+                assert!(dst[..da].iter().all(|&x| x == 0xA5));
+                assert!(dst[da + len..da + len + 64].iter().all(|&x| x == 0xA5));
+            }
+        }
+    }
+
+    /// Lightweight (~300 ms in release) timing report covering merge (14 MB),
+    /// WB->WC copies (22 MB + 470k scatter words in real PAGE_WRITECOMBINE RAM),
+    /// and small safecopy::copy so every test run captures real hardware numbers.
+    #[test]
+    fn fast_copies_timing_report() {
+        use windows_sys::Win32::System::Memory::PAGE_WRITECOMBINE;
+        assert!(on());
+        // 1. Merge 14.0 MB (3,556 x 4 KiB pages, 41% changed, sparse/partial/full dwords)
+        const PAGES_TOTAL: usize = 3556;
+        const BYTES: usize = PAGES_TOTAL * 4096;
+        let title_buf = Pages::new(BYTES);
+        let now_buf = Pages::new(BYTES);
+        let held_init = Pages::new(BYTES);
+        let held_buf = Pages::new(BYTES);
+        title_buf.fill();
+        // SAFETY: valid allocations.
+        unsafe {
+            std::ptr::copy_nonoverlapping(title_buf.0, held_init.0, BYTES);
+            std::ptr::copy_nonoverlapping(title_buf.0, now_buf.0, BYTES);
+            let mut seed = 0x1234_5678u32;
+            for p in 0..PAGES_TOTAL {
+                if p * 100 % 243 >= 100 {
+                    continue;
+                }
+                let base = p * 4096;
+                for b in (0..128).step_by(4) {
+                    let mask = match b % 16 {
+                        0 => 0x01u8,
+                        4 => 0x03u8,
+                        8 => 0x0Fu8,
+                        _ => 0xFFu8,
+                    };
+                    for d in 0..8 {
+                        if (mask >> d) & 1 != 0 {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 17;
+                            seed ^= seed << 5;
+                            std::ptr::copy_nonoverlapping(seed.to_le_bytes().as_ptr(), now_buf.0.add(base + b * 32 + d * 4), 4);
+                        }
+                    }
+                }
+            }
+        }
+        let run_merge = |fast: bool, threads: usize| -> (f64, u64, u64) {
+            let mut best_ms = f64::MAX;
+            let (mut tb, mut td) = (0, 0);
+            for _ in 0..3 {
+                // SAFETY: reset buffers.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(held_init.0, held_buf.0, BYTES);
+                    std::ptr::copy_nonoverlapping(held_init.0, title_buf.0, BYTES);
+                }
+                let t0 = std::time::Instant::now();
+                let blk = std::sync::atomic::AtomicU64::new(0);
+                let dw = std::sync::atomic::AtomicU64::new(0);
+                let (t_a, n_a, h_a) = (title_buf.0 as usize, now_buf.0 as usize, held_buf.0 as usize);
+                let per = PAGES_TOTAL.div_ceil(threads);
+                std::thread::scope(|s| {
+                    for tid in 0..threads {
+                        let (lo, hi) = (tid * per, ((tid + 1) * per).min(PAGES_TOTAL));
+                        let (blk, dw) = (&blk, &dw);
+                        s.spawn(move || {
+                            let _g = TestFastCopies::set(fast);
+                            let (mut lb, mut ld) = (0u64, 0u64);
+                            for p in lo..hi {
+                                let off = p * 4096;
+                                // SAFETY: disjoint pages.
+                                let m = unsafe { merge((t_a + off) as *mut u8, (n_a + off) as *const u8, (h_a + off) as *mut u8, 4096, false, false) };
+                                lb += m.new;
+                                ld += m.dwords;
+                            }
+                            blk.fetch_add(lb, std::sync::atomic::Ordering::Relaxed);
+                            dw.fetch_add(ld, std::sync::atomic::Ordering::Relaxed);
+                        });
+                    }
+                });
+                best_ms = best_ms.min(t0.elapsed().as_secs_f64() * 1e3);
+                tb = blk.into_inner();
+                td = dw.into_inner();
+            }
+            (best_ms, tb, td)
+        };
+        let (m1_off, b_off, d_off) = run_merge(false, 1);
+        let (m1_on, b_on, d_on) = run_merge(true, 1);
+        assert_eq!((b_off, d_off), (b_on, d_on));
+        let (m6_off, _, _) = run_merge(false, 6);
+        let (m6_on, _, _) = run_merge(true, 6);
+        println!("TIMING merge_14MB (blk={b_off} dw={d_off}): 1T {m1_off:.3}->{m1_on:.3}ms ({:.2}x), 6T {m6_off:.3}->{m6_on:.3}ms ({:.2}x)", m1_off / m1_on, m6_off / m6_on);
+
+        // 2. Real PAGE_WRITECOMBINE destination (24 MB moves + 470k scatter words + 256B small copy)
+        const WC_LEN: usize = 32 << 20;
+        // SAFETY: plain VirtualAlloc with PAGE_WRITECOMBINE.
+        let wc_ptr = unsafe { VirtualAlloc(std::ptr::null(), WC_LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE) } as *mut u8;
+        if !wc_ptr.is_null() {
+            let wb_src = Pages::new(WC_LEN);
+            wb_src.fill();
+            // 22 MB in 999 runs WB -> WC (6T)
+            let mut moves = Vec::with_capacity(999);
+            let mut d_off = 0usize;
+            for i in 0..999usize {
+                let len = if i % 10 == 0 { 128 << 10 } else { 10 << 10 };
+                let s_off = (i * 29_696) % (WC_LEN - len);
+                moves.push((wb_src.0 as usize + s_off, wc_ptr as usize + d_off, len));
+                d_off = (d_off + len).next_multiple_of(16);
+            }
+            let mb = moves.iter().map(|m| m.2).sum::<usize>() as f64 / 1e6;
+            let time_mv = |stream: bool| -> f64 {
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    let per = moves.len().div_ceil(6);
+                    std::thread::scope(|s| {
+                        for tid in 0..6usize {
+                            let sl = &moves[tid * per..((tid + 1) * per).min(moves.len())];
+                            s.spawn(move || {
+                                for &(f, t, l) in sl {
+                                    unsafe {
+                                        if stream { copy_to_wc_stream(t as *mut u8, f as *const u8, l); }
+                                        else { std::ptr::copy_nonoverlapping(f as *const u8, t as *mut u8, l); }
+                                    }
+                                }
+                                if stream { stream_fence(); }
+                            });
+                        }
+                    });
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                best
+            };
+            let mv_std = time_mv(false);
+            let mv_nt = time_mv(true);
+            println!("TIMING send_moves_{mb:.1}MB_WC_6T: memcpy {mv_std:.3}ms ({:.1}GB/s) vs vmovntdq {mv_nt:.3}ms ({:.1}GB/s)", mb / mv_std, mb / mv_nt);
+
+            // 108k short ranges (~475k words) direct vs buffered(nt) WB -> WC (1T)
+            let mut ranges = Vec::with_capacity(108_000);
+            let mut off = 0usize;
+            for i in 0..108_000usize {
+                let len = ([1, 2, 4, 8, 7][i % 5]) * 4;
+                if off + len > WC_LEN { off = (i * 16) % (WC_LEN - 256); }
+                ranges.push((off, off + len));
+                off += len + 16;
+            }
+            let mut best_dir = f64::MAX;
+            let mut best_buf = f64::MAX;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                let mut to = wc_ptr as *mut [u32; 2];
+                for &(a, b) in &ranges {
+                    for o in (a..b).step_by(4) {
+                        unsafe {
+                            let w = ((wb_src.0 as usize + o) as *const u32).read_unaligned();
+                            to.write([o as u32, w]);
+                            to = to.add(1);
+                        }
+                    }
+                }
+                best_dir = best_dir.min(t0.elapsed().as_secs_f64() * 1e3);
+
+                let t0 = std::time::Instant::now();
+                #[repr(C, align(32))]
+                struct St([u64; 64]);
+                let mut st = St([0u64; 64]);
+                let mut c = 0usize;
+                let mut dst = wc_ptr;
+                for &(a, b) in &ranges {
+                    let mut o = a;
+                    while o < b {
+                        if c == 64 {
+                            unsafe { copy_to_wc_stream(dst, st.0.as_ptr().cast(), 512); dst = dst.add(512); }
+                            c = 0;
+                        }
+                        unsafe {
+                            let w = ((wb_src.0 as usize + o) as *const u32).read_unaligned();
+                            *st.0.get_unchecked_mut(c) = u64::from(o as u32) | (u64::from(w) << 32);
+                        }
+                        c += 1;
+                        o += 4;
+                    }
+                }
+                if c > 0 {
+                    unsafe { std::ptr::copy_nonoverlapping(st.0.as_ptr().cast::<u8>(), dst, c * 8); }
+                }
+                stream_fence();
+                best_buf = best_buf.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            println!("TIMING scatter_475k_WC_1T: direct {best_dir:.3}ms vs buffered_nt {best_buf:.3}ms ({:.2}x)", best_dir / best_buf);
+
+            // 8,192 x 256B small safecopy into WC
+            let time_sc = |fast: bool| -> f64 {
+                let _g = TestFastCopies::set(fast);
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    for i in 0..8192usize {
+                        let o = (i * 7919 % (WC_LEN / 256)) * 256;
+                        assert!(unsafe { copy(wc_ptr.add(o), wb_src.0.add(o), 256) });
+                    }
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                best
+            };
+            let sc_off = time_sc(false);
+            let sc_on = time_sc(true);
+            println!("TIMING safecopy_8192x256B_WC: rep_movsb {sc_off:.3}ms vs avx2 {sc_on:.3}ms ({:.2}x)", sc_off / sc_on);
+            // SAFETY: our VirtualAlloc.
+            unsafe { VirtualFree(wc_ptr.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn copies_mt_unset_is_off() {
+        assert!(on());
+        assert!(!copies_mt(), "VICTORY_COPIES_MT must be off when unset");
+        {
+            let _g = TestCopiesMt::on();
+            assert!(copies_mt());
+            let src = Pages::new(4096);
+            src.fill();
+            let dst_off = Pages::new(4096);
+            let dst_on = Pages::new(4096);
+            for len in [0usize, 1, 7, 16, 32, 64, 128, 256, 512, 1023, 1024, 4096] {
+                {
+                    let _off = TestCopiesMt::off();
+                    // SAFETY: valid page allocations.
+                    assert!(unsafe { copy(dst_off.0, src.0, len) });
+                }
+                // SAFETY: valid page allocations.
+                assert!(unsafe { copy(dst_on.0, src.0, len) });
+                // SAFETY: valid slices.
+                unsafe {
+                    assert_eq!(
+                        std::slice::from_raw_parts(dst_on.0, len),
+                        std::slice::from_raw_parts(dst_off.0, len),
+                        "safecopy::copy mismatch under VICTORY_COPIES_MT at len={len}"
+                    );
+                }
+            }
+        }
+        assert!(!copies_mt(), "TestCopiesMt drop must restore off state");
+    }
+
+    /// Scaling microbenchmark across 1, 2, 4, and 8 workers for all parallelized
+    /// `VICTORY_COPIES_MT=1` paths (land merge, big-copy refresh split, WB->WC
+    /// send moves + scatter, upload fills, and range join/card_runs).
+    #[test]
+    fn copies_mt_scaling_1_2_4_8() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_sys::Win32::System::Memory::PAGE_WRITECOMBINE;
+        assert!(on());
+        let _mt = TestCopiesMt::on();
+        let workers_list = [1usize, 2, 4, 8];
+        let fmt_row = |label: &str, ms: &[f64; 4]| {
+            println!(
+                "MT_SCALE {label}: 1W={:.3}ms (1.00x) | 2W={:.3}ms ({:.2}x) | 4W={:.3}ms ({:.2}x) | 8W={:.3}ms ({:.2}x)",
+                ms[0],
+                ms[1],
+                ms[0] / ms[1],
+                ms[2],
+                ms[0] / ms[2],
+                ms[3],
+                ms[0] / ms[3],
+            );
+        };
+
+        // 1. Land merge (14.0 MB across 224 x 64 KiB blocks, 41% changed pages, jobs_mt + atomic Pool)
+        {
+            const BLOCKS: usize = 224;
+            const BYTES: usize = BLOCKS * (64 << 10);
+            let title_buf = Pages::new(BYTES);
+            let now_buf = Pages::new(BYTES);
+            let held_init = Pages::new(BYTES);
+            let held_buf = Pages::new(BYTES);
+            title_buf.fill();
+            // SAFETY: valid page allocations.
+            unsafe {
+                std::ptr::copy_nonoverlapping(title_buf.0, held_init.0, BYTES);
+                std::ptr::copy_nonoverlapping(title_buf.0, now_buf.0, BYTES);
+                let mut seed = 0x1234_5678u32;
+                for p in 0..(BYTES / 4096) {
+                    if p * 100 % 243 >= 100 {
+                        continue;
+                    }
+                    let base = p * 4096;
+                    for b in (0..128).step_by(4) {
+                        let mask = match b % 16 {
+                            0 => 0x01u8,
+                            4 => 0x03u8,
+                            8 => 0x0Fu8,
+                            _ => 0xFFu8,
+                        };
+                        for d in 0..8 {
+                            if (mask >> d) & 1 != 0 {
+                                seed ^= seed << 13;
+                                seed ^= seed >> 17;
+                                seed ^= seed << 5;
+                                std::ptr::copy_nonoverlapping(
+                                    seed.to_le_bytes().as_ptr(),
+                                    now_buf.0.add(base + b * 32 + d * 4),
+                                    4,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let pieces: Vec<(usize, usize)> = (0..BLOCKS).map(|b| (b * (64 << 10), 64 << 10)).collect();
+            let mut times = [0.0f64; 4];
+            let mut ref_dw = None;
+            for (wi, &w) in workers_list.iter().enumerate() {
+                let jobs = crate::land::jobs_mt(&pieces, w);
+                let mut best = f64::MAX;
+                for _ in 0..4 {
+                    // SAFETY: reset working buffers.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(held_init.0, held_buf.0, BYTES);
+                        std::ptr::copy_nonoverlapping(held_init.0, title_buf.0, BYTES);
+                    }
+                    let dw = AtomicU64::new(0);
+                    let (t_a, n_a, h_a) = (title_buf.0 as usize, now_buf.0 as usize, held_buf.0 as usize);
+                    let t0 = std::time::Instant::now();
+                    crate::land::test_pool_each(w, jobs.len(), &|j| {
+                        let mut local_dw = 0u64;
+                        for &(off, len) in &pieces[jobs[j].clone()] {
+                            let mut p = 0;
+                            while p < len {
+                                // SAFETY: disjoint 64 KiB blocks per job.
+                                let m = unsafe {
+                                    merge(
+                                        (t_a + off + p) as *mut u8,
+                                        (n_a + off + p) as *const u8,
+                                        (h_a + off + p) as *mut u8,
+                                        4096,
+                                        false,
+                                        false,
+                                    )
+                                };
+                                local_dw += m.dwords;
+                                p += 4096;
+                            }
+                        }
+                        dw.fetch_add(local_dw, Ordering::Relaxed);
+                    });
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                    let got = dw.into_inner();
+                    if let Some(expect) = ref_dw {
+                        assert_eq!(got, expect, "land merge dwords mismatch at {w} workers");
+                    } else {
+                        ref_dw = Some(got);
+                    }
+                }
+                times[wi] = best;
+            }
+            fmt_row("land_merge_14MB", &times);
+        }
+
+        // 2. Big-copy refresh split (8.0 MB title -> shadow in 64 KiB parts)
+        {
+            const BYTES: usize = 8 << 20;
+            const PART: usize = 64 << 10;
+            const PARTS: usize = BYTES / PART;
+            let src = Pages::new(BYTES);
+            let dst = Pages::new(BYTES);
+            src.fill();
+            let mut times = [0.0f64; 4];
+            for (wi, &w) in workers_list.iter().enumerate() {
+                let mut best = f64::MAX;
+                let (s_a, d_a) = (src.0 as usize, dst.0 as usize);
+                for _ in 0..5 {
+                    let t0 = std::time::Instant::now();
+                    crate::land::test_pool_each(w, PARTS, &|i| {
+                        let _g = TestCopiesMt::on();
+                        let off = i * PART;
+                        // SAFETY: disjoint 64 KiB parts.
+                        assert!(unsafe { copy((d_a + off) as *mut u8, (s_a + off) as *const u8, PART) });
+                    });
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                times[wi] = best;
+            }
+            fmt_row("refresh_split_8MB", &times);
+        }
+
+        // 3 & 4. Real PAGE_WRITECOMBINE: send WB->WC (22.3 MB moves + 475k scatter words) and upload fills
+        const WC_LEN: usize = 32 << 20;
+        // SAFETY: VirtualAlloc with PAGE_WRITECOMBINE.
+        let wc_ptr = unsafe { VirtualAlloc(std::ptr::null(), WC_LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE) } as *mut u8;
+        if !wc_ptr.is_null() {
+            let wb_src = Pages::new(WC_LEN);
+            wb_src.fill();
+
+            // 3. Send WB -> WC: 22.3 MB moves (64 KiB tasks, vmovntdq) + 108k short ranges (475k words, 1024-run chunks)
+            let mut moves = Vec::with_capacity(999);
+            let mut d_off = 0usize;
+            for i in 0..999usize {
+                let len = if i % 10 == 0 { 128 << 10 } else { 10 << 10 };
+                let s_off = (i * 29_696) % (WC_LEN - len);
+                moves.push((wb_src.0 as usize + s_off, wc_ptr as usize + d_off, len));
+                d_off = (d_off + len).next_multiple_of(16);
+            }
+            let scatter_base = d_off.next_multiple_of(64);
+            let mut ranges = Vec::with_capacity(108_000);
+            let mut r_off = 0usize;
+            for i in 0..108_000usize {
+                let len = ([1, 2, 4, 8, 7][i % 5]) * 4;
+                if r_off + len > WC_LEN {
+                    r_off = (i * 16) % (WC_LEN - 256);
+                }
+                ranges.push((r_off, r_off + len));
+                r_off += len + 16;
+            }
+            // Precompute 1024-run scatter chunks + 64 KiB move tasks
+            let mut scatter_tasks: Vec<(&[(usize, usize)], usize)> = Vec::new();
+            let mut s_dst = wc_ptr as usize + scatter_base;
+            for part in ranges.chunks(1024) {
+                let words: usize = part.iter().map(|&(a, b)| (b - a) / 4).sum();
+                scatter_tasks.push((part, s_dst));
+                s_dst += words * 8;
+            }
+            let mut move_pieces: Vec<(usize, usize, usize)> = Vec::new();
+            let mut move_tasks: Vec<(usize, usize)> = Vec::new();
+            let (mut ts, mut tb) = (0usize, 0usize);
+            for &(mut f, mut t, mut l) in &moves {
+                while l > (64 << 10) {
+                    if tb > 0 {
+                        move_tasks.push((ts, move_pieces.len()));
+                        ts = move_pieces.len();
+                        tb = 0;
+                    }
+                    move_pieces.push((f, t, 64 << 10));
+                    move_tasks.push((ts, move_pieces.len()));
+                    ts = move_pieces.len();
+                    f += 64 << 10;
+                    t += 64 << 10;
+                    l -= 64 << 10;
+                }
+                if l > 0 {
+                    if tb > 0 && tb + l > (64 << 10) {
+                        move_tasks.push((ts, move_pieces.len()));
+                        ts = move_pieces.len();
+                        tb = 0;
+                    }
+                    move_pieces.push((f, t, l));
+                    tb += l;
+                }
+            }
+            if ts < move_pieces.len() {
+                move_tasks.push((ts, move_pieces.len()));
+            }
+            let n_sc = scatter_tasks.len();
+            let total_send_tasks = n_sc + move_tasks.len();
+            let src_base = wb_src.0 as usize;
+            let mut times = [0.0f64; 4];
+            for (wi, &w) in workers_list.iter().enumerate() {
+                let mut best = f64::MAX;
+                for _ in 0..4 {
+                    let t0 = std::time::Instant::now();
+                    crate::land::test_pool_each(w, total_send_tasks, &|idx| {
+                        if idx < n_sc {
+                            let (part, to) = scatter_tasks[idx];
+                            let mut dst = to as *mut u64;
+                            for &(a, b) in part {
+                                let mut o = a;
+                                while o < b {
+                                    // SAFETY: valid WB source and WC destination.
+                                    unsafe {
+                                        let word = ((src_base + o) as *const u32).read_unaligned();
+                                        dst.write(u64::from(o as u32) | (u64::from(word) << 32));
+                                        dst = dst.add(1);
+                                    }
+                                    o += 4;
+                                }
+                            }
+                        } else {
+                            let (lo, hi) = move_tasks[idx - n_sc];
+                            for &(f, t, l) in &move_pieces[lo..hi] {
+                                // SAFETY: disjoint WC destination slices.
+                                unsafe { copy_to_wc_stream(t as *mut u8, f as *const u8, l) };
+                            }
+                            stream_fence();
+                        }
+                    });
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                times[wi] = best;
+            }
+            fmt_row("send_22MB_plus_475k_WC", &times);
+
+            // 4. Upload fills (2,048 x 256 B + 8 x 256 KiB = 2.5 MB -> WC via safecopy::copy)
+            let mut fill_pieces: Vec<(usize, usize, usize)> = Vec::new();
+            let mut dst_cur = 0usize;
+            for i in 0..2048usize {
+                let s = (i * 512) % (WC_LEN - 256);
+                fill_pieces.push((wc_ptr as usize + dst_cur, wb_src.0 as usize + s, 256));
+                dst_cur += 256;
+            }
+            for i in 0..32usize {
+                // 8 x 256 KiB split into 32 x 64 KiB pieces
+                let s = (i * (64 << 10)) % (WC_LEN - (64 << 10));
+                fill_pieces.push((wc_ptr as usize + dst_cur, wb_src.0 as usize + s, 64 << 10));
+                dst_cur += 64 << 10;
+            }
+            let mut fill_tasks: Vec<(usize, usize)> = Vec::new();
+            let mut i = 0;
+            while i < 2048 {
+                fill_tasks.push((i, (i + 32).min(2048)));
+                i += 32;
+            }
+            for k in 2048..fill_pieces.len() {
+                fill_tasks.push((k, k + 1));
+            }
+            let mut times = [0.0f64; 4];
+            for (wi, &w) in workers_list.iter().enumerate() {
+                let mut best = f64::MAX;
+                for _ in 0..5 {
+                    let t0 = std::time::Instant::now();
+                    crate::land::test_pool_each(w, fill_tasks.len(), &|t| {
+                        let _g = TestCopiesMt::on();
+                        let (lo, hi) = fill_tasks[t];
+                        for &(d, s, l) in &fill_pieces[lo..hi] {
+                            // SAFETY: disjoint WC slices.
+                            assert!(unsafe { copy(d as *mut u8, s as *const u8, l) });
+                        }
+                    });
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                times[wi] = best;
+            }
+            fmt_row("upload_fills_2.5MB_WC", &times);
+
+            // SAFETY: our VirtualAlloc.
+            unsafe { VirtualFree(wc_ptr.cast(), 0, MEM_RELEASE) };
+        }
+
+        // 5. Range pipeline: joined_mt_on (108,475 ranges across 6 unsorted stretches) + card_runs_sorted_mt_raw
+        {
+            let mut raw = Vec::with_capacity(108_475);
+            for stretch in (0..6usize).rev() {
+                let base = stretch * 4_000_000;
+                let mut at = base;
+                for i in 0..18_080usize {
+                    let len = ([1, 2, 4, 8, 7][i % 5]) * 4;
+                    raw.push((at, at + len));
+                    at += len + 16;
+                }
+            }
+            let mut times_join = [0.0f64; 4];
+            let mut times_runs = [0.0f64; 4];
+            let mut joined_ref = Vec::new();
+            for (wi, &w) in workers_list.iter().enumerate() {
+                let mut best_j = f64::MAX;
+                for _ in 0..4 {
+                    let input = raw.clone();
+                    let t0 = std::time::Instant::now();
+                    let res = crate::shadow::joined_mt_on(input, w, |n, f| crate::land::test_pool_each(w, n, f));
+                    best_j = best_j.min(t0.elapsed().as_secs_f64() * 1e3);
+                    if wi == 0 {
+                        joined_ref = res;
+                    } else {
+                        assert_eq!(res.len(), joined_ref.len());
+                    }
+                }
+                times_join[wi] = best_j;
+
+                let mut best_r = f64::MAX;
+                let mut runs_ref_len = None;
+                for _ in 0..6 {
+                    let t0 = std::time::Instant::now();
+                    let runs = crate::shadow::card_runs_sorted_mt_raw(
+                        0x1000,
+                        64 << 20,
+                        &joined_ref,
+                        w,
+                        |n, f| crate::land::test_pool_each(w, n, f),
+                    );
+                    best_r = best_r.min(t0.elapsed().as_secs_f64() * 1e3);
+                    if let Some(exp) = runs_ref_len {
+                        assert_eq!(runs.len(), exp);
+                    } else {
+                        runs_ref_len = Some(runs.len());
+                    }
+                }
+                times_runs[wi] = best_r;
+            }
+            fmt_row("joined_mt_108k_ranges", &times_join);
+            fmt_row("card_runs_mt_108k_ranges", &times_runs);
+        }
+    }
+
+    /// CPU microbenchmark for `VICTORY_FAST_COPIES=1` on this hardware
+    /// (run with `--release -- --ignored --nocapture cpu_copies_bench`).
+    #[test]
+    #[ignore]
+    fn cpu_copies_bench() {
+        assert!(on());
+        let host = crate::host::host();
+        println!("=== cpu-copies microbenchmark (AVX2+BMI1={}) ===", avx2_bmi1());
+
+        // 1. Copy-back merge (realistic HEAVY frame: 346 pieces = 3,556 x 4 KiB pages = 14.0 MB;
+        //    59% unchanged pages, 41% changed pages with ~1.4 MB in 32B blocks, ~1.14 MB in dwords).
+        {
+            const PAGES_TOTAL: usize = 3556;
+            const BYTES: usize = PAGES_TOTAL * 4096;
+            let title_buf = Pages::new(BYTES);
+            let now_buf = Pages::new(BYTES);
+            let held_init = Pages::new(BYTES);
+            title_buf.fill();
+            // SAFETY: valid allocations.
+            unsafe {
+                std::ptr::copy_nonoverlapping(title_buf.0, held_init.0, BYTES);
+                std::ptr::copy_nonoverlapping(title_buf.0, now_buf.0, BYTES);
+                // Mutate 41% of pages (1461 pages): ~30% of 32B blocks per changed page,
+                // with mixed 1..8 dwords changed per block (matches 1.4 MB blocks / 1.14 MB dwords).
+                let mut seed = 0x1234_5678u32;
+                let mut next = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed
+                };
+                for p in 0..PAGES_TOTAL {
+                    if p * 100 % 243 >= 100 {
+                        continue; // ~59% unchanged pages
+                    }
+                    let base = p * 4096;
+                    // ~30 blocks per changed page (1461 * 30 * 32B ~= 1.40 MB)
+                    for b in (0..128).step_by(4) {
+                        let mask = match b % 16 {
+                            0 => 0x01u8, // 1 dword
+                            4 => 0x03u8, // 2 dwords
+                            8 => 0x0Fu8, // 4 dwords
+                            _ => 0xFFu8, // all 8 dwords
+                        };
+                        for d in 0..8 {
+                            if (mask >> d) & 1 != 0 {
+                                let off = base + b * 32 + d * 4;
+                                let v = next();
+                                std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), now_buf.0.add(off), 4);
+                            }
+                        }
+                    }
+                }
+            }
+            let held_buf = Pages::new(BYTES);
+            let run_merge = |fast: bool, threads: usize| -> (f64, u64, u64) {
+                let mut best_ms = f64::MAX;
+                let mut total_blocks = 0u64;
+                let mut total_dwords = 0u64;
+                for _ in 0..7 {
+                    // SAFETY: reset held and title before each iteration.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(held_init.0, held_buf.0, BYTES);
+                        std::ptr::copy_nonoverlapping(held_init.0, title_buf.0, BYTES);
+                    }
+                    let t0 = std::time::Instant::now();
+                    let blk = std::sync::atomic::AtomicU64::new(0);
+                    let dw = std::sync::atomic::AtomicU64::new(0);
+                    let t_addr = title_buf.0 as usize;
+                    let n_addr = now_buf.0 as usize;
+                    let h_addr = held_buf.0 as usize;
+                    let per = PAGES_TOTAL.div_ceil(threads);
+                    std::thread::scope(|s| {
+                        for tid in 0..threads {
+                            let lo_p = tid * per;
+                            let hi_p = (lo_p + per).min(PAGES_TOTAL);
+                            let blk = &blk;
+                            let dw = &dw;
+                            s.spawn(move || {
+                                let _g = TestFastCopies::set(fast);
+                                let (mut lb, mut ld) = (0u64, 0u64);
+                                for p in lo_p..hi_p {
+                                    let off = p * 4096;
+                                    // SAFETY: disjoint pages per thread.
+                                    let m = unsafe {
+                                        merge(
+                                            (t_addr + off) as *mut u8,
+                                            (n_addr + off) as *const u8,
+                                            (h_addr + off) as *mut u8,
+                                            4096,
+                                            false,
+                                            false,
+                                        )
+                                    };
+                                    lb += m.new;
+                                    ld += m.dwords;
+                                }
+                                blk.fetch_add(lb, std::sync::atomic::Ordering::Relaxed);
+                                dw.fetch_add(ld, std::sync::atomic::Ordering::Relaxed);
+                            });
+                        }
+                    });
+                    best_ms = best_ms.min(t0.elapsed().as_secs_f64() * 1e3);
+                    total_blocks = blk.into_inner();
+                    total_dwords = dw.into_inner();
+                }
+                (best_ms, total_blocks, total_dwords)
+            };
+            let (m1_off, b_off, d_off) = run_merge(false, 1);
+            let (m1_on, b_on, d_on) = run_merge(true, 1);
+            assert_eq!((b_off, d_off), (b_on, d_on));
+            let (m6_off, _, _) = run_merge(false, 6);
+            let (m6_on, _, _) = run_merge(true, 6);
+            println!(
+                "[merge 14.0 MB (blocks={b_off}, dwords={d_off})] 1T: OFF {m1_off:.3} ms -> ON {m1_on:.3} ms ({:.2}x); 6T: OFF {m6_off:.3} ms -> ON {m6_on:.3} ms ({:.2}x)",
+                m1_off / m1_on,
+                m6_off / m6_on,
+            );
+        }
+
+        // 2. Real D3D12 upload_buffer (WC) vs shared_buffer (WB) copies:
+        //    (a) 22 MB in 999 runs: copy_nonoverlapping vs copy_to_wc_stream (1T & 6T)
+        //    (b) 470k scatter words across 108k ranges: direct WC writes vs buffered scatter
+        //    (c) small safecopy::copy (rep movsb vs AVX2 fast) into WC and WB
+        if let Some(host) = host {
+            const SRC_LEN: usize = 64 << 20;
+            const DST_LEN: usize = 32 << 20;
+            let (_sb, wb_src) = host.shared_buffer(SRC_LEN as u64).expect("shared src");
+            let (_ub, wc_dst) = host.upload_buffer(DST_LEN as u64).expect("upload wc dst");
+            // SAFETY: fill source.
+            unsafe { std::ptr::write_bytes(wb_src, 0x5A, SRC_LEN) };
+
+            // (a) 22 MB in 999 runs WB -> WC
+            let mut moves = Vec::with_capacity(999);
+            let mut dst_off = 0usize;
+            for i in 0..999usize {
+                let len = if i % 10 == 0 { 128 << 10 } else { 10 << 10 };
+                let src_off = (i * 53_248) % (SRC_LEN - len);
+                moves.push((wb_src as usize + src_off, wc_dst as usize + dst_off, len));
+                dst_off = (dst_off + len).next_multiple_of(16);
+            }
+            let total_mb = moves.iter().map(|m| m.2).sum::<usize>() as f64 / 1e6;
+            for threads in [1usize, 6] {
+                let time_moves = |stream: bool| -> f64 {
+                    let mut best = f64::MAX;
+                    for _ in 0..7 {
+                        let t0 = std::time::Instant::now();
+                        let per = moves.len().div_ceil(threads);
+                        std::thread::scope(|s| {
+                            for tid in 0..threads {
+                                let slice = &moves[tid * per..((tid + 1) * per).min(moves.len())];
+                                s.spawn(move || {
+                                    for &(from, to, len) in slice {
+                                        // SAFETY: disjoint valid ranges.
+                                        unsafe {
+                                            if stream {
+                                                copy_to_wc_stream(to as *mut u8, from as *const u8, len);
+                                            } else {
+                                                std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len);
+                                            }
+                                        }
+                                    }
+                                    if stream {
+                                        stream_fence();
+                                    }
+                                });
+                            }
+                        });
+                        best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                    best
+                };
+                let t_std = time_moves(false);
+                let t_nt = time_moves(true);
+                println!(
+                    "[send moves {total_mb:.1} MB (999 runs) WB->WC {threads}T] copy_nonoverlapping {t_std:.3} ms ({:.1} GB/s) vs vmovntdq {t_nt:.3} ms ({:.1} GB/s)",
+                    total_mb / t_std,
+                    total_mb / t_nt,
+                );
+            }
+
+            // (b) 108,000 short ranges (~470,000 scatter words) WB -> WC
+            let mut ranges = Vec::with_capacity(108_000);
+            let mut off = 0usize;
+            for i in 0..108_000usize {
+                let words = match i % 5 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4,
+                    3 => 8,
+                    _ => 7,
+                };
+                let len = words * 4;
+                if off + len > SRC_LEN {
+                    off = (i * 16) % (SRC_LEN - 256);
+                }
+                ranges.push((off, off + len));
+                off += len + 16;
+            }
+            let total_words: usize = ranges.iter().map(|&(a, b)| (b - a) / 4).sum();
+            let scatter_direct = |to_base: usize| {
+                let mut to = to_base as *mut [u32; 2];
+                for &(a, b) in &ranges {
+                    for o in (a..b).step_by(4) {
+                        unsafe {
+                            let w = ((wb_src as usize + o) as *const u32).read_unaligned();
+                            to.write([o as u32, w]);
+                            to = to.add(1);
+                        }
+                    }
+                }
+            };
+            let scatter_buf = |to_base: usize, stream: bool| {
+                #[repr(C, align(32))]
+                struct Stage([u64; 64]);
+                let mut stage = Stage([0u64; 64]);
+                let mut count = 0usize;
+                let mut dst = to_base as *mut u8;
+                let flush = |dst: &mut *mut u8, buf: &[u64], n: usize| {
+                    if n == 0 { return; }
+                    let bytes = n * 8;
+                    unsafe {
+                        if stream && bytes >= 256 {
+                            copy_to_wc_stream(*dst, buf.as_ptr().cast(), bytes);
+                        } else {
+                            std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), *dst, bytes);
+                        }
+                        *dst = (*dst).add(bytes);
+                    }
+                };
+                for &(a, b) in &ranges {
+                    let mut o = a;
+                    while o + 16 <= b {
+                        if count + 4 > 64 { flush(&mut dst, &stage.0, count); count = 0; }
+                        unsafe {
+                            let p = (wb_src as usize + o) as *const u32;
+                            *stage.0.get_unchecked_mut(count) = u64::from(o as u32) | (u64::from(p.read_unaligned()) << 32);
+                            *stage.0.get_unchecked_mut(count + 1) = u64::from((o + 4) as u32) | (u64::from(p.add(1).read_unaligned()) << 32);
+                            *stage.0.get_unchecked_mut(count + 2) = u64::from((o + 8) as u32) | (u64::from(p.add(2).read_unaligned()) << 32);
+                            *stage.0.get_unchecked_mut(count + 3) = u64::from((o + 12) as u32) | (u64::from(p.add(3).read_unaligned()) << 32);
+                        }
+                        count += 4;
+                        o += 16;
+                    }
+                    while o < b {
+                        if count == 64 { flush(&mut dst, &stage.0, count); count = 0; }
+                        unsafe {
+                            let w = ((wb_src as usize + o) as *const u32).read_unaligned();
+                            *stage.0.get_unchecked_mut(count) = u64::from(o as u32) | (u64::from(w) << 32);
+                        }
+                        count += 1;
+                        o += 4;
+                    }
+                }
+                flush(&mut dst, &stage.0, count);
+                if stream { stream_fence(); }
+            };
+            let mut best_dir = f64::MAX;
+            let mut best_buf_std = f64::MAX;
+            let mut best_buf_nt = f64::MAX;
+            for _ in 0..7 {
+                let t0 = std::time::Instant::now();
+                scatter_direct(wc_dst as usize);
+                best_dir = best_dir.min(t0.elapsed().as_secs_f64() * 1e3);
+                let t0 = std::time::Instant::now();
+                scatter_buf(wc_dst as usize, false);
+                best_buf_std = best_buf_std.min(t0.elapsed().as_secs_f64() * 1e3);
+                let t0 = std::time::Instant::now();
+                scatter_buf(wc_dst as usize, true);
+                best_buf_nt = best_buf_nt.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            println!(
+                "[scatter {total_words} words (108k ranges) WB->WC 1T] direct {best_dir:.3} ms vs buffered(memcpy) {best_buf_std:.3} ms ({:.2}x) vs buffered(nt) {best_buf_nt:.3} ms ({:.2}x)",
+                best_dir / best_buf_std,
+                best_dir / best_buf_nt,
+            );
+
+            // (c) safecopy::copy (rep movsb vs AVX2 fast) for small copies into WC upload_buffer & WB shared_buffer
+            let (_sb2, wb_dst) = host.shared_buffer(DST_LEN as u64).expect("shared dst");
+            for (label, dst_ptr) in [("WC upload", wc_dst), ("WB shared", wb_dst)] {
+                for piece in [64usize, 256, 512, 1024, 4096, 65_536] {
+                    let count = (DST_LEN / piece).min(8192);
+                    let at = |i: usize| (i * 7919 % (DST_LEN / piece)) * piece;
+                    let run_c = |fast: bool| -> (f64, f64) {
+                        let _g = TestFastCopies::set(fast);
+                        let mut best = f64::MAX;
+                        for _ in 0..5 {
+                            let t0 = std::time::Instant::now();
+                            for i in 0..count {
+                                let o = at(i);
+                                assert!(unsafe { copy(dst_ptr.add(o), wb_src.add(o), piece) });
+                            }
+                            best = best.min(t0.elapsed().as_secs_f64());
+                        }
+                        (best * 1e6 / count as f64, count as f64 * piece as f64 / best / 1e9)
+                    };
+                    let (us_off, gbs_off) = run_c(false);
+                    let (us_on, gbs_on) = run_c(true);
+                    println!(
+                        "[safecopy {piece:>5}B -> {label}] rep movsb {us_off:.3} us ({gbs_off:.1} GB/s) vs fast {us_on:.3} us ({gbs_on:.1} GB/s, {:.2}x)",
+                        us_off / us_on,
+                    );
+                }
+            }
+        }
     }
 }

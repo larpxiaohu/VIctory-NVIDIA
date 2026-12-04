@@ -203,12 +203,8 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
-/// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
-fn mirror(handle: u64) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+fn mirror_in_heaps(heaps: &[(u64, u64, usize)], handle: u64) {
     let Some(&(_, _, at)) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))
@@ -216,7 +212,7 @@ fn mirror(handle: u64) {
         return;
     };
     // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
-    // the `SHADER_HEAPS` lock we hold here.
+    // the `SHADER_HEAPS` lock the caller holds.
     let heap = unsafe { &*(at as *const Heap) };
     let Some(index) = heap.index(handle) else {
         return;
@@ -235,6 +231,141 @@ fn mirror(handle: u64) {
             if let Some(host) = host {
                 host.mirror(index, handle, false);
             }
+        }
+    }
+}
+
+/// Makes the host descriptor for what the title wrote at `handle`, if it
+/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
+/// so `Heap::drop` cannot free the heap concurrently.
+#[cfg(windows)]
+fn mirror(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    mirror_in_heaps(&heaps, handle);
+}
+
+/// Mirrors a sequence of `(dst, count)` ranges of stride `step`, hoisting
+/// `SHADER_HEAPS` lookup and batching [`host::QueueFlusher`] across consecutive
+/// ranges targeting the same shader-visible heap (hand-ported from upstream
+/// `029e24a8b`, `qlfu`, GPL-3.0-or-later; gated behind `VICTORY_QUEUE_SNAPSHOT=1`).
+#[cfg(windows)]
+fn mirror_ranges(step: u64, ranges: impl Iterator<Item = (u64, u32)>) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.is_empty() {
+        return;
+    }
+    struct Active<'a> {
+        start: u64,
+        end: u64,
+        heap: &'a Heap,
+        batch: Option<host::QueueFlusher<'a>>,
+    }
+    fn mirror_into<'a>(
+        step: u64,
+        heap: &'a Heap,
+        batch: &mut Option<host::QueueFlusher<'a>>,
+        first: u32,
+        dst: u64,
+        count: u32,
+    ) {
+        if let Some(batch) = batch.as_mut() {
+            for i in 0..count {
+                let index = first + i;
+                if index >= heap.desc.count {
+                    break;
+                }
+                batch.mirror(index, dst + u64::from(i) * step, false);
+            }
+            return;
+        }
+        if let Some(host) = heap.host.get() {
+            if let Some(host) = host {
+                let mut b = host::QueueFlusher::new(host);
+                for i in 0..count {
+                    let index = first + i;
+                    if index >= heap.desc.count {
+                        break;
+                    }
+                    b.mirror(index, dst + u64::from(i) * step, false);
+                }
+                *batch = Some(b);
+            }
+            return;
+        }
+        let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match heap.host.get() {
+            None => {
+                let avail = heap.desc.count.saturating_sub(first).min(count);
+                pending.extend(first..first + avail);
+            }
+            Some(host) => {
+                drop(pending);
+                if let Some(host) = host {
+                    let mut b = host::QueueFlusher::new(host);
+                    for i in 0..count {
+                        let index = first + i;
+                        if index >= heap.desc.count {
+                            break;
+                        }
+                        b.mirror(index, dst + u64::from(i) * step, false);
+                    }
+                    *batch = Some(b);
+                }
+            }
+        }
+    }
+    let mut active: Option<Active<'_>> = None;
+    for (dst, count) in ranges {
+        if count == 0 {
+            continue;
+        }
+        let Some(len) = u64::from(count).checked_mul(step) else {
+            continue;
+        };
+        let Some(range_end) = dst.checked_add(len) else {
+            continue;
+        };
+        if let Some(cur) = active.as_mut()
+            && dst >= cur.start
+            && range_end <= cur.end
+            && let Some(first) = cur.heap.index(dst)
+            && increment(cur.heap.desc.kind).map(u64::from) == Some(step)
+            && dst - cur.start == u64::from(first) * step
+        {
+            mirror_into(step, cur.heap, &mut cur.batch, first, dst, count);
+            continue;
+        }
+        active = None;
+        let mut overlaps = heaps.iter().filter(|&&(start, end, _)| dst < end && start < range_end);
+        let Some(&(start, end, at)) = overlaps.next() else {
+            continue;
+        };
+        if dst < start || range_end > end || overlaps.next().is_some() {
+            for i in 0..u64::from(count) {
+                mirror_in_heaps(&heaps, dst + i * step);
+            }
+            continue;
+        }
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // the `SHADER_HEAPS` lock we hold here.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(first) = heap.index(dst) else {
+            continue;
+        };
+        let Some(heap_step) = increment(heap.desc.kind).map(u64::from) else {
+            continue;
+        };
+        if heap_step != step || dst - start != u64::from(first) * step {
+            for i in 0..u64::from(count) {
+                mirror_in_heaps(&heaps, dst + i * step);
+            }
+            continue;
+        }
+        let mut batch = heap.host.get().and_then(|h| h.as_ref()).map(host::QueueFlusher::new);
+        mirror_into(step, heap, &mut batch, first, dst, count);
+        let disjoint = !heaps.iter().any(|&(s, e, a)| a != at && s < end && start < e);
+        if disjoint {
+            active = Some(Active { start, end, heap, batch });
         }
     }
 }
@@ -285,14 +416,26 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
         }
         return;
     }
+    let batch_on = host::queue_snapshot();
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            for i in 0..count {
-                let index = first + i;
-                if index >= heap.desc.count {
-                    break;
+            if batch_on {
+                let mut batch = host::QueueFlusher::new(host);
+                for i in 0..count {
+                    let index = first + i;
+                    if index >= heap.desc.count {
+                        break;
+                    }
+                    batch.mirror(index, dst + u64::from(i) * step, false);
                 }
-                host.mirror(index, dst + u64::from(i) * step, false);
+            } else {
+                for i in 0..count {
+                    let index = first + i;
+                    if index >= heap.desc.count {
+                        break;
+                    }
+                    host.mirror(index, dst + u64::from(i) * step, false);
+                }
             }
         }
         return;
@@ -306,12 +449,23 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                for i in 0..count {
-                    let index = first + i;
-                    if index >= heap.desc.count {
-                        break;
+                if batch_on {
+                    let mut batch = host::QueueFlusher::new(host);
+                    for i in 0..count {
+                        let index = first + i;
+                        if index >= heap.desc.count {
+                            break;
+                        }
+                        batch.mirror(index, dst + u64::from(i) * step, false);
                     }
-                    host.mirror(index, dst + u64::from(i) * step, false);
+                } else {
+                    for i in 0..count {
+                        let index = first + i;
+                        if index >= heap.desc.count {
+                            break;
+                        }
+                        host.mirror(index, dst + u64::from(i) * step, false);
+                    }
                 }
             }
         }
@@ -583,8 +737,12 @@ pub(crate) fn sync_heaps() {
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
     let mut short = 0u64;
+    let mut already_live = 0u64;
+    let mut empty_rounds = 0u64;
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
+    let par = heap_sync_par();
+    let trim = heap_sync_trim();
     let (pages_a_job, records_a_job) = sync_jobs();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
@@ -599,14 +757,48 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
+        if par {
+            let p = sync_heap_parallel(
+                host,
+                written,
+                start,
+                end,
+                step,
+                mirrored_count,
+                heap.samplers(),
+                frame,
+                records_a_job,
+            );
+            pages += p.pages;
+            views += p.views;
+            bytes += p.bytes;
+            looked += p.looked;
+            short += p.short;
+            already_live += p.already_live;
+            empty_rounds += p.empty_rounds;
+            tabled += p.tabled;
+            mirrored += p.mirrored;
+            later += p.later;
+            for (dst, src) in kinds.iter_mut().zip(p.kinds) {
+                *dst += src;
+            }
+            for (dst, src) in spent.iter_mut().zip(p.spent) {
+                *dst += src;
+            }
+            continue;
+        }
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
+        let batch_on = host::queue_snapshot();
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+            let mut batch = batch_on.then(|| host::QueueFlusher::new(host));
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
+                } else if let Some(batch) = batch.as_mut() {
+                    batch.mirror(index, start + u64::from(index) * step, false);
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
@@ -619,14 +811,31 @@ pub(crate) fn sync_heaps() {
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
+        let taken = if trim {
+            let query_end = mirrored_query_end(start, end, step, mirrored_count);
+            if query_end > start {
+                written.take(start as usize, query_end as usize)
+            } else {
+                Vec::new()
+            }
+        } else {
+            written.take(start as usize, end as usize)
+        };
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
+        if trim {
+            filter_mirrored_parts(taken, start, step, mirrored_count, &mut parts);
+            if parts.is_empty() {
+                empty_rounds += 1;
+                continue;
+            }
+        } else {
+            for (range_from, range_end) in taken {
+                let mut page = range_from & !(crate::watch::PAGE - 1);
+                while page < range_end {
+                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
+                    page += crate::watch::PAGE;
+                }
             }
         }
         // A few pages a thread at a time: read, compared with what was last
@@ -636,114 +845,122 @@ pub(crate) fn sync_heaps() {
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
-        crate::land::each_view(true, found.len(), &|n| {
-            let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
-            let mut bits: Vec<u64> = Vec::new();
-            for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
-                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let lead = (start + first * step) as usize;
-                let records: &[u8] = if in_place {
-                    // Read where they are, each record once, and compared
-                    // as it is read (`host::Copied::changes_in_place`).
-                    let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
-                    changed.clear();
-                    // SAFETY: as below; title memory is read by a copy that
-                    // fails where a page is not there.
-                    let whole =
-                        unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
-                    out.bytes += (to - from) as u64;
-                    out.looked += count;
-                    out.short += u64::from(!whole);
-                    // What was read of the changed records is in the records
-                    // last seen now.
-                    // SAFETY: this part's records alone, which nothing else
-                    // writes meanwhile.
-                    unsafe { copied.seen(first as u32, count as usize) }
-                } else {
-                    // The page's records are read through the kernel, into a
-                    // copy: a page the title unmaps meanwhile fails the read
-                    // where 2,048 reads in place would fault.
-                    page_bytes.resize(to - from, 0);
-                    if !crate::host::read_into(from as *const u8, &mut page_bytes) {
-                        continue;
-                    }
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
-                    out.bytes += (to - from) as u64;
-                    let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
-                        continue;
-                    };
-                    let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                    out.looked += count;
-                    // Only the records that are not the ones last seen
-                    // there (`host::Copied::changes`).
-                    changed.clear();
-                    // SAFETY: the parts are ranges of the heap apart from one
-                    // another, and only records that lie whole in one are its.
-                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                    records
-                };
-                for &index in &changed {
-                    let at = (u64::from(index) - first) as usize * step as usize;
-                    let word = |n: usize| {
-                        records
-                            .get(at + 4 * n..at + 4 * n + 4)
-                            .and_then(|b| b.try_into().ok())
-                            .map_or(0, u32::from_le_bytes)
-                    };
-                    if !samplers && word(0) == VIEW_TAG {
-                        // A draw's own table: the draw makes what it
-                        // reads of it (`draw.rs` `tables`).
-                        if host.copied_tabled(index, frame) {
-                            out.tabled += 1;
-                            continue;
-                        }
-                        // Buffer views and placed textures get no host
-                        // slot from this anyway, they wait for a draw
-                        // or a pass: noted some frames on, unless a
-                        // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                            out.wait.push(index);
-                            continue;
-                        }
-                    }
-                    // No view, in a slot that shows none: nothing to make or
-                    // unmake (32,000 of 41,000 a frame on the water, run
-                    // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
-                        out.nothing += 1;
-                        continue;
-                    }
-                    out.make.push(index);
-                    out.kinds[if samplers {
-                        3
-                    } else if word(0) != VIEW_TAG {
-                        0
-                    } else if word(2) >> KIND_SHIFT == 0 {
-                        1
-                    } else {
-                        2
-                    }] += 1;
+        if trim {
+            let jobs = parts.len().div_ceil(pages_a_job);
+            let total = std::sync::Mutex::new(SyncPart::default());
+            crate::land::each_view(true, jobs, &|n| {
+                thread_local! {
+                    static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u32>, Vec<u64>)> =
+                        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
                 }
-            }
-            *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
-        });
-        drop(copied);
-        for part in found {
-            let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+                let mut out = SyncPart::default();
+                SCRATCH.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let (page_bytes, changed, bits) = &mut *guard;
+                    for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
+                        let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                        // A record that straddles the range's ends is left
+                        // to the range that holds its first byte.
+                        let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                        let lead = (start + first * step) as usize;
+                        let records: &[u8] = if in_place {
+                            let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                            if count == 0 {
+                                continue;
+                            }
+                            changed.clear();
+                            // SAFETY: title memory is read by a copy that fails where a page is not there.
+                            let whole = unsafe {
+                                copied.changes_in_place_fast(first as u32, lead as *const u8, count as usize, bits, changed)
+                            };
+                            out.pages += 1;
+                            out.views += u64::from(crate::watch::guarded(from, to));
+                            out.bytes += (to - from) as u64;
+                            out.looked += count;
+                            out.short += u64::from(!whole);
+                            // SAFETY: this part's records alone, which nothing else writes meanwhile.
+                            unsafe { copied.seen(first as u32, count as usize) }
+                        } else {
+                            page_bytes.resize(to - from, 0);
+                            if !crate::host::read_into(from as *const u8, page_bytes) {
+                                continue;
+                            }
+                            out.pages += 1;
+                            out.views += u64::from(crate::watch::guarded(from, to));
+                            out.bytes += (to - from) as u64;
+                            let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
+                                continue;
+                            };
+                            let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                            out.looked += count;
+                            changed.clear();
+                            // SAFETY: disjoint ranges of the heap; only whole records are included.
+                            unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
+                            records
+                        };
+                        for &index in changed.iter() {
+                            let at = (u64::from(index) - first) as usize * step as usize;
+                            let word = |w: usize| {
+                                records
+                                    .get(at + 4 * w..at + 4 * w + 4)
+                                    .and_then(|b| b.try_into().ok())
+                                    .map_or(0, u32::from_le_bytes)
+                            };
+                            let w0 = word(0);
+                            if !samplers && w0 == VIEW_TAG {
+                                if host.copied_tabled(index, frame) {
+                                    out.tabled += 1;
+                                    continue;
+                                }
+                                let w2 = word(2);
+                                if matches!(w2 >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                                    out.wait.push(index);
+                                    continue;
+                                }
+                                if host.quick_shows_live(index, word(1), w2) {
+                                    out.already_live += 1;
+                                    continue;
+                                }
+                                out.make.push(index);
+                                out.kinds[if w2 >> KIND_SHIFT == 0 { 1 } else { 2 }] += 1;
+                                continue;
+                            }
+                            if samplers && w0 == VIEW_TAG && host.quick_shows_live(index, word(1), word(2)) {
+                                out.already_live += 1;
+                                continue;
+                            }
+                            if w0 != VIEW_TAG && host.shows_none(index) {
+                                out.nothing += 1;
+                                continue;
+                            }
+                            out.make.push(index);
+                            out.kinds[if samplers { 3 } else { 0 }] += 1;
+                        }
+                    }
+                });
+                let mut acc = total.lock().unwrap_or_else(|e| e.into_inner());
+                acc.pages += out.pages;
+                acc.views += out.views;
+                acc.bytes += out.bytes;
+                acc.looked += out.looked;
+                acc.tabled += out.tabled;
+                acc.nothing += out.nothing;
+                acc.short += out.short;
+                acc.already_live += out.already_live;
+                acc.make.append(&mut out.make);
+                acc.wait.append(&mut out.wait);
+                for (dst, src) in acc.kinds.iter_mut().zip(out.kinds) {
+                    *dst += src;
+                }
+            });
+            drop(copied);
+            let mut part = total.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
             looked += part.looked;
             short += part.short;
+            already_live += part.already_live;
             tabled += part.tabled;
             kinds[0] += part.nothing;
             later += part.wait.len() as u64;
@@ -753,14 +970,140 @@ pub(crate) fn sync_heaps() {
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
             }
+        } else {
+            let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+            crate::land::each_view(true, found.len(), &|n| {
+                let mut out = SyncPart::default();
+                let mut page_bytes: Vec<u8> = Vec::new();
+                let mut changed: Vec<u32> = Vec::new();
+                let mut bits: Vec<u64> = Vec::new();
+                for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
+                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                    // A record that straddles the range's ends is left
+                    // to the range that holds its first byte.
+                    let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                    let lead = (start + first * step) as usize;
+                    let records: &[u8] = if in_place {
+                        // Read where they are, each record once, and compared
+                        // as it is read (`host::Copied::changes_in_place`).
+                        let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                        changed.clear();
+                        // SAFETY: as below; title memory is read by a copy that
+                        // fails where a page is not there.
+                        let whole =
+                            unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                        out.pages += 1;
+                        out.views += u64::from(crate::watch::guarded(from, to));
+                        out.bytes += (to - from) as u64;
+                        out.looked += count;
+                        out.short += u64::from(!whole);
+                        // What was read of the changed records is in the records
+                        // last seen now.
+                        // SAFETY: this part's records alone, which nothing else
+                        // writes meanwhile.
+                        unsafe { copied.seen(first as u32, count as usize) }
+                    } else {
+                        // The page's records are read through the kernel, into a
+                        // copy: a page the title unmaps meanwhile fails the read
+                        // where 2,048 reads in place would fault.
+                        page_bytes.resize(to - from, 0);
+                        if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                            continue;
+                        }
+                        out.pages += 1;
+                        out.views += u64::from(crate::watch::guarded(from, to));
+                        out.bytes += (to - from) as u64;
+                        let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
+                            continue;
+                        };
+                        let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                        out.looked += count;
+                        // Only the records that are not the ones last seen
+                        // there (`host::Copied::changes`).
+                        changed.clear();
+                        // SAFETY: the parts are ranges of the heap apart from one
+                        // another, and only records that lie whole in one are its.
+                        unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                        records
+                    };
+                    for &index in &changed {
+                        let at = (u64::from(index) - first) as usize * step as usize;
+                        let word = |n: usize| {
+                            records
+                                .get(at + 4 * n..at + 4 * n + 4)
+                                .and_then(|b| b.try_into().ok())
+                                .map_or(0, u32::from_le_bytes)
+                        };
+                        if !samplers && word(0) == VIEW_TAG {
+                            // A draw's own table: the draw makes what it
+                            // reads of it (`draw.rs` `tables`).
+                            if host.copied_tabled(index, frame) {
+                                out.tabled += 1;
+                                continue;
+                            }
+                            // Buffer views and placed textures get no host
+                            // slot from this anyway, they wait for a draw
+                            // or a pass: noted some frames on, unless a
+                            // draw's table turns out to hold them.
+                            if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                                out.wait.push(index);
+                                continue;
+                            }
+                        }
+                        // No view, in a slot that shows none: nothing to make or
+                        // unmake (32,000 of 41,000 a frame on the water, run
+                        // b2-water).
+                        if word(0) != VIEW_TAG && host.shows_none(index) {
+                            out.nothing += 1;
+                            continue;
+                        }
+                        out.make.push(index);
+                        out.kinds[if samplers {
+                            3
+                        } else if word(0) != VIEW_TAG {
+                            0
+                        } else if word(2) >> KIND_SHIFT == 0 {
+                            1
+                        } else {
+                            2
+                        }] += 1;
+                    }
+                }
+                *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+            });
+            drop(copied);
+            for part in found {
+                let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+                pages += part.pages;
+                views += part.views;
+                bytes += part.bytes;
+                looked += part.looked;
+                short += part.short;
+                tabled += part.tabled;
+                kinds[0] += part.nothing;
+                later += part.wait.len() as u64;
+                mirrored += part.make.len() as u64;
+                wait.append(&mut part.wait);
+                make.append(&mut part.make);
+                for (kind, n) in kinds.iter_mut().zip(part.kinds) {
+                    *kind += n;
+                }
+            }
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
-            }
-        });
+        if !trim || !make.is_empty() {
+            crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+                let mut batch = batch_on.then(|| host::QueueFlusher::new(host));
+                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    if let Some(batch) = batch.as_mut() {
+                        batch.mirror(index, start + u64::from(index) * step, false);
+                    } else {
+                        host.mirror(index, start + u64::from(index) * step, false);
+                    }
+                }
+            });
+        }
         spent[2] += since(began);
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
@@ -779,6 +1122,10 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+    if trim || par {
+        SYNC_TRIMMED[0].fetch_add(already_live, Relaxed);
+        SYNC_TRIMMED[1].fetch_add(empty_rounds, Relaxed);
+    }
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
@@ -808,6 +1155,614 @@ fn sync_in_place() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_IN_PLACE").is_some_and(|v| v != "0"))
 }
 
+/// Whether [`sync_heaps`] trims work that cannot affect mirrored host slots
+/// (`VICTORY_HEAP_SYNC_TRIM=1`; off when unset: today's path untouched):
+/// 1. Clamps `written.take` to the mirrored prefix `[start, mirrored_query_end)`
+///    so capped heaps do not guard/re-protect/scan unmirrored tail pages.
+/// 2. Uses the 4-record AVX2 scanner (`safecopy::changed_fast`), reusable
+///    thread-local scratch, and a single fold lock instead of per-chunk mutexes.
+/// 3. Skips already-mirrored live slots (`HostHeap::quick_shows_live`) before
+///    enqueueing `make`.
+#[cfg(windows)]
+fn heap_sync_trim() -> bool {
+    crate::asked_for!("VICTORY_HEAP_SYNC_TRIM")
+}
+
+/// With [`heap_sync_trim`], since the last frame line: changed records already
+/// mirrored and live (skipped without `make`), and rounds with zero mirrored
+/// pages dirty.
+#[cfg(windows)]
+static SYNC_TRIMMED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether [`sync_heaps`] runs its full multicore pipeline
+/// (`VICTORY_HEAP_SYNC_PAR=1`; off when unset: today's path untouched):
+/// 1. Uses a core-scaled lock-free work-stealing pool ([`SyncPool`]: half the
+///    machine's hardware threads, clamped to 6..=16, never below 6 on >= 6-core
+///    CPUs).
+/// 2. Partitions the mirrored prefix `[start, mirrored_query_end)` along 1 MiB
+///    guard-shard boundaries and runs `written.take` (asking), 4x AVX2 record
+///    comparison, inline `host.mirror` (up to [`INLINE_MIRROR_CAP`] per stripe),
+///    and `copied_before` in a single fused parallel wave.
+/// 3. Spills any burst > [`INLINE_MIRROR_CAP`] per stripe to a parallel fan-out
+///    pass so no single stripe can serialize the round.
+#[cfg(windows)]
+fn heap_sync_par() -> bool {
+    crate::asked_for!("VICTORY_HEAP_SYNC_PAR")
+}
+
+/// With [`heap_sync_par`], since the last frame line: stripe partitions run,
+/// slots mirrored inline inside the fused wave, and burst slots fanned out.
+#[cfg(windows)]
+static SYNC_PAR_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Maximum slots mirrored inline inside a stripe job before spilling the rest
+/// of that stripe's burst to a parallel overflow pass.
+#[cfg(windows)]
+const INLINE_MIRROR_CAP: usize = 32;
+
+/// Guard-shard stripe size (1 MiB = 16 x 64 KiB `watch::PAGE`s), matching
+/// `watch.rs` `GUARD_SHARDS` (64 stripes before wrap).
+#[cfg(windows)]
+const SYNC_STRIPE_BYTES: u64 = 16 * crate::watch::PAGE as u64;
+
+/// Core-scaled worker count for [`SyncPool`]: half the hardware threads,
+/// clamped to `6..=16` (so >= 6-core / 12-thread CPUs never drop below today's
+/// 6 workers, 8c/16t gets 8, 12c/24t gets 12, 16c/32t gets 16), never exceeding
+/// `hw.max(1)` on smaller machines.
+#[cfg(windows)]
+fn sync_pool_threads(hw: usize) -> usize {
+    (hw / 2).clamp(6, 16).min(hw.max(1))
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SyncWork(*const (dyn Fn(usize) + Sync));
+
+// SAFETY: closure is `Sync` and `SyncPool::each` waits for `active == 0`
+// after clearing `work` before returning.
+#[cfg(windows)]
+unsafe impl Send for SyncWork {}
+
+#[cfg(windows)]
+struct SyncPoolState {
+    work: Option<SyncWork>,
+    epoch: u64,
+    active: usize,
+    panicked: bool,
+    stop: bool,
+}
+
+#[cfg(windows)]
+struct SyncPoolInner {
+    next: std::sync::atomic::AtomicUsize,
+    count: std::sync::atomic::AtomicUsize,
+    state: std::sync::Mutex<SyncPoolState>,
+    more: std::sync::Condvar,
+    idle: std::sync::Condvar,
+    turn: std::sync::Mutex<()>,
+    threads: usize,
+}
+
+/// Lock-free work-stealing thread pool for [`sync_heap_parallel`]. Workers
+/// claim work items with `AtomicUsize::fetch_add(1)` and take the state lock
+/// only once at batch start and once at batch end.
+#[cfg(windows)]
+struct SyncPool {
+    inner: std::sync::Arc<SyncPoolInner>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl SyncPool {
+    fn new(name: &'static str, threads: usize, pin_helpers: bool) -> Self {
+        let threads = threads.max(1);
+        let inner = std::sync::Arc::new(SyncPoolInner {
+            next: std::sync::atomic::AtomicUsize::new(0),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            state: std::sync::Mutex::new(SyncPoolState {
+                work: None,
+                epoch: 0,
+                active: 0,
+                panicked: false,
+                stop: false,
+            }),
+            more: std::sync::Condvar::new(),
+            idle: std::sync::Condvar::new(),
+            turn: std::sync::Mutex::new(()),
+            threads,
+        });
+        let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+        for i in 1..threads {
+            let shared = std::sync::Arc::clone(&inner);
+            if let Ok(h) = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
+                if pin_helpers {
+                    crate::cores::keep_many_on_fast_cores(name);
+                }
+                shared.help(pin_helpers);
+            }) {
+                handles.push(h);
+            }
+        }
+        Self { inner, handles }
+    }
+
+    fn threads(&self) -> usize {
+        self.inner.threads
+    }
+
+    fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if count < 2 || self.inner.threads < 2 {
+            (0..count).for_each(f);
+            return;
+        }
+        let _turn = self.inner.turn.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `work` is cleared and all helpers exit before `each` returns.
+        let work = SyncWork(unsafe {
+            std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f)
+        });
+        self.inner.next.store(0, Relaxed);
+        self.inner.count.store(count, Release);
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.work = Some(work);
+            state.epoch += 1;
+            state.panicked = false;
+        }
+        let wake = (count - 1).min(self.inner.threads - 1);
+        if wake >= self.inner.threads - 1 {
+            self.inner.more.notify_all();
+        } else {
+            for _ in 0..wake {
+                self.inner.more.notify_one();
+            }
+        }
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loop {
+                let i = self.inner.next.fetch_add(1, Relaxed);
+                if i >= count {
+                    break;
+                }
+                f(i);
+            }
+        }));
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.work = None;
+        while state.active > 0 {
+            state = self.inner.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let panicked = state.panicked;
+        drop(state);
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(!panicked, "a heap-sync parallel job panicked");
+        let _ = Acquire;
+    }
+}
+
+#[cfg(windows)]
+impl SyncPoolInner {
+    fn help(&self, keep_priority: bool) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let mut priority = crate::cores::Priority::new();
+        let mut seen_epoch = 0u64;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            while state.epoch == seen_epoch && !state.stop {
+                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.stop && state.epoch == seen_epoch {
+                break;
+            }
+            seen_epoch = state.epoch;
+            let Some(work) = state.work else {
+                continue;
+            };
+            state.active += 1;
+            drop(state);
+            let count = self.count.load(Acquire);
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loop {
+                    let i = self.next.fetch_add(1, Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    // SAFETY: `active` prevents caller from returning until decremented.
+                    unsafe { (*work.0)(i) };
+                }
+            }));
+            if keep_priority {
+                priority.keep();
+            }
+            state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active -= 1;
+            state.panicked |= ran.is_err();
+            if state.active == 0 {
+                self.idle.notify_all();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SyncPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.stop = true;
+        }
+        self.inner.more.notify_all();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn sync_pool() -> &'static SyncPool {
+    static POOL: std::sync::OnceLock<SyncPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let hw = std::thread::available_parallelism().map_or(12, usize::from);
+        let default = sync_pool_threads(hw);
+        let threads = std::env::var("VICTORY_VIEW_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(default)
+            .clamp(1, 16);
+        SyncPool::new("victory-sync-mt", threads, true)
+    })
+}
+
+/// Partitions `[start, mirrored_query_end(start, end, step, mirrored_count))`
+/// into disjoint, 1 MiB (`SYNC_STRIPE_BYTES`) stripe-aligned sub-ranges so
+/// concurrent `Tracked::take` calls hit disjoint guard shards and every 64 KiB
+/// page lies wholly within one partition.
+#[cfg(windows)]
+fn stripe_partitions(start: u64, end: u64, step: u64, mirrored_count: u32, workers: usize) -> Vec<(usize, usize)> {
+    let query_end = mirrored_query_end(start, end, step, mirrored_count);
+    if query_end <= start {
+        return Vec::new();
+    }
+    let first_stripe = start / SYNC_STRIPE_BYTES;
+    let last_stripe = query_end.div_ceil(SYNC_STRIPE_BYTES);
+    let total_stripes = (last_stripe - first_stripe) as usize;
+    if total_stripes <= 1 || workers <= 1 {
+        return vec![(start as usize, query_end as usize)];
+    }
+    let target = (workers * 3).max(1);
+    let stripes_per = total_stripes.div_ceil(target).max(1) as u64;
+    let mut out = Vec::with_capacity(total_stripes.div_ceil(stripes_per as usize));
+    let mut cur = start;
+    let mut stripe = first_stripe;
+    while cur < query_end {
+        stripe = (stripe + stripes_per).min(last_stripe);
+        let next = (stripe * SYNC_STRIPE_BYTES).min(query_end);
+        if next > cur {
+            out.push((cur as usize, next as usize));
+            cur = next;
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ParHeapOut {
+    pages: u64,
+    views: u64,
+    bytes: u64,
+    looked: u64,
+    short: u64,
+    already_live: u64,
+    empty_rounds: u64,
+    tabled: u64,
+    mirrored: u64,
+    later: u64,
+    kinds: [u64; 5],
+    spent: [u64; 3],
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ParFold {
+    pages: u64,
+    views: u64,
+    bytes: u64,
+    looked: u64,
+    short: u64,
+    already_live: u64,
+    tabled: u64,
+    nothing: u64,
+    inline_mirrored: u64,
+    before_tabled: u64,
+    before_mirrored: u64,
+    kinds: [u64; 5],
+    stage_ns: [u64; 3],
+    wait: Vec<u32>,
+    overflow: Vec<u32>,
+}
+
+/// Fused multicore heap sync for one heap (`VICTORY_HEAP_SYNC_PAR=1`):
+/// overlaps `copied_before`, stripe-partitioned `written.take`, 4x AVX2 record
+/// diff, and inline `host.mirror` inside one lock-free work-stealing wave.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn sync_heap_parallel(
+    host: &host::HostHeap,
+    written: &crate::watch::Tracked,
+    start: u64,
+    end: u64,
+    step: u64,
+    mirrored_count: u32,
+    samplers: bool,
+    frame: u64,
+    records_a_job: usize,
+) -> ParHeapOut {
+    use std::sync::atomic::Ordering::Relaxed;
+    let pool = sync_pool();
+    let before = host.copied_before(frame);
+    let before_jobs = before.len().div_ceil(records_a_job);
+    let partitions = stripe_partitions(start, end, step, mirrored_count, pool.threads());
+    let total_jobs = before_jobs + partitions.len();
+    if total_jobs == 0 {
+        return ParHeapOut { empty_rounds: 1, ..Default::default() };
+    }
+    let wave_began = std::time::Instant::now();
+    let copied = (!partitions.is_empty()).then(|| host.copied_begin(step as usize));
+    let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
+    let total = std::sync::Mutex::new(ParFold::default());
+    pool.each(total_jobs, &|job| {
+        if job < before_jobs {
+            let t0 = std::time::Instant::now();
+            let chunk = before.chunks(records_a_job).nth(job).unwrap_or_default();
+            let mut of_tables = 0u64;
+            for &index in chunk {
+                if host.copied_tabled(index, frame) {
+                    of_tables += 1;
+                } else {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+            }
+            let make_ns = t0.elapsed().as_nanos() as u64;
+            let mut acc = total.lock().unwrap_or_else(|e| e.into_inner());
+            acc.before_tabled += of_tables;
+            acc.before_mirrored += chunk.len() as u64 - of_tables;
+            acc.stage_ns[2] += make_ns;
+            return;
+        }
+        let (sub_from, sub_to) = partitions[job - before_jobs];
+        let t_ask = std::time::Instant::now();
+        let taken = written.take(sub_from, sub_to);
+        let ask_ns = t_ask.elapsed().as_nanos() as u64;
+        if taken.is_empty() {
+            let mut acc = total.lock().unwrap_or_else(|e| e.into_inner());
+            acc.stage_ns[0] += ask_ns;
+            return;
+        }
+        let copied = copied.as_ref().expect("copied held when partitions non-empty");
+        thread_local! {
+            static PAR_SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<u8>, Vec<u32>, Vec<u64>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+        }
+        let mut out = ParFold::default();
+        out.stage_ns[0] = ask_ns;
+        let mut inline_done = 0usize;
+        PAR_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (local_parts, page_bytes, changed, bits) = &mut *guard;
+            local_parts.clear();
+            filter_mirrored_parts(taken, start, step, mirrored_count, local_parts);
+            for &(from, to) in local_parts.iter() {
+                let t_cmp = std::time::Instant::now();
+                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                let lead = (start + first * step) as usize;
+                let records: &[u8] = if in_place {
+                    let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                    if count == 0 {
+                        continue;
+                    }
+                    changed.clear();
+                    // SAFETY: title memory is read by a copy that fails where a page is not there.
+                    let whole = unsafe {
+                        copied.changes_in_place_fast(first as u32, lead as *const u8, count as usize, bits, changed)
+                    };
+                    out.pages += 1;
+                    out.views += u64::from(crate::watch::guarded(from, to));
+                    out.bytes += (to - from) as u64;
+                    out.looked += count;
+                    out.short += u64::from(!whole);
+                    // SAFETY: disjoint stripe owned exclusively by this job.
+                    unsafe { copied.seen(first as u32, count as usize) }
+                } else {
+                    page_bytes.resize(to - from, 0);
+                    if !crate::host::read_into(from as *const u8, page_bytes) {
+                        continue;
+                    }
+                    out.pages += 1;
+                    out.views += u64::from(crate::watch::guarded(from, to));
+                    out.bytes += (to - from) as u64;
+                    let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
+                        continue;
+                    };
+                    let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                    out.looked += count;
+                    changed.clear();
+                    // SAFETY: disjoint stripe owned exclusively by this job.
+                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
+                    records
+                };
+                out.stage_ns[1] += t_cmp.elapsed().as_nanos() as u64;
+                for &index in changed.iter() {
+                    let at = (u64::from(index) - first) as usize * step as usize;
+                    let word = |w: usize| {
+                        records
+                            .get(at + 4 * w..at + 4 * w + 4)
+                            .and_then(|b| b.try_into().ok())
+                            .map_or(0, u32::from_le_bytes)
+                    };
+                    let w0 = word(0);
+                    let kind_idx = if !samplers && w0 == VIEW_TAG {
+                        if host.copied_tabled(index, frame) {
+                            out.tabled += 1;
+                            continue;
+                        }
+                        let w2 = word(2);
+                        if matches!(w2 >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                            out.wait.push(index);
+                            continue;
+                        }
+                        if host.quick_shows_live(index, word(1), w2) {
+                            out.already_live += 1;
+                            continue;
+                        }
+                        if w2 >> KIND_SHIFT == 0 { 1 } else { 2 }
+                    } else if samplers && w0 == VIEW_TAG {
+                        if host.quick_shows_live(index, word(1), word(2)) {
+                            out.already_live += 1;
+                            continue;
+                        }
+                        3
+                    } else {
+                        if host.shows_none(index) {
+                            out.nothing += 1;
+                            continue;
+                        }
+                        if samplers { 3 } else { 0 }
+                    };
+                    out.kinds[kind_idx] += 1;
+                    if inline_done < INLINE_MIRROR_CAP {
+                        let t_mk = std::time::Instant::now();
+                        host.mirror(index, start + u64::from(index) * step, false);
+                        out.stage_ns[2] += t_mk.elapsed().as_nanos() as u64;
+                        out.inline_mirrored += 1;
+                        inline_done += 1;
+                    } else {
+                        out.overflow.push(index);
+                    }
+                }
+            }
+        });
+        let mut acc = total.lock().unwrap_or_else(|e| e.into_inner());
+        acc.pages += out.pages;
+        acc.views += out.views;
+        acc.bytes += out.bytes;
+        acc.looked += out.looked;
+        acc.short += out.short;
+        acc.already_live += out.already_live;
+        acc.tabled += out.tabled;
+        acc.nothing += out.nothing;
+        acc.inline_mirrored += out.inline_mirrored;
+        for (dst, src) in acc.kinds.iter_mut().zip(out.kinds) {
+            *dst += src;
+        }
+        for (dst, src) in acc.stage_ns.iter_mut().zip(out.stage_ns) {
+            *dst += src;
+        }
+        acc.wait.append(&mut out.wait);
+        acc.overflow.append(&mut out.overflow);
+    });
+    drop(copied);
+    let wave_ns = wave_began.elapsed().as_nanos() as u64;
+    let fold = total.into_inner().unwrap_or_else(|e| e.into_inner());
+    let overflow_count = fold.overflow.len() as u64;
+    let overflow_began = std::time::Instant::now();
+    if !fold.overflow.is_empty() {
+        let jobs = fold.overflow.len().div_ceil(records_a_job);
+        pool.each(jobs, &|n| {
+            for &index in fold.overflow.chunks(records_a_job).nth(n).unwrap_or_default() {
+                host.mirror(index, start + u64::from(index) * step, false);
+            }
+        });
+    }
+    let overflow_ns = overflow_began.elapsed().as_nanos() as u64;
+    let later = fold.wait.len() as u64;
+    if !fold.wait.is_empty() {
+        host.copied_wait(frame, fold.wait);
+    }
+    SYNC_PAR_STATS[0].fetch_add(partitions.len() as u64, Relaxed);
+    SYNC_PAR_STATS[1].fetch_add(fold.inline_mirrored, Relaxed);
+    SYNC_PAR_STATS[2].fetch_add(overflow_count, Relaxed);
+    // Attribute wave wall time proportionally across asking / compare / make.
+    let sum_ns = fold.stage_ns[0] + fold.stage_ns[1] + fold.stage_ns[2];
+    let spent = if sum_ns > 0 {
+        let ask = (u128::from(wave_ns) * u128::from(fold.stage_ns[0]) / u128::from(sum_ns)) as u64;
+        let cmp = (u128::from(wave_ns) * u128::from(fold.stage_ns[1]) / u128::from(sum_ns)) as u64;
+        let mk = wave_ns.saturating_sub(ask + cmp) + overflow_ns;
+        [ask, cmp, mk]
+    } else {
+        [wave_ns, 0, overflow_ns]
+    };
+    let mut kinds = fold.kinds;
+    kinds[0] += fold.nothing;
+    kinds[4] += fold.before_mirrored;
+    ParHeapOut {
+        pages: fold.pages,
+        views: fold.views,
+        bytes: fold.bytes,
+        looked: fold.looked,
+        short: fold.short,
+        already_live: fold.already_live,
+        empty_rounds: u64::from(fold.pages == 0),
+        tabled: fold.tabled + fold.before_tabled,
+        mirrored: fold.inline_mirrored + overflow_count + fold.before_mirrored,
+        later,
+        kinds,
+        spent,
+    }
+}
+
+/// Upper byte bound for `written.take` covering every mirrored slot in
+/// `0..mirrored_count`, rounded up to the end of the 64 KiB `watch::PAGE`
+/// containing the last mirrored slot so `Tracked::take` marks that boundary
+/// page as seen instead of leaving it permanently dirty.
+#[cfg(windows)]
+fn mirrored_query_end(start: u64, end: u64, step: u64, mirrored_count: u32) -> u64 {
+    if mirrored_count == 0 {
+        return start;
+    }
+    let Some(mirrored_bytes) = u64::from(mirrored_count).checked_mul(step) else {
+        return end;
+    };
+    let Some(mirrored_end) = start.checked_add(mirrored_bytes) else {
+        return end;
+    };
+    let page = crate::watch::PAGE as u64;
+    mirrored_end.checked_next_multiple_of(page).unwrap_or(end).min(end)
+}
+
+/// Splits `taken` byte ranges into 64 KiB `watch::PAGE` pieces clamped to
+/// `[start, start + mirrored_count * step)`, dropping any piece strictly past
+/// the last mirrored slot.
+#[cfg(windows)]
+fn filter_mirrored_parts(
+    taken: Vec<(usize, usize)>,
+    start: u64,
+    step: u64,
+    mirrored_count: u32,
+    parts: &mut Vec<(usize, usize)>,
+) {
+    let Some(mirrored_bytes) = u64::from(mirrored_count).checked_mul(step) else {
+        return;
+    };
+    let Some(mirrored_end) = start.checked_add(mirrored_bytes) else {
+        return;
+    };
+    let mirrored_end = mirrored_end as usize;
+    for (range_from, range_end) in taken {
+        let range_end = range_end.min(mirrored_end);
+        if range_from >= range_end {
+            continue;
+        }
+        let mut page = range_from & !(crate::watch::PAGE - 1);
+        while page < range_end {
+            parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
+            page += crate::watch::PAGE;
+        }
+    }
+}
+
 /// Of those mirrored, since the last frame line: no view, a view of an object,
 /// another, a sampler; waited and no draw came.
 #[cfg(windows)]
@@ -828,6 +1783,8 @@ struct SyncPart {
     kinds: [u64; 5],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+    /// Changed records already mirrored and live ([`heap_sync_trim`]).
+    already_live: u64,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -913,6 +1870,8 @@ pub(crate) fn sync_line(frames: f64) {
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let trimmed = [0, 1].map(|i| SYNC_TRIMMED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let par_stats = [0, 1, 2].map(|i| SYNC_PAR_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     if quick[0] > 0.0 || sync_jobs().0 == SYNC_PAGES_FINE {
         tracing::info!(
@@ -925,6 +1884,23 @@ pub(crate) fn sync_line(frames: f64) {
     }
     if pages == 0 {
         return;
+    }
+    if heap_sync_par() {
+        tracing::info!(
+            "the heaps' records in parallel (VICTORY_HEAP_SYNC_PAR=1, {} threads): per frame {:.1} stripe jobs, {:.1} mirrored inline, {:.1} overflowed, {:.1} already-mirrored live skipped, {:.1} empty rounds",
+            sync_pool().threads(),
+            par_stats[0],
+            par_stats[1],
+            par_stats[2],
+            trimmed[0],
+            trimmed[1]
+        );
+    } else if heap_sync_trim() {
+        tracing::info!(
+            "the heaps' records trimmed to mirrored slots (VICTORY_HEAP_SYNC_TRIM=1): per frame {:.1} already-mirrored live records skipped, {:.1} empty rounds",
+            trimmed[0],
+            trimmed[1]
+        );
     }
     if sync_in_place() {
         tracing::info!(
@@ -2222,6 +3198,37 @@ fn view_held_at(i: u32, generation: u32) -> Option<HeldView> {
     Some((refs.at(i, generation)?, refs))
 }
 
+/// Whether `view_held_at(i, generation)` would return `Some(...)`, without
+/// cloning `View` or incrementing/decrementing COM reference counts
+/// (`VICTORY_HEAP_SYNC_TRIM=1`).
+#[cfg(windows)]
+pub(crate) fn view_live_at(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => {
+            let views = views_read();
+            let Some((view, current)) = views.list.get(i as usize) else {
+                return false;
+            };
+            if *current != generation {
+                return false;
+            }
+            if !hold_views() {
+                return true;
+            }
+            view.resources()
+                .into_iter()
+                .filter(|&addr| addr != 0)
+                .all(|addr| crate::object::is_alive(addr as This))
+        }
+        CONSTANT => true,
+        PLACED => {
+            let shape = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
+            shape < views_read().shapes.len()
+        }
+        _ => false,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn view_held(handle: u64) -> Option<HeldView> {
     let [_, i, generation] = record_at(handle)?;
@@ -2469,6 +3476,19 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+fn copy_bytes(dst: u64, src: u64, len: usize) {
+    // SAFETY: both ranges are descriptor slots the title owns.
+    #[cfg(windows)]
+    unsafe {
+        crate::titlewrite::put(dst as *mut u8, src as *const u8, len)
+    };
+    // SAFETY: as above.
+    #[cfg(not(windows))]
+    unsafe {
+        std::ptr::copy(src as *const u8, dst as *mut u8, len)
+    };
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let Some(step) = increment(kind).map(u64::from) else {
@@ -2476,16 +3496,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     };
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
-        // SAFETY: both ranges are descriptor slots the title owns.
-        #[cfg(windows)]
-        unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
-        };
-        // SAFETY: as above.
-        #[cfg(not(windows))]
-        unsafe {
-            std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
-        };
+        copy_bytes(dst, src, len as usize);
         #[cfg(windows)]
         mirror_range(dst, count, step);
     }
@@ -2507,6 +3518,79 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
+    if dst_starts.is_null() || src_starts.is_null() {
+        return;
+    }
+    #[cfg(windows)]
+    if host::queue_snapshot() {
+        let step = u64::from(step);
+        let range_at = |starts: *const u64, sizes: *const u32, i: usize| -> (u64, u32) {
+            // SAFETY: the title passes `n` starts and sizes (or null sizes).
+            unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) }
+        };
+        let mut di = 0usize;
+        let (mut to, mut room) = (0u64, 0u32);
+        let mut copied_total = 0u64;
+        let mut skipped_any = false;
+        let mut written_segments: Vec<(u64, u32)> = Vec::new();
+        'outer: for si in 0..src_ranges as usize {
+            let (mut from, mut left) = range_at(src_starts, src_sizes, si);
+            while left > 0 {
+                while room == 0 {
+                    if di >= dst_ranges as usize {
+                        break 'outer;
+                    }
+                    (to, room) = range_at(dst_starts, dst_sizes, di);
+                    di += 1;
+                }
+                let n = left.min(room);
+                let bytes = u64::from(n) * step;
+                if to != 0 && from != 0 {
+                    copy_bytes(to, from, bytes as usize);
+                    if skipped_any {
+                        written_segments.push((to, n));
+                    } else {
+                        copied_total += u64::from(n);
+                    }
+                } else if !skipped_any {
+                    skipped_any = true;
+                    let mut rem = copied_total;
+                    for j in 0..dst_ranges as usize {
+                        if rem == 0 {
+                            break;
+                        }
+                        let (d, c) = range_at(dst_starts, dst_sizes, j);
+                        let take = rem.min(u64::from(c)) as u32;
+                        if take > 0 && d != 0 {
+                            written_segments.push((d, take));
+                        }
+                        rem -= u64::from(take);
+                    }
+                }
+                (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
+            }
+        }
+        if skipped_any {
+            if !written_segments.is_empty() {
+                mirror_ranges(step, written_segments.into_iter());
+            }
+        } else if copied_total > 0 {
+            let mut rem = copied_total;
+            mirror_ranges(
+                step,
+                (0..dst_ranges as usize).map_while(|j| {
+                    if rem == 0 {
+                        return None;
+                    }
+                    let (d, c) = range_at(dst_starts, dst_sizes, j);
+                    let take = rem.min(u64::from(c)) as u32;
+                    rem -= u64::from(take);
+                    Some((d, take))
+                }),
+            );
+        }
+        return;
+    }
     // Each range as (start, count); a null size array means one descriptor
     // per range.
     let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
@@ -2522,9 +3606,6 @@ pub(crate) extern "system" fn copy(
             })
             .collect()
     };
-    if dst_starts.is_null() || src_starts.is_null() {
-        return;
-    }
     let src = ranges(src_ranges, src_starts, src_sizes);
     let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
@@ -3192,6 +4273,8 @@ mod audit_regressions {
         let expected = take();
         mirror_range(start, 3, 32);
         assert_eq!(take(), expected);
+        mirror_ranges(32, [(start, 1), (start + 32, 1), (start + 64, 1)].into_iter());
+        assert_eq!(take(), expected);
     }
 }
 
@@ -3246,5 +4329,873 @@ mod round_waits {
             waiter.join().unwrap();
         });
         assert_eq!(said.load(Ordering::Relaxed), 1, "a long wait is said once");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod heap_sync_trim_tests {
+    use super::*;
+
+    #[test]
+    fn heap_sync_trim_defaults_off_when_unset() {
+        // Default when VICTORY_HEAP_SYNC_TRIM is unset must be false (today's path).
+        if std::env::var_os("VICTORY_HEAP_SYNC_TRIM").is_none() {
+            assert!(!heap_sync_trim());
+        }
+    }
+
+    #[test]
+    fn mirrored_query_end_covers_mirrored_and_marks_boundary_page_seen() {
+        let page = crate::watch::PAGE as u64;
+        assert_eq!(page, 65536);
+        let start = 0x10_0000_0000u64;
+        let step = 32u64;
+        let count = 1_245_184u32;
+        let end = start + u64::from(count) * step;
+
+        // Zero mirrored slots: empty query.
+        assert_eq!(mirrored_query_end(start, end, step, 0), start);
+
+        // Uncapped heap: exact end.
+        assert_eq!(mirrored_query_end(start, end, step, count), end);
+
+        // Capped game view heap (606,783 mirrored of 1,245,184):
+        // 606,783 * 32 = 19,417,056 = 296 * 65536 + 18,400 -> 297 pages, skipping 311 tail pages.
+        let capped = 606_783u32;
+        let q = mirrored_query_end(start, end, step, capped);
+        assert_eq!(q, start + 297 * page);
+        // Boundary page 296 satisfies Tracked::take's seen.insert check:
+        // ((p + 1) * PAGE).min(end) <= q.
+        let boundary_page = (start + u64::from(capped) * step - 1) / page;
+        assert_eq!(boundary_page, start / page + 296);
+        assert!(((boundary_page + 1) * page).min(end) <= q);
+        // Every page strictly past boundary_page is excluded.
+        assert!((boundary_page + 1) * page >= q);
+
+        // Exact 64 KiB multiple does not spill into the next page.
+        let exact = 2048 * 100u32;
+        assert_eq!(mirrored_query_end(start, end, step, exact), start + 100 * page);
+
+        // Unaligned heap start still covers all mirrored slots and marks boundary page seen.
+        let ustart = 0x20_0000_0020u64;
+        let uend = ustart + 5 * page;
+        let uq = mirrored_query_end(ustart, uend, step, 3);
+        assert_eq!(uq, 0x20_0001_0000u64);
+        assert!(uq >= ustart + 3 * step);
+        let ub = (ustart + 3 * step - 1) / page;
+        assert!(((ub + 1) * page).min(uend) <= uq);
+    }
+
+    #[test]
+    fn filter_mirrored_parts_preserves_every_mirrored_slot_and_drops_tail() {
+        let page = crate::watch::PAGE;
+        let start = 0x10_0000_0000usize;
+        let step = 32u64;
+        let mirrored_count = 606_783u32;
+        let mirrored_end = start + mirrored_count as usize * step as usize;
+        // Mix of fully-mirrored ranges, boundary-spanning ranges, 4 KiB sub-ranges past
+        // mirrored_end inside page 296, and fully-unmirrored tail ranges.
+        let taken = vec![
+            (start, start + 2 * page),
+            (start + 295 * page, start + 297 * page),
+            (mirrored_end + 4096, mirrored_end + 8192),
+            (start + 300 * page, start + 350 * page),
+            (start + 500 * page, start + 608 * page),
+        ];
+
+        // Old parts loop.
+        let mut old_parts = Vec::new();
+        for &(range_from, range_end) in &taken {
+            let mut p = range_from & !(page - 1);
+            while p < range_end {
+                old_parts.push((p.max(range_from), (p + page).min(range_end)));
+                p += page;
+            }
+        }
+        // Trimmed parts loop.
+        let mut new_parts = Vec::new();
+        filter_mirrored_parts(taken, start as u64, step, mirrored_count, &mut new_parts);
+
+        // Every trimmed part must have at least 1 mirrored slot; old had 159 empty tail parts.
+        assert!(old_parts.len() > new_parts.len() + 100);
+        let collect_slots = |parts: &[(usize, usize)]| -> Vec<u64> {
+            let mut out = Vec::new();
+            for &(from, to) in parts {
+                let slots = changed_slots(from, to, start, step, mirrored_count);
+                let first = ((from - start) as u64).div_ceil(step).max(slots.start);
+                let lead = start + (first * step) as usize;
+                let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                out.extend(first..first + count);
+            }
+            out
+        };
+        assert_eq!(collect_slots(&new_parts), collect_slots(&old_parts));
+        for &(from, to) in &new_parts {
+            assert!(from < to && to <= mirrored_end);
+        }
+    }
+
+    #[test]
+    fn tracked_take_clamped_marks_boundary_seen_and_ignores_unmirrored_tail() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let page = crate::watch::PAGE;
+        let pages = 8usize;
+        let len = pages * page;
+        // SAFETY: fresh private write-watched reservation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        struct Guard(*mut std::ffi::c_void);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+            }
+        }
+        let _guard = Guard(base);
+
+        let start = base as u64;
+        let end = start + len as u64;
+        let step = 32u64;
+        // Mirrored covers pages 0..=2 plus 575 slots (18,400 bytes) of boundary page 3.
+        let mirrored_count = (3 * (page / 32) + 575) as u32;
+        let query_end = mirrored_query_end(start, end, step, mirrored_count);
+        assert_eq!(query_end, start + 4 * page as u64);
+
+        let tracked = crate::watch::track(start as usize, len, true).expect("write-watched memory tracks");
+        // Drain initial dirty state.
+        let _ = tracked.take(start as usize, query_end as usize);
+
+        // Write into boundary page 3 (mirrored slot) AND unmirrored tail pages 4..8.
+        // SAFETY: inside our committed VirtualAlloc region.
+        unsafe {
+            *(base as *mut u8).add(3 * page + 64) = 0xAB;
+            for p in 4..pages {
+                *(base as *mut u8).add(p * page + 128) = 0xCD;
+            }
+        }
+        let taken1 = tracked.take(start as usize, query_end as usize);
+        assert!(!taken1.is_empty(), "boundary page write must be seen");
+        for &(from, to) in &taken1 {
+            assert!(to <= query_end as usize, "unmirrored tail leaked into taken1: {from:#x}..{to:#x}");
+        }
+
+        // Second take with no new writes must be empty (boundary page 3 was marked seen).
+        let taken2 = tracked.take(start as usize, query_end as usize);
+        assert!(taken2.is_empty(), "boundary page stayed sticky dirty: {taken2:?}");
+
+        // Writes strictly in the unmirrored tail (pages 4..8) must not appear in clamped take.
+        // SAFETY: inside our committed VirtualAlloc region.
+        unsafe {
+            for p in 4..pages {
+                *(base as *mut u8).add(p * page + 256) = 0xEF;
+            }
+        }
+        let taken3 = tracked.take(start as usize, query_end as usize);
+        assert!(taken3.is_empty(), "unmirrored tail writes should be ignored: {taken3:?}");
+
+        // Write to mirrored slot 0 on page 0 must be reported.
+        // SAFETY: inside our committed VirtualAlloc region.
+        unsafe { *(base as *mut u8).add(16) = 0x42 };
+        let taken4 = tracked.take(start as usize, query_end as usize);
+        assert!(!taken4.is_empty(), "mirrored page 0 write must be seen");
+        assert!(taken4.iter().any(|&(f, t)| f <= start as usize + 16 && start as usize + 16 < t));
+    }
+
+    #[test]
+    fn view_live_at_matches_view_held_at_for_live_stale_and_dead_resources() {
+        // 1. Constant buffer inline view: always live.
+        let cwords = constant_words(0x1000_0000, 256).expect("inline constant");
+        assert!(view_live_at(cwords[0], cwords[1]));
+        assert!(view_held_at(cwords[0], cwords[1]).is_some());
+
+        // 2. Real Object-backed resource: live while refs > 0, false once refs == 0, false after forget.
+        static TABLE: crate::object::Table<1> = crate::object::Table([std::ptr::null()]);
+        let obj = Box::new(Object::new(&TABLE));
+        let ptr: This = (&*obj as *const Object) as This;
+        assert_eq!(crate::object::add_ref(ptr), 1);
+        let slots = [0u64; 4];
+        let handle = slots.as_ptr() as u64;
+        create_srv(std::ptr::null(), ptr, std::ptr::null(), handle);
+        let [tag, i, generation] = record_at(handle).expect("recorded SRV");
+        assert_eq!(tag, VIEW_TAG);
+        assert!(view_live_at(i, generation));
+        assert!(view_held_at(i, generation).is_some());
+
+        // Drop refcount to 0 without calling forget yet (dying window): both must say not live.
+        assert_eq!(crate::object::release(ptr), 0);
+        if hold_views() {
+            assert!(!view_live_at(i, generation));
+            assert!(view_held_at(i, generation).is_none());
+        }
+
+        // Forget bumps generation: both must return false / None.
+        forget(ptr as usize);
+        assert!(!view_live_at(i, generation));
+        assert!(view_held_at(i, generation).is_none());
+    }
+
+    /// CPU microbenchmark (ignored): models one v2.1-rc2 frame of `sync_heaps`
+    /// scanning (620 dirty 64 KiB pages = 222 mirrored + 398 unmirrored, 5%
+    /// changed slots on mirrored pages, 16 rounds/frame), comparing the legacy
+    /// scan loop vs `VICTORY_HEAP_SYNC_TRIM=1` (`filter_mirrored_parts` +
+    /// `changes_in_place_fast` + thread-local scratch + single fold).
+    #[test]
+    #[ignore]
+    fn heap_sync_trim_frame_timing() {
+        assert!(crate::safecopy::on());
+        let page = crate::watch::PAGE;
+        const TOTAL_PAGES: usize = 608; // 38 MiB title view heap (1,245,184 slots)
+        const MIRRORED_SLOTS: u32 = 606_783; // 296 full pages + 575 slots on page 296
+        const DIRTY_MIRRORED: usize = 222;
+        const DIRTY_UNMIRRORED: usize = 398;
+        let heap_bytes = TOTAL_PAGES * page;
+        let mut title_raw = vec![0u8; heap_bytes + page];
+        let align_off = (page - (title_raw.as_ptr() as usize % page)) % page;
+        let title = &mut title_raw[align_off..align_off + heap_bytes];
+        for (i, b) in title.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) ^ (i >> 7)) as u8;
+        }
+        let base_seen = title.to_vec();
+        // Mutate 5% of slots across the first DIRTY_MIRRORED pages.
+        for p in 0..DIRTY_MIRRORED {
+            for s in (0..page / 32).step_by(20) {
+                title[p * page + s * 32] ^= 0xFF;
+            }
+        }
+        let start = title.as_ptr() as u64;
+        let step = 32u64;
+        // Build realistic dirty page list (222 mirrored + 398 unmirrored, repeating
+        // across 16 rounds/frame just like v21rc2-heavy-counts).
+        let mut taken = Vec::with_capacity(DIRTY_MIRRORED + DIRTY_UNMIRRORED);
+        for i in 0..DIRTY_MIRRORED {
+            let p = i % 297;
+            taken.push((start as usize + p * page, start as usize + (p + 1) * page));
+        }
+        for i in 0..DIRTY_UNMIRRORED {
+            let p = 297 + (i % (TOTAL_PAGES - 297));
+            taken.push((start as usize + p * page, start as usize + (p + 1) * page));
+        }
+
+        let seen_len = MIRRORED_SLOTS as usize * 32;
+        let mut seen = vec![0u8; seen_len];
+        let mut measure = |trimmed: bool, iters: usize| -> (f64, u64, u64) {
+            let mut best = f64::MAX;
+            let mut last_pages = 0u64;
+            let mut last_changed = 0u64;
+            for _ in 0..iters {
+                seen.copy_from_slice(&base_seen[..seen_len]);
+                let t0 = std::time::Instant::now();
+                let mut parts = Vec::new();
+                if trimmed {
+                    filter_mirrored_parts(taken.clone(), start, step, MIRRORED_SLOTS, &mut parts);
+                } else {
+                    for &(rf, re) in &taken {
+                        let mut p = rf & !(page - 1);
+                        while p < re {
+                            parts.push((p.max(rf), (p + page).min(re)));
+                            p += page;
+                        }
+                    }
+                }
+                let mut pages_done = 0u64;
+                let mut changed_total = 0u64;
+                if trimmed {
+                    let mut changed = Vec::new();
+                    let mut bits = Vec::new();
+                    for &(from, to) in &parts {
+                        let slots = changed_slots(from, to, start as usize, step, MIRRORED_SLOTS);
+                        let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                        let lead = (start + first * step) as usize;
+                        let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                        if count == 0 {
+                            continue;
+                        }
+                        changed.clear();
+                        bits.clear();
+                        bits.resize((count as usize).div_ceil(64), 0);
+                        // SAFETY: disjoint slices inside `title` and `seen`.
+                        let ok = unsafe {
+                            crate::safecopy::changed_fast(
+                                lead as *const u8,
+                                seen.as_mut_ptr().add(first as usize * 32),
+                                count as usize,
+                                &mut bits,
+                            )
+                        };
+                        assert!(ok);
+                        for (n, &w) in bits.iter().enumerate() {
+                            let mut w = w;
+                            while w != 0 {
+                                changed.push(first as u32 + (n * 64) as u32 + w.trailing_zeros());
+                                w &= w - 1;
+                            }
+                        }
+                        pages_done += 1;
+                        changed_total += changed.len() as u64;
+                    }
+                } else {
+                    let found: Vec<std::sync::Mutex<(u64, u64)>> = parts.chunks(2).map(|_| Default::default()).collect();
+                    for (n, chunk) in parts.chunks(2).enumerate() {
+                        let mut changed = Vec::new();
+                        let mut bits = Vec::new();
+                        let mut lp = 0u64;
+                        let mut lc = 0u64;
+                        for &(from, to) in chunk {
+                            let slots = changed_slots(from, to, start as usize, step, MIRRORED_SLOTS);
+                            let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                            let lead = (start + first * step) as usize;
+                            let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                            changed.clear();
+                            if count > 0 {
+                                bits.clear();
+                                bits.resize((count as usize).div_ceil(64), 0);
+                                // SAFETY: within `title` and `seen`.
+                                let ok = unsafe {
+                                    crate::safecopy::changed(
+                                        lead as *const u8,
+                                        seen.as_mut_ptr().add(first as usize * 32),
+                                        count as usize,
+                                        &mut bits,
+                                    )
+                                };
+                                assert!(ok);
+                                for (k, &w) in bits.iter().enumerate() {
+                                    let mut w = w;
+                                    while w != 0 {
+                                        changed.push(first as u32 + (k * 64) as u32 + w.trailing_zeros());
+                                        w &= w - 1;
+                                    }
+                                }
+                            }
+                            lp += 1;
+                            lc += changed.len() as u64;
+                        }
+                        *found[n].lock().unwrap() = (lp, lc);
+                    }
+                    for m in found {
+                        let (lp, lc) = m.into_inner().unwrap();
+                        pages_done += lp;
+                        changed_total += lc;
+                    }
+                }
+                best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+                last_pages = pages_done;
+                last_changed = changed_total;
+            }
+            (best, last_pages, last_changed)
+        };
+        let (old_ms, old_pages, old_changed) = measure(false, 8);
+        let (new_ms, new_pages, new_changed) = measure(true, 8);
+        assert_eq!(old_changed, new_changed);
+        // Also time pure AVX2 scanner on the 222 mirrored pages (14 MiB, 5% changed): old `changed` vs `changed_fast`.
+        let mut pure_bits = vec![0u64; (page / 32).div_ceil(64)];
+        let mut pure = |fast: bool| -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..8 {
+                seen.copy_from_slice(&base_seen[..seen_len]);
+                let t0 = std::time::Instant::now();
+                for p in 0..DIRTY_MIRRORED {
+                    pure_bits.fill(0);
+                    let off = p * page;
+                    // SAFETY: within `title` and `seen`.
+                    let ok = unsafe {
+                        if fast {
+                            crate::safecopy::changed_fast(title.as_ptr().add(off), seen.as_mut_ptr().add(off), page / 32, &mut pure_bits)
+                        } else {
+                            crate::safecopy::changed(title.as_ptr().add(off), seen.as_mut_ptr().add(off), page / 32, &mut pure_bits)
+                        }
+                    };
+                    assert!(ok);
+                }
+                best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            best
+        };
+        let scan_old_ms = pure(false);
+        let scan_new_ms = pure(true);
+        println!(
+            "heap_sync_trim_frame_timing: old={old_ms:.3} ms ({old_pages} pages, {old_changed} changed), trim={new_ms:.3} ms ({new_pages} pages, {new_changed} changed), speedup={:.2}x ({:.1}% less)",
+            old_ms / new_ms,
+            (1.0 - new_ms / old_ms) * 100.0
+        );
+        println!(
+            "heap_sync_trim_scan_only ({DIRTY_MIRRORED} mirrored pages / 14 MiB, 5% changed): changed={scan_old_ms:.3} ms, changed_fast={scan_new_ms:.3} ms, speedup={:.2}x ({:.1}% less)",
+            scan_old_ms / scan_new_ms,
+            (1.0 - scan_new_ms / scan_old_ms) * 100.0
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod heap_sync_par_tests {
+    use super::*;
+
+    #[test]
+    fn heap_sync_par_defaults_off_when_unset() {
+        if std::env::var_os("VICTORY_HEAP_SYNC_PAR").is_none() {
+            assert!(!heap_sync_par());
+        }
+    }
+
+    #[test]
+    fn sync_pool_threads_scales_with_machine() {
+        assert_eq!(sync_pool_threads(1), 1);
+        assert_eq!(sync_pool_threads(4), 4);
+        assert_eq!(sync_pool_threads(6), 6);
+        // 6 cores / 12 threads -> 6 (never below today's 6).
+        assert_eq!(sync_pool_threads(12), 6);
+        // 8 cores / 16 threads -> 8 (half of hardware threads).
+        assert_eq!(sync_pool_threads(16), 8);
+        // 12 cores / 24 threads -> 12; 16 cores / 32 threads -> 16.
+        assert_eq!(sync_pool_threads(24), 12);
+        assert_eq!(sync_pool_threads(32), 16);
+        assert_eq!(sync_pool_threads(64), 16);
+    }
+
+    #[test]
+    fn stripe_partitions_cover_mirrored_range_disjoint_and_page_aligned() {
+        let page = crate::watch::PAGE as u64;
+        let step = 32u64;
+        let start = 0x10_0000_0000u64;
+        let count = 1_245_184u32;
+        let end = start + u64::from(count) * step;
+        let mirrored = 606_783u32;
+
+        // Zero mirrored slots -> empty.
+        assert!(stripe_partitions(start, end, step, 0, 8).is_empty());
+
+        // Capped game view heap (18.5 MiB -> 19 stripes) across 1, 2, 4, 8, 16 workers.
+        let qend = mirrored_query_end(start, end, step, mirrored);
+        for &w in &[1usize, 2, 4, 8, 16] {
+            let parts = stripe_partitions(start, end, step, mirrored, w);
+            assert!(!parts.is_empty());
+            assert_eq!(parts[0].0 as u64, start);
+            assert_eq!(parts.last().unwrap().1 as u64, qend);
+            for pair in parts.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0, "gap or overlap at w={w}");
+                assert_eq!(pair[0].1 as u64 % SYNC_STRIPE_BYTES, 0, "interior cut not stripe-aligned at w={w}");
+                assert_eq!(pair[0].1 as u64 % page, 0, "interior cut not page-aligned at w={w}");
+            }
+            if w >= 7 {
+                assert_eq!(parts.len(), 19, "19 x 1 MiB stripes on 18.5 MiB heap at w={w}");
+            } else if w > 1 {
+                assert!(parts.len() >= w, "expected at least {w} partitions at w={w}, got {}", parts.len());
+            }
+        }
+
+        // Unaligned heap start spanning 4 MiB still covers exact [ustart, uqend) cleanly.
+        let ustart = 0x20_0001_0020u64;
+        let uend = ustart + 4 * SYNC_STRIPE_BYTES;
+        let uparts = stripe_partitions(ustart, uend, step, (3 * SYNC_STRIPE_BYTES / step) as u32, 8);
+        assert_eq!(uparts[0].0 as u64, ustart);
+        assert_eq!(
+            uparts.last().unwrap().1 as u64,
+            mirrored_query_end(ustart, uend, step, (3 * SYNC_STRIPE_BYTES / step) as u32)
+        );
+        for pair in uparts.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+            assert_eq!(pair[0].1 as u64 % SYNC_STRIPE_BYTES, 0);
+        }
+    }
+
+    #[test]
+    fn parallel_tracked_take_and_scan_matches_serial_path() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        assert!(crate::safecopy::on());
+
+        let page = crate::watch::PAGE;
+        let total_pages = 320usize; // 20 MiB = 20 x 1 MiB stripes
+        let len = total_pages * page;
+        // Mirrored covers 197 full pages + 575 slots on boundary page 197 (mimicking 606,783 cap).
+        let mirrored_slots = (197 * (page / 32) + 575) as u32;
+        let seen_len = mirrored_slots as usize * 32;
+        let step = 32u64;
+
+        // Allocate two identical write-watched heaps: one driven serially, one in parallel.
+        struct Mem(*mut u8);
+        impl Mem {
+            fn new(len: usize) -> Self {
+                // SAFETY: fresh private write-watched reservation.
+                let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+                assert!(!p.is_null());
+                Self(p.cast())
+            }
+        }
+        impl Drop for Mem {
+            fn drop(&mut self) {
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+            }
+        }
+
+        let mem_serial = Mem::new(len);
+        let mem_par = Mem::new(len);
+        // Pre-touch all committed 4 KiB pages before draining write-watch bits so
+        // first-time demand-zero reads do not set fresh Windows write-watch bits.
+        // SAFETY: `mem_serial` and `mem_par` each hold `len` writable bytes.
+        unsafe {
+            std::ptr::write_bytes(mem_serial.0, 0, len);
+            std::ptr::write_bytes(mem_par.0, 0, len);
+        }
+        let s_start = mem_serial.0 as u64;
+        let p_start = mem_par.0 as u64;
+        let track_serial = crate::watch::track(s_start as usize, len, true).expect("track serial");
+        let track_par = crate::watch::track(p_start as usize, len, true).expect("track par");
+
+        // Drain initial dirty bits.
+        let _ = track_serial.take(s_start as usize, s_start as usize + len);
+        let qend_p = mirrored_query_end(p_start, p_start + len as u64, step, mirrored_slots);
+        let _ = track_par.take(p_start as usize, qend_p as usize);
+
+        let mut seen_serial = vec![0u8; seen_len];
+        let mut seen_par = vec![0u8; seen_len];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+
+        for &workers in &[1usize, 2, 4, 8] {
+            let pool = SyncPool::new("test-sync-par", workers, false);
+            let partitions = stripe_partitions(p_start, p_start + len as u64, step, mirrored_slots, workers);
+            for round in 0..3u32 {
+                // Dirty ~40 mirrored pages (including boundary page 197) + ~20 unmirrored tail pages identically in both heaps.
+                for _ in 0..60 {
+                    let pg = if next() % 3 == 0 {
+                        198 + (next() % (total_pages - 198))
+                    } else {
+                        next() % 198
+                    };
+                    let writes = 1 + (next() % 12);
+                    for _ in 0..writes {
+                        let slot_in_page = next() % (page / 32);
+                        let off = pg * page + slot_in_page * 32;
+                        let val = ((round as usize).wrapping_mul(131) ^ next()) as u32;
+                        // SAFETY: inside both allocated heaps.
+                        unsafe {
+                            *(mem_serial.0.add(off) as *mut u32) = val;
+                            *(mem_par.0.add(off) as *mut u32) = val;
+                        }
+                    }
+                }
+                // Also explicitly touch boundary page 197 both below and above slot 575.
+                // SAFETY: inside page 197.
+                unsafe {
+                    let below = 197 * page + 574 * 32;
+                    let above = 197 * page + 576 * 32;
+                    *(mem_serial.0.add(below) as *mut u32) = 0x1000 + round;
+                    *(mem_par.0.add(below) as *mut u32) = 0x1000 + round;
+                    *(mem_serial.0.add(above) as *mut u32) = 0x2000 + round;
+                    *(mem_par.0.add(above) as *mut u32) = 0x2000 + round;
+                }
+
+                // 1. Serial baseline (unclamped `take` + 1-thread `safecopy::changed`).
+                let taken_s = track_serial.take(s_start as usize, s_start as usize + len);
+                let mut changed_serial = Vec::new();
+                let mut bits = Vec::new();
+                for (rf, re) in taken_s {
+                    let mut pg = rf & !(page - 1);
+                    while pg < re {
+                        let (from, to) = (pg.max(rf), (pg + page).min(re));
+                        let slots = changed_slots(from, to, s_start as usize, step, mirrored_slots);
+                        let first = ((from - s_start as usize) as u64).div_ceil(step).max(slots.start);
+                        let lead = (s_start + first * step) as usize;
+                        let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                        if count > 0 {
+                            bits.clear();
+                            bits.resize((count as usize).div_ceil(64), 0);
+                            // SAFETY: within `mem_serial` and `seen_serial`.
+                            let ok = unsafe {
+                                crate::safecopy::changed(
+                                    lead as *const u8,
+                                    seen_serial.as_mut_ptr().add(first as usize * 32),
+                                    count as usize,
+                                    &mut bits,
+                                )
+                            };
+                            assert!(ok);
+                            for (k, &w) in bits.iter().enumerate() {
+                                let mut w = w;
+                                while w != 0 {
+                                    changed_serial.push(first as u32 + (k * 64) as u32 + w.trailing_zeros());
+                                    w &= w - 1;
+                                }
+                            }
+                        }
+                        pg += page;
+                    }
+                }
+                changed_serial.sort_unstable();
+
+                // 2. Parallel stripe-partitioned `take` + `safecopy::changed_fast` on `SyncPool`.
+                let seen_ptr = seen_par.as_mut_ptr() as usize;
+                let changed_par = std::sync::Mutex::new(Vec::<u32>::new());
+                pool.each(partitions.len(), &|job| {
+                    let (sub_from, sub_to) = partitions[job];
+                    let taken = track_par.take(sub_from, sub_to);
+                    if taken.is_empty() {
+                        return;
+                    }
+                    let mut local_parts = Vec::new();
+                    filter_mirrored_parts(taken, p_start, step, mirrored_slots, &mut local_parts);
+                    let mut local_changed = Vec::new();
+                    let mut local_bits = Vec::new();
+                    for (from, to) in local_parts {
+                        let slots = changed_slots(from, to, p_start as usize, step, mirrored_slots);
+                        let first = ((from - p_start as usize) as u64).div_ceil(step).max(slots.start);
+                        let lead = (p_start + first * step) as usize;
+                        let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                        if count == 0 {
+                            continue;
+                        }
+                        local_bits.clear();
+                        local_bits.resize((count as usize).div_ceil(64), 0);
+                        // SAFETY: disjoint 1 MiB stripes own disjoint slices of `seen_par`.
+                        let ok = unsafe {
+                            crate::safecopy::changed_fast(
+                                lead as *const u8,
+                                (seen_ptr as *mut u8).add(first as usize * 32),
+                                count as usize,
+                                &mut local_bits,
+                            )
+                        };
+                        assert!(ok);
+                        for (k, &w) in local_bits.iter().enumerate() {
+                            let mut w = w;
+                            while w != 0 {
+                                local_changed.push(first as u32 + (k * 64) as u32 + w.trailing_zeros());
+                                w &= w - 1;
+                            }
+                        }
+                    }
+                    if !local_changed.is_empty() {
+                        changed_par.lock().unwrap().extend(local_changed);
+                    }
+                });
+                let mut changed_par = changed_par.into_inner().unwrap();
+                changed_par.sort_unstable();
+
+                assert_eq!(changed_par, changed_serial, "changed slots mismatch at workers={workers} round={round}");
+                assert_eq!(seen_par, seen_serial, "seen bytes mismatch at workers={workers} round={round}");
+
+                // Next take with zero writes must be completely empty across every partition (no sticky boundary page).
+                for &(sub_from, sub_to) in &partitions {
+                    assert!(
+                        track_par.take(sub_from, sub_to).is_empty(),
+                        "sticky dirty page in partition {sub_from:#x}..{sub_to:#x} at workers={workers}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Multicore scaling benchmark (ignored): measures real `Tracked::take` +
+    /// `changed_fast` + inline/overflow mirror scaling across 1, 2, 4, and 8
+    /// workers on a real 20 MiB `MEM_WRITE_WATCH` heap with 222 dirty mirrored
+    /// pages (5% changed slots) + 98 unmirrored tail pages per frame.
+    #[test]
+    #[ignore]
+    fn heap_sync_par_scaling_timing() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        assert!(crate::safecopy::on());
+
+        let page = crate::watch::PAGE;
+        const TOTAL_PAGES: usize = 320; // 20 MiB = 20 x 1 MiB stripes
+        const DIRTY_MIRRORED: usize = 222;
+        const MIRRORED_SLOTS: u32 = (DIRTY_MIRRORED * (65536 / 32)) as u32; // 454,656 mirrored slots
+        let len = TOTAL_PAGES * page;
+        let seen_len = MIRRORED_SLOTS as usize * 32;
+        let step = 32u64;
+
+        // SAFETY: private write-watched allocation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        struct Guard(*mut u8);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+            }
+        }
+        let _guard = Guard(base);
+        // Pre-touch all 4 KiB pages so demand-zero reads do not pollute write-watch bits.
+        // SAFETY: `base` holds `len` writable bytes.
+        unsafe { std::ptr::write_bytes(base, 0, len) };
+        let start = base as u64;
+        let end = start + len as u64;
+        let tracked = crate::watch::track(start as usize, len, true).expect("track bench");
+        let _ = tracked.take(start as usize, end as usize);
+
+        let mut seen = vec![0u8; seen_len];
+        let mut iter_val = 1u32;
+
+        let dirty_heap = |val: u32| {
+            // Dirty all 222 mirrored pages (5% of slots changed = ~22,732 slots) + 98 unmirrored tail pages.
+            for p in 0..DIRTY_MIRRORED {
+                for s in (0..page / 32).step_by(20) {
+                    // SAFETY: inside `base..base+len`.
+                    unsafe { *(base.add(p * page + s * 32) as *mut u32) = val };
+                }
+            }
+            for p in DIRTY_MIRRORED..TOTAL_PAGES {
+                // SAFETY: inside `base..base+len`.
+                unsafe { *(base.add(p * page) as *mut u32) = val };
+            }
+        };
+
+        // Simulate realistic mirror work per mirrored slot (~5,200 slots/frame, ~400 ns/slot -> ~2 ms serial).
+        let sim_mirror = |index: u32| -> u64 {
+            let mut x = u64::from(index) ^ 0x9e37_79b9_7f4a_7c15;
+            for _ in 0..320 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            }
+            std::hint::black_box(x)
+        };
+
+        for &with_mirror in &[false, true] {
+            let label = if with_mirror { "ask+scan+mirror" } else { "ask+scan_only  " };
+            // Also time unclamped serial baseline (all 320 pages, 1 thread, `safecopy::changed`).
+            let mut serial_best = f64::MAX;
+            for _ in 0..6 {
+                iter_val = iter_val.wrapping_add(1);
+                dirty_heap(iter_val);
+                let mut local_bits = Vec::new();
+                let t0 = std::time::Instant::now();
+                let taken = tracked.take(start as usize, end as usize);
+                for (rf, re) in taken {
+                    let mut pg = rf & !(page - 1);
+                    while pg < re {
+                        let (from, to) = (pg.max(rf), (pg + page).min(re));
+                        let slots = changed_slots(from, to, start as usize, step, MIRRORED_SLOTS);
+                        let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                        let lead = (start + first * step) as usize;
+                        let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                        if count > 0 {
+                            local_bits.clear();
+                            local_bits.resize((count as usize).div_ceil(64), 0);
+                            // SAFETY: within `base` and `seen`.
+                            let ok = unsafe {
+                                crate::safecopy::changed(
+                                    lead as *const u8,
+                                    seen.as_mut_ptr().add(first as usize * 32),
+                                    count as usize,
+                                    &mut local_bits,
+                                )
+                            };
+                            assert!(ok);
+                            if with_mirror {
+                                for (k, &w) in local_bits.iter().enumerate() {
+                                    let mut w = w;
+                                    while w != 0 {
+                                        let idx = first as u32 + (k * 64) as u32 + w.trailing_zeros();
+                                        w &= w - 1;
+                                        if idx % 4 == 0 {
+                                            sim_mirror(idx);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pg += page;
+                    }
+                }
+                serial_best = serial_best.min(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let mut results: Vec<(usize, f64)> = Vec::new();
+            for &workers in &[1usize, 2, 4, 8] {
+                let pool = SyncPool::new("bench-sync-par", workers, false);
+                let partitions = stripe_partitions(start, end, step, MIRRORED_SLOTS, workers.max(2));
+                let mut best = f64::MAX;
+                for _ in 0..6 {
+                    iter_val = iter_val.wrapping_add(1);
+                    dirty_heap(iter_val);
+                    let seen_ptr = seen.as_mut_ptr() as usize;
+                    let overflow = std::sync::Mutex::new(Vec::<u32>::new());
+                    let t0 = std::time::Instant::now();
+                    pool.each(partitions.len(), &|job| {
+                        let (sub_from, sub_to) = partitions[job];
+                        let taken = tracked.take(sub_from, sub_to);
+                        if taken.is_empty() {
+                            return;
+                        }
+                        let mut local_parts = Vec::new();
+                        filter_mirrored_parts(taken, start, step, MIRRORED_SLOTS, &mut local_parts);
+                        let mut local_bits = Vec::new();
+                        let mut local_overflow = Vec::new();
+                        let mut inline_done = 0usize;
+                        for (from, to) in local_parts {
+                            let slots = changed_slots(from, to, start as usize, step, MIRRORED_SLOTS);
+                            let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                            let lead = (start + first * step) as usize;
+                            let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                            if count == 0 {
+                                continue;
+                            }
+                            local_bits.clear();
+                            local_bits.resize((count as usize).div_ceil(64), 0);
+                            // SAFETY: disjoint stripes own disjoint slices of `seen`.
+                            let ok = unsafe {
+                                crate::safecopy::changed_fast(
+                                    lead as *const u8,
+                                    (seen_ptr as *mut u8).add(first as usize * 32),
+                                    count as usize,
+                                    &mut local_bits,
+                                )
+                            };
+                            assert!(ok);
+                            if with_mirror {
+                                for (k, &w) in local_bits.iter().enumerate() {
+                                    let mut w = w;
+                                    while w != 0 {
+                                        let idx = first as u32 + (k * 64) as u32 + w.trailing_zeros();
+                                        w &= w - 1;
+                                        // ~23% of changed slots need host.mirror (~5,200 of 22,732/frame).
+                                        if idx % 4 == 0 {
+                                            if inline_done < INLINE_MIRROR_CAP {
+                                                sim_mirror(idx);
+                                                inline_done += 1;
+                                            } else {
+                                                local_overflow.push(idx);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !local_overflow.is_empty() {
+                            overflow.lock().unwrap().extend(local_overflow);
+                        }
+                    });
+                    let overflow = overflow.into_inner().unwrap();
+                    if !overflow.is_empty() {
+                        pool.each(overflow.len().div_ceil(64), &|n| {
+                            for &idx in overflow.chunks(64).nth(n).unwrap_or_default() {
+                                sim_mirror(idx);
+                            }
+                        });
+                    }
+                    best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                results.push((workers, best));
+            }
+            let base_ms = results[0].1;
+            let parts: Vec<String> = results
+                .iter()
+                .map(|&(w, ms)| format!("{w}w={ms:.3}ms ({:.2}x)", base_ms / ms))
+                .collect();
+            println!(
+                "heap_sync_par_scaling_timing [{label}]: serial_unclamped={serial_best:.3}ms | {}",
+                parts.join(", ")
+            );
+        }
     }
 }

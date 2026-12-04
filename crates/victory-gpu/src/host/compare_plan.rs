@@ -137,13 +137,26 @@ pub(super) fn plan(
         end: at,
     };
     // The copies in the order they come first; their ranges sorted once.
-    let mut rank: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for r in ranges {
-        let next = rank.len();
-        rank.entry(r.copy).or_insert(next);
-    }
+    let fast = super::fast_alloc();
     let mut sorted: Vec<usize> = (0..ranges.len()).filter(|&i| ranges[i].twin && ranges[i].pieces > 0).collect();
-    sorted.sort_by_key(|&i| (rank[&ranges[i].copy], ranges[i].first, ranges[i].pieces));
+    if fast {
+        let mut rank: super::ByCopy<usize> =
+            std::collections::HashMap::with_capacity_and_hasher(ranges.len().min(64), Default::default());
+        for r in ranges {
+            let next = rank.len();
+            rank.entry(r.copy).or_insert(next);
+        }
+        sorted.sort_by_key(|&i| (rank[&ranges[i].copy], ranges[i].first, ranges[i].pieces));
+    } else {
+        let mut rank: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for r in ranges {
+            let next = rank.len();
+            rank.entry(r.copy).or_insert(next);
+        }
+        sorted.sort_by_key(|&i| (rank[&ranges[i].copy], ranges[i].first, ranges[i].pieces));
+    }
+    let mut declared_buf: Vec<bool> = Vec::new();
+    let mut whole_buf: Vec<bool> = Vec::new();
     for mine in sorted.chunk_by(|&a, &b| ranges[a].copy == ranges[b].copy) {
         let copy = ranges[mine[0]].copy;
         let may_honour = honoured(copy);
@@ -167,8 +180,17 @@ pub(super) fn plan(
             out.end += pieces;
             // Per piece: a declared range holds it; something forces it
             // whole (looked at, unmarked).
-            let mut declared = vec![false; pieces as usize];
-            let mut whole = vec![!may_honour; pieces as usize];
+            let (declared, whole): (&mut [bool], &mut [bool]) = if fast {
+                declared_buf.clear();
+                declared_buf.resize(pieces as usize, false);
+                whole_buf.clear();
+                whole_buf.resize(pieces as usize, !may_honour);
+                (&mut declared_buf, &mut whole_buf)
+            } else {
+                declared_buf = vec![false; pieces as usize];
+                whole_buf = vec![!may_honour; pieces as usize];
+                (&mut declared_buf, &mut whole_buf)
+            };
             for &g in group {
                 let r = &ranges[g];
                 out.ranges[g] = (base + (r.first - first), true);
@@ -210,18 +232,23 @@ pub(super) fn plan(
 /// range in it is.
 pub(super) fn joined_spans(ranges: &[super::DeclRange]) -> Vec<super::DeclRange> {
     let mut sorted = ranges.to_vec();
+    if sorted.len() <= 1 {
+        return sorted;
+    }
     sorted.sort_unstable();
-    let mut spans: Vec<super::DeclRange> = Vec::new();
-    for r in sorted {
-        match spans.last_mut() {
-            Some(last) if r.from <= last.to => {
-                last.to = last.to.max(r.to);
-                last.marked &= r.marked;
-            }
-            _ => spans.push(r),
+    let mut w = 0usize;
+    for r in 1..sorted.len() {
+        let cur = sorted[r];
+        if cur.from <= sorted[w].to {
+            sorted[w].to = sorted[w].to.max(cur.to);
+            sorted[w].marked &= cur.marked;
+        } else {
+            w += 1;
+            sorted[w] = cur;
         }
     }
-    spans
+    sorted.truncate(w + 1);
+    sorted
 }
 
 /// A submission's compare (`Host::card_record`): the ranges fetched where
@@ -249,10 +276,11 @@ pub(super) fn card_plan(
     honour: bool,
     rehashed: impl Fn(&super::CardRange) -> bool,
 ) -> (Vec<super::CardRange>, Vec<CompareRun>, u32) {
-    let mut copies: Vec<Arc<Shadow>> = Vec::new();
-    let mut places: std::collections::HashMap<*const Shadow, usize> = std::collections::HashMap::new();
+    let mut copies: Vec<Arc<Shadow>> = Vec::with_capacity(declared.len());
+    let mut places: super::ByCopy<usize> =
+        std::collections::HashMap::with_capacity_and_hasher(declared.len(), Default::default());
     let mut copy_of = |shadow: &Arc<Shadow>| {
-        *places.entry(Arc::as_ptr(shadow)).or_insert_with(|| {
+        *places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
             copies.push(shadow.clone());
             copies.len() - 1
         })

@@ -28,7 +28,7 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -111,6 +111,19 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
 ];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
+const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
+const VFG_QUALITY: &str = "VICTORY_VFG_QUALITY";
+const ABOUT_NO_VFG: [&str; 3] = [
+    "NVIDIA VFG FILES NOT FOUND YET.",
+    "RUN GET-NVIDIA-VFG.CMD OR VICTORY GET-VFG ONCE",
+    "(OFFICIAL NVIDIA-VFX RUNTIME, ABOUT 210 MB).",
+];
+/// Shown when FSR 3 is selected or active: FidelityFX generates one frame per rendered frame (2X max).
+const ABOUT_FSR_MAX: [&str; 3] = [
+    "FSR: 2X MAX. AMD FIDELITYFX GENERATES ONE FRAME PER",
+    "RENDERED FRAME (2X AT MOST). 3X-6X MULTI FRAME GEN",
+    "REQUIRES DLSS FRAME GEN (RTX 50 CARDS).",
+];
 /// The console, and the picture row of each: only the one of the console picked is shown.
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
@@ -152,8 +165,10 @@ const ITEMS: &[Item] = &[
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
-    // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
+    // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only),
+    // or optional NVIDIA VFG (shown only where GPU/driver supports NVIDIA RTX + CUDA 12).
+    Item { var: FG_TYPE, label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("vfg", "NVIDIA VFG")], live: false },
+    Item { var: VFG_QUALITY, label: "NVIDIA VFG QUALITY", values: &[("1", "MEDIUM"), ("0", "LOW (FASTEST)"), ("2", "HIGH (HEAVIEST)"), ("3", "HIGH / MEDIUM (3X+)"), ("4", "HIGH / LOW (3X+)"), ("5", "MEDIUM / LOW (3X+)")], live: true },
     // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
@@ -164,7 +179,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
-    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: &[("", "OFF"), ("1", "ON"), ("foxhound", "FOXHOUND")], live: false },
+    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: &[("", "OFF"), ("1", "ON"), ("foxhound", "FOXHOUND"), ("mapper", "MAPPER")], live: false },
     Item { var: "VICTORY_KBM_MODES", label: "ON FOOT / DRIVING CONTROLS", values: UNSET_ON, live: false },
     Item { var: "VICTORY_KBM_AUTO_MODE", label: "AUTO ON FOOT / IN VEHICLE", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
@@ -231,6 +246,17 @@ const ABOUT_KBM: [&str; 3] = [
     "SHIFT F2 EDITS THE CURRENT LAYOUT",
     "CTRL F1 OPENS SETTINGS   F12 RELEASES",
 ];
+/// Shown under MOUSE AND KEYBOARD when FOXHOUND is selected.
+const ABOUT_FOXHOUND: [&str; 3] = [
+    "F2 OPENS FOXHOUND CONTROLS (KEYS AND MOUSE SPEED).",
+    "TWO KEYS PER PAD BUTTON, RAW MOUSE LOOK AND CURVE.",
+    "SAVED LIVE TO CONTROLS.TXT. GAMEPAD WORKS BESIDE IT.",
+];
+const ABOUT_MAPPER: [&str; 3] = [
+    "F4 OR SHIFT+F2 MAPPER MENU  F11 CAPTURE  F12 PANIC",
+    "F5-F10 AND PAGEUP PROFILES  RCTRL RAW  RALT PRECISION",
+    "F1 SETTINGS AND F3 STATS KEEP THEIR NORMAL KEYS.",
+];
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
 const BINDS_TITLE: &str = "KEY BINDINGS                      ESC GOES BACK";
 const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
@@ -241,9 +267,25 @@ const ABOUT_BINDS: [&str; 3] = [
     "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
     "SAVED TO BINDINGS.INI AND USED AT ONCE.",
 ];
+/// FoxHound's F2 controls menu (ported from readmet3xt-lab/foxhound 95031b8, 80a880a).
+const FOX_TITLE_F2: &str = "FOXHOUND CONTROLS             F2 OR ESC CLOSES";
+const FOX_TITLE_F1: &str = "FOXHOUND CONTROLS                ESC GOES BACK";
+const FOX_HELP: &str = "UP/DOWN PICK  ENTER BINDS  LEFT/RIGHT MOUSE";
+const FOX_STATUS: &str = "SAVED AT ONCE TO CONTROLS.TXT   GAMEPAD ALSO WORKS";
+const FOX_CLOSE: &str = "CLOSE";
+const FOX_RESET: &str = "RESET TO DEFAULTS";
+const ABOUT_FOX_CONTROLS: [&str; 3] = [
+    "ENTER SETS A KEY OR MOUSE BUTTON. ESC CANCELS.",
+    "DELETE OR LEFT CLEARS A KEY. LEFT/RIGHT TUNES MOUSE.",
+    "CURVE 1 AND 1200 COUNTS/S = DEFAULT LINEAR RESPONSE.",
+];
 
 fn get(var: &str) -> String {
-    std::env::var(var).unwrap_or_default()
+    let value = std::env::var(var).unwrap_or_default();
+    if var == VFG_QUALITY {
+        return super::vfg::parse_quality(&value).unwrap_or(super::vfg::DEFAULT_QUALITY).to_string();
+    }
+    value
 }
 
 /// Where the menu saves: the file `VICTORY_MENU_FILE` names (`victory play` sets it); else,
@@ -599,10 +641,21 @@ fn fps_line() -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    Some(match crate::streamline::shown_per_frame() {
+    let mut line = match crate::streamline::shown_per_frame() {
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
-    })
+    };
+    if crate::mapper::enabled() {
+        let idx = crate::mapper::ACTIVE_PROFILE.load(Ordering::Relaxed) as usize;
+        let profile = crate::mapper::config::PROFILES
+            .get(idx)
+            .copied()
+            .unwrap_or("Base")
+            .to_ascii_uppercase();
+        let capture = if crate::mapper::CAPTURING.load(Ordering::Relaxed) { "ON" } else { "OFF" };
+        line.push_str(&format!("  PAD: {profile} {capture}"));
+    }
+    Some(line)
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -622,13 +675,92 @@ fn shown_value(item: &Item, value: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KbmMode {
+    /// VICTORY_MNK unset or "1" (and VICTORY_KBM_MODES != "1").
+    Other,
+    /// VICTORY_MNK=foxhound (and VICTORY_KBM_MODES != "1").
+    Foxhound,
+    /// VICTORY_KBM_MODES=1 (on-foot / driving mapper modes).
+    Modes,
+}
+
+fn kbm_mode() -> KbmMode {
+    if crate::foxhound::modes_enabled() {
+        KbmMode::Modes
+    } else if crate::foxhound::fox_controls_enabled() {
+        KbmMode::Foxhound
+    } else {
+        KbmMode::Other
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRoute {
+    Ignore,
+    Queue(u16),
+    ToggleCapture(bool),
+    SelectProfile(crate::foxhound::Profile),
+}
+
+/// Decides how a newly pressed watched key is handled for the active keyboard mode.
+fn route_key(mode: KbmMode, vk: u16, menu_open: bool, shift: bool, ctrl: bool, capturing: bool) -> KeyRoute {
+    match mode {
+        KbmMode::Modes => match vk {
+            0x7a | 0x7b => {
+                if !menu_open {
+                    KeyRoute::ToggleCapture(vk == 0x7a && !capturing)
+                } else {
+                    KeyRoute::Ignore
+                }
+            }
+            VK_F2 if shift => KeyRoute::Queue(VK_F2),
+            VK_F2 if !menu_open => KeyRoute::SelectProfile(crate::foxhound::Profile::Driving),
+            VK_F1 if !menu_open && !ctrl => KeyRoute::SelectProfile(crate::foxhound::Profile::OnFoot),
+            VK_F2 | VK_F4 | VK_DELETE => KeyRoute::Ignore,
+            _ => KeyRoute::Queue(vk),
+        },
+        KbmMode::Foxhound => match vk {
+            0x7a | 0x7b | VK_F4 => KeyRoute::Ignore,
+            VK_DELETE => {
+                if menu_open {
+                    KeyRoute::Queue(VK_DELETE)
+                } else {
+                    KeyRoute::Ignore
+                }
+            }
+            _ => KeyRoute::Queue(vk),
+        },
+        KbmMode::Other => match vk {
+            0x7a | 0x7b | VK_F2 | VK_F4 | VK_DELETE => KeyRoute::Ignore,
+            _ => KeyRoute::Queue(vk),
+        },
+    }
+}
+
+/// Routes a menu-watcher key press when `VICTORY_MNK=mapper` is active.
+///
+/// Keeps `F1` strictly on the game settings menu, leaves plain `F2` untouched
+/// (reserved for FoxHound when `VICTORY_MNK=foxhound`), leaves `F3` on the
+/// stats panel, ignores `Alt+F4`, and routes plain `F4` or `Shift+F2` to the
+/// mapper control menu (`VK_F4`).
+fn route_mapper_menu_key(vk: u16, shift: bool, ctrl: bool, alt: bool) -> Option<u16> {
+    match vk {
+        VK_F1 => Some(VK_F1),
+        VK_F4 if !shift && !ctrl && !alt => Some(VK_F4),
+        0x71 if shift && !ctrl && !alt => Some(VK_F4),
+        VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN | VK_ESCAPE => Some(vk),
+        _ => None,
+    }
+}
+
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
 fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 10] = [0x7a, 0x7b, 0x71, VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 12] = [0x7a, 0x7b, VK_F2, VK_F1, VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_DELETE];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
@@ -640,19 +772,24 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down && !was[i] {
-                        if vk == 0x7a || vk == 0x7b {
-                            if crate::foxhound::modes_enabled() && !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
-                                crate::foxhound::set_capture(vk == 0x7a && !crate::foxhound::capturing());
+                        if crate::mapper::enabled() {
+                            let shift = unsafe { GetAsyncKeyState(0x10) } < 0;
+                            let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
+                            let alt = unsafe { GetAsyncKeyState(0x12) } < 0;
+                            if let Some(routed) = route_mapper_menu_key(vk, shift, ctrl, alt) {
+                                keys().lock().unwrap_or_else(|e| e.into_inner()).push(routed);
                             }
-                        } else if crate::foxhound::modes_enabled() && vk == 0x71 && unsafe { GetAsyncKeyState(0x10) } < 0 {
-                            keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
-                        } else if crate::foxhound::modes_enabled() && !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
-                            && (vk == 0x71 || (vk == VK_F1 && unsafe { GetAsyncKeyState(0x11) } >= 0))
-                        {
-                            let profile = if vk == VK_F1 { crate::foxhound::Profile::OnFoot } else { crate::foxhound::Profile::Driving };
-                            profile.select();
-                        } else if vk != 0x71 {
-                            keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        } else {
+                            let mode = kbm_mode();
+                            let menu_open = crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+                            let shift = unsafe { GetAsyncKeyState(0x10) } < 0;
+                            let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
+                            match route_key(mode, vk, menu_open, shift, ctrl, crate::foxhound::capturing()) {
+                                KeyRoute::Ignore => {}
+                                KeyRoute::Queue(vk) => keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk),
+                                KeyRoute::ToggleCapture(on) => crate::foxhound::set_capture(on),
+                                KeyRoute::SelectProfile(profile) => profile.select(),
+                            }
                         }
                     }
                     was[i] = down;
@@ -764,6 +901,9 @@ pub(super) struct Menu {
     at: usize,
     note: String,
     changed: bool,
+    /// Whether this GPU and NVIDIA driver can run NVIDIA VFG (gates `"vfg"` in F1).
+    vfg_supported: bool,
+    vfg_shown: u32,
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
     painted: Option<String>,
     buffers: Option<Buffers>,
@@ -775,6 +915,10 @@ pub(super) struct Menu {
     picking: bool,
     /// The key bindings list, while it is shown.
     binds: Option<binds::Binds>,
+    /// True when the bindings list was opened directly via F2 (Esc/Close returns straight to the game).
+    binds_direct: bool,
+    /// The full mapper control menu (`VICTORY_MNK=mapper`), while it is shown.
+    mapper_menu: Option<crate::mapper::menu_ui::MapperMenu>,
 }
 
 impl Menu {
@@ -786,7 +930,21 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        let mut menu = Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, vfg_supported: super::vfg::supported(), vfg_shown: 1, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, binds_direct: false, mapper_menu: None };
+        if menu.fsr_capped()
+            && let Some(fg) = ITEMS.iter().position(|i| i.var == FRAMEGEN)
+            && matches!(menu.values[fg].as_str(), "3" | "4" | "5" | "6")
+        {
+            "2".clone_into(&mut menu.values[fg]);
+            "2".clone_into(&mut menu.started[fg]);
+        }
+        menu
+    }
+
+    /// Whether AMD FSR 3 is chosen or currently active on the swap chain (2X max).
+    fn fsr_capped(&self) -> bool {
+        let fg_type = self.value(FG_TYPE);
+        fg_type == "fsr" || (fg_type != "dlss" && fg_type != "vfg" && crate::streamline::framegen_kind() == Some("FSR 3"))
     }
 
     fn open() -> bool {
@@ -798,10 +956,16 @@ impl Menu {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
     }
 
-    /// Row `row` is left out: the picture row of the console not picked.
+    /// Row `row` is left out: the picture row of the console not picked, or VFG quality
+    /// when VFG is unsupported or not selected.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        ITEMS.get(row).is_some_and(|i| match i.var {
+            X_RES => series_s,
+            S_RES => !series_s,
+            VFG_QUALITY => !self.vfg_supported || self.value(FG_TYPE) != "vfg",
+            _ => false,
+        })
     }
 
     /// The rows shown, settings then actions.
@@ -820,6 +984,9 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
+        if let Some(m) = &self.mapper_menu {
+            return m.lines();
+        }
         if self.picking {
             return self.pick_lines();
         }
@@ -847,9 +1014,21 @@ impl Menu {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
-                let shown = shown_value(item, value);
+                let shown = if item.var == FRAMEGEN && self.fsr_capped() {
+                    if matches!(value.as_str(), "" | "0") {
+                        "OFF (FSR: 2X MAX)".to_owned()
+                    } else {
+                        "2X (FSR: 2X MAX)".to_owned()
+                    }
+                } else {
+                    shown_value(item, value)
+                };
                 let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                if item.var == FRAMEGEN && super::vfg::selected() {
+                    format!("{cursor} {:<27} < {shown} > {}X OUT", item.label, self.vfg_shown)
+                } else {
+                    format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                }
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
             };
@@ -865,6 +1044,14 @@ impl Menu {
             ABOUT_EXPORT
         } else if self.at == ITEMS.len() + IMPORT {
             ABOUT_IMPORT
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_MNK")
+            && self.values[self.at] == "foxhound"
+        {
+            ABOUT_FOXHOUND
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_MNK")
+            && self.values[self.at] == "mapper"
+        {
+            ABOUT_MAPPER
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_KBM_MODES") {
             ABOUT_KBM
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
@@ -876,10 +1063,20 @@ impl Menu {
             && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()
         {
             ABOUT_NO_DLSS
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FG_TYPE)
+            && self.vfg_supported
+            && self.values[self.at] == "vfg"
+            && super::vfg::runtime_dir().is_none()
+        {
+            ABOUT_NO_VFG
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
             ABOUT_FRAMEGEN_RESTART
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN || i.var == FG_TYPE)
+            && self.fsr_capped()
+        {
+            ABOUT_FSR_MAX
         } else {
             [""; 3]
         };
@@ -889,10 +1086,19 @@ impl Menu {
         out
     }
 
-    /// The list KEY BINDINGS opens, in the box's lines.
+    /// The list KEY BINDINGS (or F2 in FoxHound mode) opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-        let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
-        if crate::foxhound::modes_enabled() {
+        let pure_fox = b.is_pure_fox();
+        let mut out = if pure_fox {
+            vec![
+                if self.binds_direct { FOX_TITLE_F2 } else { FOX_TITLE_F1 }.to_owned(),
+                FOX_HELP.to_owned(),
+                FOX_STATUS.to_owned(),
+            ]
+        } else {
+            vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()]
+        };
+        if !pure_fox && crate::foxhound::modes_enabled() {
             out[0] = match b.profile.unwrap_or_default() {
                 crate::foxhound::Profile::OnFoot => "ON FOOT KEY BINDINGS",
                 crate::foxhound::Profile::Driving => "DRIVING KEY BINDINGS",
@@ -902,10 +1108,13 @@ impl Menu {
         let first =
             b.at.saturating_sub(ROWS / 2)
                 .min(total.saturating_sub(ROWS));
+        let back_label = if pure_fox && self.binds_direct { FOX_CLOSE } else { BINDS_BACK };
         for row in first..(first + ROWS).min(total) {
             let cursor = if row == b.at { '>' } else { ' ' };
             let line = if let Some((label, value)) = b.fox_row(row) {
                 format!("{cursor} {label:<27} {value}")
+            } else if b.fox.is_some() {
+                format!("{cursor} {back_label}")
             } else {
                 match binds::ROWS.get(row) {
                     Some((name, label)) => {
@@ -924,7 +1133,9 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        if b.fox.is_some() {
+        if pure_fox {
+            out.extend(ABOUT_FOX_CONTROLS.iter().map(|l| (*l).to_owned()));
+        } else if b.fox.is_some() {
             out.extend(
                 [
                     "LEFT/RIGHT CHANGE MOUSE SETTINGS",
@@ -937,7 +1148,11 @@ impl Menu {
             out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
         }
         out.push(if self.note.is_empty() {
-            "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned()
+            if pure_fox {
+                "SAVED AT ONCE (CONTROLS.TXT)".to_owned()
+            } else {
+                "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned()
+            }
         } else {
             self.note.clone()
         });
@@ -988,14 +1203,24 @@ impl Menu {
     /// Changes item `i` by `step` (+1 / -1) through its values.
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
-        let n = item.values.len() as isize;
-        let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
-        let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
-        // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
-        if item.var == DLSS && item.values[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
-            next = (next + step.signum()).rem_euclid(n);
+        if item.var == FRAMEGEN && self.fsr_capped() {
+            // FSR 3 frame generation is 2X max: cycle only between OFF and 2X.
+            let next_val = if matches!(self.values[i].as_str(), "" | "0") { "2" } else { "0" };
+            next_val.clone_into(&mut self.values[i]);
+        } else {
+            let n = item.values.len() as isize;
+            let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
+            let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+            // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
+            if item.var == DLSS && item.values[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
+                next = (next + step.signum()).rem_euclid(n);
+            }
+            // NVIDIA VFG is offered only where the GPU and NVIDIA driver support it.
+            if item.var == FG_TYPE && item.values[next as usize].0 == "vfg" && !self.vfg_supported {
+                next = (next + step.signum()).rem_euclid(n);
+            }
+            self.values[i] = item.values[next as usize].0.to_owned();
         }
-        self.values[i] = item.values[next as usize].0.to_owned();
         if live(item) {
             self.apply_live(i);
         }
@@ -1004,6 +1229,24 @@ impl Menu {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
         self.match_series_s(item.var);
+        self.match_fsr_cap(item.var);
+    }
+
+    /// When FSR 3 is chosen, clamp any 3X-6X frame generation choice to 2X honestly.
+    fn match_fsr_cap(&mut self, changed: &str) {
+        if changed != FG_TYPE || !self.fsr_capped() {
+            return;
+        }
+        let Some(fg) = ITEMS.iter().position(|i| i.var == FRAMEGEN) else {
+            return;
+        };
+        if matches!(self.values[fg].as_str(), "3" | "4" | "5" | "6") {
+            "2".clone_into(&mut self.values[fg]);
+            if live(&ITEMS[fg]) {
+                self.apply_live(fg);
+            }
+            "FSR: 2X MAX (FRAME GENERATION CAPPED AT 2X)".clone_into(&mut self.note);
+        }
     }
 
     /// On Series S the scene's size and DLSS's mode are one choice: a change of either
@@ -1049,6 +1292,7 @@ impl Menu {
         match var {
             // Off (0) or the frames shown for each one rendered, from the next present on.
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
+            VFG_QUALITY => super::vfg::set_quality(value),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             _ => {}
@@ -1261,156 +1505,311 @@ impl Menu {
         }
     }
 
-    /// A frame was presented: the keys pressed since the last one.
-    pub(super) fn frame(&mut self) {
-        self.warmup();
-        let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
-        if pressed.is_empty() {
-            self.hear_binding();
-            return;
-        }
-        for vk in pressed {
-            let open = Self::open();
-            if vk == 0x71 && crate::foxhound::modes_enabled() {
-                crate::foxhound::rearm();
-                crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
-                self.picking = false;
-                self.binds = binds::Binds::open();
-                self.note = if self.binds.is_none() { "COULD NOT READ MAPPER SETTINGS".into() } else { String::new() };
-                self.changed = true;
-                continue;
-            }
-            // Esc in the key bindings: a wait for a key ends, else back to the settings.
-            if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
-                if b.fox.is_some() && b.waiting.take().is_some() {
-                    self.note = b.fox_edit(Some(VK_ESCAPE as u8), 0);
-                    self.changed = true;
-                    continue;
-                }
-                if b.waiting.take().is_none() {
-                    self.binds = None;
-                }
-                self.note.clear();
-                self.changed = true;
-                continue;
-            }
-            // Esc in the list of saves goes back to the settings.
-            if open && self.picking && vk == VK_ESCAPE {
-                self.picking = false;
-                self.note.clear();
-                self.changed = true;
-                continue;
-            }
-            if vk == VK_F1 || (open && vk == VK_ESCAPE) {
-                if crate::foxhound::modes_enabled() { crate::foxhound::rearm(); }
-                crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
-                self.note.clear();
+    /// Handles one queued key press (`open` tracks `SETTINGS_MENU_OPEN`).
+    fn handle_key(
+        &mut self,
+        mode: KbmMode,
+        vk: u16,
+        open: &mut bool,
+        open_binds: impl FnOnce() -> Option<binds::Binds>,
+    ) {
+        if vk == VK_F4 && crate::mapper::enabled() {
+            if self.mapper_menu.is_some() {
+                self.mapper_menu = None;
+                *open = false;
+            } else {
                 self.picking = false;
                 self.binds = None;
-                if !open {
-                    self.read_imports();
+                self.binds_direct = false;
+                match crate::mapper::menu_ui::MapperMenu::open() {
+                    Ok(m) => {
+                        self.mapper_menu = Some(m);
+                        *open = true;
+                    }
+                    Err(err) => {
+                        self.note = crate::mapper::menu_ui::sanitize(&err);
+                        *open = true;
+                    }
                 }
-                self.changed = true;
-                continue;
             }
-            if !open {
-                continue;
-            }
-            // Only an Enter right after the first one starts a preload or an import.
-            let confirmed = self.note == CONFIRM_PRELOAD || self.note == CONFIRM_IMPORT;
-            if confirmed {
+            self.changed = true;
+            return;
+        }
+        if *open && self.mapper_menu.is_some() {
+            if vk == VK_F1 {
+                // F1 switches cleanly from mapper controls to game settings.
+                self.mapper_menu = None;
                 self.note.clear();
-            }
-            if self.picking {
-                let (n, back) = (self.imports.len() + 1, self.import_at >= self.imports.len());
-                match vk {
-                    VK_UP => self.import_at = (self.import_at + n - 1) % n,
-                    VK_DOWN => self.import_at = (self.import_at + 1) % n,
-                    VK_RETURN if back => self.picking = false,
-                    VK_RETURN if !confirmed => self.note = CONFIRM_IMPORT.to_owned(),
-                    VK_RETURN => self.import_save(),
-                    _ => {}
-                }
                 self.changed = true;
-                continue;
+                return;
             }
-            if let Some(b) = self.binds.as_mut() {
-                let n = b.rows() + 1;
-                let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
-                if b.waiting.is_none() {
-                    match vk {
-                        VK_UP => b.at = (b.at + n - 1) % n,
-                        VK_DOWN => b.at = (b.at + 1) % n,
-                        VK_RETURN if b.at + 1 == n => self.binds = None,
-                        VK_LEFT | VK_RIGHT | VK_RETURN if b.fox.is_some() && b.at + 1 < n => {
-                            if b.at < binds::FOX_KEYS && vk == VK_RETURN {
-                                b.listen();
-                                self.note = "PRESS A KEY OR MOUSE BUTTON".into();
-                            } else if b.at >= binds::FOX_KEYS {
-                                self.note = b.fox_edit(None, if vk == VK_LEFT { -1 } else { 1 });
-                            } else if vk == VK_LEFT {
-                                self.note = b.fox_edit(Some(0),0);
-                            }
-                        }
-                        VK_LEFT | VK_RIGHT if sensitivity => {
-                            self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => format!("MOUSE SENSITIVITY: {v}"),
-                                None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
-                            };
-                        }
-                        VK_RETURN if !sensitivity => {
-                            let label = binds::ROWS[b.at].1;
-                            b.listen();
-                            self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
-                        }
-                        _ => {}
-                    }
+            if let Some(m) = self.mapper_menu.as_mut()
+                && m.on_key(vk) == crate::mapper::menu_ui::MenuAction::Close
+            {
+                self.mapper_menu = None;
+                *open = false;
+            }
+            self.changed = true;
+            return;
+        }
+        if vk == VK_F2 && mode == KbmMode::Modes {
+            crate::foxhound::rearm();
+            *open = true;
+            self.picking = false;
+            self.binds = open_binds();
+            self.binds_direct = false;
+            self.note = if self.binds.is_none() { "COULD NOT READ MAPPER SETTINGS".into() } else { String::new() };
+            self.changed = true;
+            return;
+        }
+        if vk == VK_F2 && mode == KbmMode::Foxhound {
+            if *open && let Some(b) = self.binds.as_ref() {
+                if b.waiting.is_some() {
+                    self.note = "F1 AND F2 OPEN THE MENUS".into();
+                    self.changed = true;
+                    return;
                 }
+                *open = false;
+                self.binds = None;
+                self.binds_direct = false;
+                self.picking = false;
+                self.note.clear();
                 self.changed = true;
-                continue;
+                return;
             }
+            let was_open = *open;
+            self.picking = false;
+            self.binds = open_binds();
+            *open = true;
+            if self.binds.is_some() {
+                self.binds_direct = !was_open;
+                self.note.clear();
+            } else {
+                self.binds_direct = false;
+                self.note = "COULD NOT READ CONTROLS FILE".into();
+            }
+            self.changed = true;
+            return;
+        }
+        if *open && vk == VK_DELETE && mode == KbmMode::Foxhound && let Some(b) = self.binds.as_mut() && b.is_pure_fox() {
+            if b.waiting.take().is_some() || matches!(b.fox_row_kind(b.at), Some(binds::FoxRow::Key(_))) {
+                self.note = b.fox_edit(Some(0), 0);
+                self.changed = true;
+                return;
+            }
+        }
+        // Esc in the key bindings: a wait for a key ends, else back to the settings (or closes if opened directly by F2).
+        if *open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
+            if b.is_pure_fox() {
+                if b.waiting.take().is_some() {
+                    self.note = "CANCELLED".into();
+                    self.changed = true;
+                    return;
+                }
+                if self.binds_direct {
+                    *open = false;
+                    self.binds_direct = false;
+                }
+                self.binds = None;
+                self.note.clear();
+                self.changed = true;
+                return;
+            }
+            if b.fox.is_some() && b.waiting.take().is_some() {
+                self.note = b.fox_edit(Some(VK_ESCAPE as u8), 0);
+                self.changed = true;
+                return;
+            }
+            if b.waiting.take().is_none() {
+                self.binds = None;
+            }
+            self.note.clear();
+            self.changed = true;
+            return;
+        }
+        // Esc in the list of saves goes back to the settings.
+        if *open && self.picking && vk == VK_ESCAPE {
+            self.picking = false;
+            self.note.clear();
+            self.changed = true;
+            return;
+        }
+        if vk == VK_F1 || (*open && vk == VK_ESCAPE) {
+            if mode == KbmMode::Modes { crate::foxhound::rearm(); }
+            let was_open = *open;
+            *open = !was_open && vk == VK_F1;
+            self.note.clear();
+            self.picking = false;
+            self.binds = None;
+            self.binds_direct = false;
+            if !was_open {
+                self.read_imports();
+            }
+            self.changed = true;
+            return;
+        }
+        if !*open {
+            return;
+        }
+        // Only an Enter right after the first one starts a preload or an import.
+        let confirmed = self.note == CONFIRM_PRELOAD || self.note == CONFIRM_IMPORT;
+        if confirmed {
+            self.note.clear();
+        }
+        if self.picking {
+            let (n, back) = (self.imports.len() + 1, self.import_at >= self.imports.len());
             match vk {
-                VK_UP => self.at = self.step(-1),
-                VK_DOWN => self.at = self.step(1),
-                VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
-                VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
-                VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == BINDS) => match binds::Binds::open() {
-                    Some(b) => {
-                        self.binds = Some(b);
-                        self.note.clear();
-                    }
-                    None => BINDS_OFF.clone_into(&mut self.note),
-                },
-                VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
-                VK_RETURN => match self.at - ITEMS.len() {
-                    0 => {
-                        if self.save() {
-                            self.restart(false, Asked::Press);
-                        }
-                    }
-                    1 => {
-                        self.save();
-                    }
-                    PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
-                    PRELOAD => {
-                        if self.save() {
-                            self.restart(true, Asked::Press);
-                        }
-                    }
-                    3 => self.reset(),
-                    EXPORT => self.export_save(),
-                    IMPORT => {
-                        self.read_imports();
-                        self.import_at = 0;
-                        self.picking = true;
-                    }
-                    _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
-                },
+                VK_UP => self.import_at = (self.import_at + n - 1) % n,
+                VK_DOWN => self.import_at = (self.import_at + 1) % n,
+                VK_RETURN if back => self.picking = false,
+                VK_RETURN if !confirmed => self.note = CONFIRM_IMPORT.to_owned(),
+                VK_RETURN => self.import_save(),
                 _ => {}
             }
             self.changed = true;
+            return;
         }
-        self.hear_binding();
+        if let Some(b) = self.binds.as_mut() {
+            let n = b.rows() + 1;
+            let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
+            if b.waiting.is_none() {
+                match vk {
+                    VK_UP => b.at = (b.at + n - 1) % n,
+                    VK_DOWN => b.at = (b.at + 1) % n,
+                    VK_RETURN if b.at + 1 == n => {
+                        if self.binds_direct {
+                            *open = false;
+                            self.binds_direct = false;
+                        }
+                        self.binds = None;
+                        self.note.clear();
+                    }
+                    VK_LEFT | VK_RIGHT | VK_RETURN if b.fox.is_some() && b.at + 1 < n => {
+                        match b.fox_row_kind(b.at) {
+                            Some(binds::FoxRow::Key(_)) if vk == VK_RETURN => {
+                                b.listen();
+                                self.note = if b.is_pure_fox() {
+                                    "PRESS A KEY OR MOUSE BUTTON (ESC CANCELS)".into()
+                                } else {
+                                    "PRESS A KEY OR MOUSE BUTTON".into()
+                                };
+                            }
+                            Some(binds::FoxRow::Key(_)) if vk == VK_LEFT => {
+                                self.note = b.fox_edit(Some(0), 0);
+                            }
+                            Some(binds::FoxRow::Option(_) | binds::FoxRow::ProfileOption(_)) => {
+                                self.note = b.fox_edit(None, if vk == VK_LEFT { -1 } else { 1 });
+                            }
+                            Some(binds::FoxRow::Reset) if vk == VK_RETURN => {
+                                self.note = b.fox_reset();
+                            }
+                            _ => {}
+                        }
+                    }
+                    VK_LEFT | VK_RIGHT if sensitivity => {
+                        self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
+                            Some(v) => format!("MOUSE SENSITIVITY: {v}"),
+                            None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                        };
+                    }
+                    VK_RETURN if !sensitivity => {
+                        let label = binds::ROWS[b.at].1;
+                        b.listen();
+                        self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                    }
+                    _ => {}
+                }
+            }
+            self.changed = true;
+            return;
+        }
+        match vk {
+            VK_UP => self.at = self.step(-1),
+            VK_DOWN => self.at = self.step(1),
+            VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
+            VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
+            VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == BINDS) => {
+                if crate::mapper::enabled() {
+                    match crate::mapper::menu_ui::MapperMenu::open() {
+                        Ok(m) => {
+                            self.mapper_menu = Some(m);
+                            self.note.clear();
+                        }
+                        Err(err) => self.note = crate::mapper::menu_ui::sanitize(&err),
+                    }
+                } else {
+                    match open_binds() {
+                        Some(b) => {
+                            self.binds = Some(b);
+                            self.binds_direct = false;
+                            self.note.clear();
+                        }
+                        None => BINDS_OFF.clone_into(&mut self.note),
+                    }
+                }
+            }
+            VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
+            VK_RETURN => match self.at - ITEMS.len() {
+                0 => {
+                    if self.save() {
+                        self.restart(false, Asked::Press);
+                    }
+                }
+                1 => {
+                    self.save();
+                }
+                PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
+                PRELOAD => {
+                    if self.save() {
+                        self.restart(true, Asked::Press);
+                    }
+                }
+                3 => self.reset(),
+                EXPORT => self.export_save(),
+                IMPORT => {
+                    self.read_imports();
+                    self.import_at = 0;
+                    self.picking = true;
+                }
+                _ => *open = false,
+            },
+            _ => {}
+        }
+        self.changed = true;
+    }
+
+    /// A frame was presented: the keys pressed since the last one.
+    pub(super) fn frame(&mut self) {
+        let shown = super::vfg::shown();
+        if self.vfg_shown != shown {
+            self.vfg_shown = shown;
+            self.changed = true;
+        }
+        self.warmup();
+        let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
+        if pressed.is_empty() {
+            if let Some(m) = self.mapper_menu.as_mut() {
+                if m.tick() {
+                    self.changed = true;
+                }
+            } else {
+                self.hear_binding();
+            }
+            return;
+        }
+        let mode = kbm_mode();
+        for vk in pressed {
+            let mut open = Self::open();
+            self.handle_key(mode, vk, &mut open, binds::Binds::open);
+            crate::SETTINGS_MENU_OPEN.store(open, Ordering::Relaxed);
+        }
+        if let Some(m) = self.mapper_menu.as_mut() {
+            if m.tick() {
+                self.changed = true;
+            }
+        } else {
+            self.hear_binding();
+        }
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
@@ -1516,8 +1915,32 @@ mod binds {
     ];
 
     use crate::foxhound::{self, Controls, FUNCTIONS};
-    pub(super) const FOX_KEYS: usize = FUNCTIONS.len()*2;
-    const OPTIONS: [&str;6] = ["MOUSE LOOK","SENSITIVITY","INVERT Y","DEADZONE","RESPONSE CURVE","FULL SPEED POINT"];
+    pub(super) const FOX_KEYS: usize = FUNCTIONS.len() * 2;
+    const OPTIONS: [&str; 6] = [
+        "MOUSE LOOK",
+        "SENSITIVITY",
+        "INVERT Y",
+        "DEADZONE",
+        "RESPONSE CURVE",
+        "FULL SPEED POINT",
+    ];
+    const FOX_OPTIONS: [&str; 6] = [
+        "MOUSE LOOK",
+        "MOUSE SENSITIVITY",
+        "INVERT VERTICAL",
+        "MOUSE DEADZONE",
+        "RESPONSE CURVE",
+        "FULL SPEED (COUNTS/S)",
+    ];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FoxRow {
+        Option(usize),
+        Key(usize),
+        Reset,
+        ProfileOption(usize),
+    }
+
     pub(super) struct Binds {
         pub(super) fox: Option<Controls>,
         pub(super) profile: Option<foxhound::Profile>,
@@ -1538,6 +1961,34 @@ mod binds {
                 return Some(b);
             }
             Self::read(PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?))
+        }
+
+        /// True for FoxHound's own controls (`VICTORY_MNK=foxhound` without `VICTORY_KBM_MODES=1`).
+        pub(super) fn is_pure_fox(&self) -> bool {
+            self.fox.is_some() && self.profile.is_none()
+        }
+
+        pub(super) fn fox_row_kind(&self, row: usize) -> Option<FoxRow> {
+            self.fox.as_ref()?;
+            if self.profile.is_some() {
+                if row < FOX_KEYS {
+                    Some(FoxRow::Key(row))
+                } else if row < FOX_KEYS + OPTIONS.len() {
+                    Some(FoxRow::Option(row - FOX_KEYS))
+                } else if row < FOX_KEYS + OPTIONS.len() + foxhound::options::COUNT {
+                    Some(FoxRow::ProfileOption(row - FOX_KEYS - OPTIONS.len()))
+                } else {
+                    None
+                }
+            } else if row < FOX_OPTIONS.len() {
+                Some(FoxRow::Option(row))
+            } else if row < FOX_OPTIONS.len() + FOX_KEYS {
+                Some(FoxRow::Key(row - FOX_OPTIONS.len()))
+            } else if row == FOX_OPTIONS.len() + FOX_KEYS {
+                Some(FoxRow::Reset)
+            } else {
+                None
+            }
         }
 
         /// `file` as KEY BINDINGS shows it. A leading byte-order mark (a file saved by Windows
@@ -1577,7 +2028,9 @@ mod binds {
         }
 
         pub(super) fn rows(&self) -> usize {
-            if self.fox.is_some() {
+            if self.is_pure_fox() {
+                FOX_OPTIONS.len() + FOX_KEYS + 1
+            } else if self.fox.is_some() {
                 FOX_KEYS + OPTIONS.len() + self.profile.map_or(0, |_| foxhound::options::COUNT)
             } else {
                 ROWS.len()
@@ -1586,6 +2039,35 @@ mod binds {
 
         pub(super) fn fox_row(&self, row: usize) -> Option<(String, String)> {
             let c = self.fox.as_ref()?;
+            let toggle = |v| if v { "ON".to_owned() } else { "OFF".to_owned() };
+            if self.is_pure_fox() {
+                return match self.fox_row_kind(row)? {
+                    FoxRow::Option(index) => {
+                        let value = match index {
+                            0 => format!("< {} >", toggle(c.mouse)),
+                            1 => format!("< {:.2} >", c.sensitivity),
+                            2 => format!("< {} >", toggle(c.invert_y)),
+                            3 => format!("< {:.2} >", c.deadzone),
+                            4 => format!("< {:.2} >", c.curve),
+                            5 => format!("< {:.0} >", c.full_at),
+                            _ => return None,
+                        };
+                        Some((FOX_OPTIONS[index].into(), value))
+                    }
+                    FoxRow::Key(slot) => {
+                        let key = c.keys[slot / 2][slot % 2];
+                        let label = format!("{} {}", foxhound::FUNCTION_LABELS[slot / 2], slot % 2 + 1);
+                        let value = if self.waiting.is_some() && self.at == row {
+                            "PRESS A KEY...".into()
+                        } else {
+                            foxhound::key_name(key)
+                        };
+                        Some((label, value))
+                    }
+                    FoxRow::Reset => Some((super::FOX_RESET.into(), "ENTER RESETS".into())),
+                    FoxRow::ProfileOption(_) => None,
+                };
+            }
             if row < FOX_KEYS {
                 let key = c.keys[row / 2][row % 2];
                 let label = FUNCTIONS[row / 2].0.replace('_', " ").to_ascii_uppercase();
@@ -1602,7 +2084,6 @@ mod binds {
             if let Some(profile) = self.profile && index >= OPTIONS.len() {
                 return foxhound::options::row(profile, &self.text, index - OPTIONS.len());
             }
-            let toggle = |v| if v { "ON".to_owned() } else { "OFF".to_owned() };
             let value = match index {
                 0 => toggle(c.mouse),
                 1 => format!("{:.2}", c.sensitivity),
@@ -1615,66 +2096,108 @@ mod binds {
             Some((OPTIONS[index].into(), value))
         }
 
+        fn write_file(&self, updated: &str) -> bool {
+            let temp = self.file.with_extension(format!("{}.tmp", std::process::id()));
+            std::fs::write(&temp, updated)
+                .and_then(|_| std::fs::rename(&temp, &self.file))
+                .or_else(|_| {
+                    let _ = std::fs::remove_file(&temp);
+                    std::fs::write(&self.file, updated)
+                })
+                .is_ok()
+        }
+
+        pub(super) fn fox_reset(&mut self) -> String {
+            let c = Controls::default();
+            let updated = c.text();
+            if !self.write_file(&updated) {
+                return "COULD NOT SAVE CONTROLS FILE".into();
+            }
+            self.text = updated;
+            self.fox = Some(c);
+            crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
+            "RESET TO FOXHOUND DEFAULTS. SAVED".into()
+        }
+
         pub(super) fn fox_edit(&mut self, key: Option<u8>, step: i32) -> String {
             let Ok(text) = std::fs::read_to_string(&self.file) else {
                 return "COULD NOT READ CONTROLS FILE".into();
             };
             let profile = self.profile;
+            let kind = self.fox_row_kind(self.at);
             let mut c = if let Some(profile) = profile {
                 let Ok(c) = profile.parse(&text) else { return "INVALID PROFILE FILE".into(); };
                 c
             } else { Controls::parse(&text) };
+            let mut note = "SAVED. ON NOW".to_owned();
             if let Some(key) = key {
-                c.keys[self.at / 2][self.at % 2] = key;
+                let Some(FoxRow::Key(slot)) = kind else { return String::new(); };
+                c.keys[slot / 2][slot % 2] = key;
+                if profile.is_none() {
+                    if key == 0 {
+                        note = "CLEARED. SAVED".into();
+                    } else {
+                        let dups = c.duplicate_labels(slot, key);
+                        if !dups.is_empty() {
+                            note = format!("{} ALSO: {}", foxhound::key_name(key), dups.join(", "))
+                                .chars()
+                                .take(super::COLUMNS as usize)
+                                .collect();
+                        }
+                    }
+                }
             } else {
                 let adjust = |v: f32, by: f32, min: f32, max: f32| {
                     (((v + step as f32 * by) * 100.).round() / 100.).clamp(min, max)
                 };
-                match self.at - FOX_KEYS {
-                    0 => c.mouse = !c.mouse,
-                    1 => c.sensitivity = adjust(c.sensitivity, 0.05, 0.05, 20.),
-                    2 => c.invert_y = !c.invert_y,
-                    3 => c.deadzone = adjust(c.deadzone, 0.01, 0., 0.9),
-                    4 => c.curve = adjust(c.curve, 0.1, 0.3, 3.),
-                    5 => c.full_at = adjust(c.full_at, 100., 200., 20000.),
-                    _ if profile.is_some() => {},
+                match kind {
+                    Some(FoxRow::Option(0)) => c.mouse = !c.mouse,
+                    Some(FoxRow::Option(1)) => c.sensitivity = adjust(c.sensitivity, 0.05, 0.05, 20.),
+                    Some(FoxRow::Option(2)) => c.invert_y = !c.invert_y,
+                    Some(FoxRow::Option(3)) => c.deadzone = adjust(c.deadzone, 0.01, 0., 0.9),
+                    Some(FoxRow::Option(4)) => c.curve = adjust(c.curve, 0.1, 0.3, 3.),
+                    Some(FoxRow::Option(5)) => c.full_at = adjust(c.full_at, 100., 200., 20000.),
+                    Some(FoxRow::ProfileOption(_)) if profile.is_some() => {}
                     _ => return String::new(),
                 }
             }
-            let temp = self
-                .file
-                .with_extension(format!("{}.tmp", std::process::id()));
             let updated = if let Some(profile) = profile {
                 let updated = if self.at >= FOX_KEYS + OPTIONS.len() {
-                    foxhound::options::adjust(profile,&text,self.at-FOX_KEYS-OPTIONS.len(),step)
-                } else { foxhound::profiles::edit(profile,&text,self.at,&c) };
+                    foxhound::options::adjust(profile, &text, self.at - FOX_KEYS - OPTIONS.len(), step)
+                } else { foxhound::profiles::edit(profile, &text, self.at, &c) };
                 let Ok(updated) = updated else { return "INVALID BINDING".into(); };
                 if std::fs::write(self.file.with_extension("ini.bak"), &text).is_err() { return "COULD NOT BACK UP BINDINGS".into(); }
                 let Ok(saved) = profile.parse(&updated) else { return "INVALID BINDING".into(); };
                 c = saved;
                 updated
             } else { c.text() };
-            if std::fs::write(&temp, &updated)
-                .and_then(|_| std::fs::rename(&temp, &self.file))
-                .is_err()
-            {
+            if !self.write_file(&updated) {
                 return "COULD NOT SAVE CONTROLS FILE".into();
             }
             self.text = updated;
             self.fox = Some(c);
             crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
-            "SAVED. ON NOW".into()
+            note
         }
 
         pub(super) fn listen(&mut self) {
             self.waiting = Some(held());
         }
 
-        /// While waiting: a key or mouse button pressed since (not Esc, which cancels, nor F1).
+        /// While waiting: a key or mouse button pressed since (not Esc, which cancels, nor F1;
+        /// in FoxHound mode F2 and Delete are also handled by the menu itself).
         pub(super) fn heard(&mut self) -> Option<u8> {
+            let pure_fox = self.is_pure_fox();
             let was = self.waiting.as_mut()?;
             let now = held();
-            let key = (1..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70)).map(|vk| vk as u8);
+            let key = (1..255)
+                .find(|&vk| {
+                    now[vk]
+                        && !was[vk]
+                        && !matches!(vk, 0x1B | 0x70)
+                        && (!pure_fox || !matches!(vk, 0x71 | 0x2E))
+                })
+                .map(|vk| vk as u8);
             *was = now;
             if key.is_some() {
                 self.waiting = None;
@@ -1750,16 +2273,24 @@ mod binds {
         std::fs::write(&path, "a 20 0D\ncurve 2\n").unwrap();
         let mut b = Binds::read(path.clone()).unwrap();
         b.fox = Some(Controls::parse(&b.text));
-        b.at = 5; // A, second slot
-        assert_eq!(b.fox_edit(Some(1), 0), "SAVED. ON NOW");
+        // Pure FoxHound mode places the 6 mouse options first, then 48 key slots.
+        b.at = FOX_OPTIONS.len() + 5; // A, second slot
+        // Mouse left (0x01) is also RT slot 2 by default -> duplicate warning shown.
+        assert_eq!(b.fox_edit(Some(1), 0), "MOUSE LEFT ALSO: RIGHT TRIGGER (RT)");
         let updated = Controls::parse(&std::fs::read_to_string(&path).unwrap());
         assert_eq!(updated.keys[2], [32, 1]);
         assert_eq!(updated.curve, 2.0);
+        // Non-duplicate key shows SAVED. ON NOW.
+        assert_eq!(b.fox_edit(Some(b'P'), 0), "SAVED. ON NOW");
+        assert_eq!(Controls::parse(&std::fs::read_to_string(&path).unwrap()).keys[2], [32, b'P']);
         std::fs::write(&path, "a 20 01\ncurve 2.5").unwrap();
-        b.at = FOX_KEYS + 4;
+        b.at = 4; // RESPONSE CURVE
         b.fox_edit(None, 1);
-        assert_eq!(b.fox_row(b.at).unwrap().1, "2.60");
-        assert_eq!(Controls::parse(&std::fs::read_to_string(path).unwrap()).curve, 2.6);
+        assert_eq!(b.fox_row(b.at).unwrap().1, "< 2.60 >");
+        assert_eq!(Controls::parse(&std::fs::read_to_string(&path).unwrap()).curve, 2.6);
+        // Reset restores defaults and writes immediately.
+        assert_eq!(b.fox_reset(), "RESET TO FOXHOUND DEFAULTS. SAVED");
+        assert_eq!(Controls::parse(&std::fs::read_to_string(&path).unwrap()), Controls::default());
     }
 
     #[cfg(test)]
@@ -1794,7 +2325,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, vfg_supported: false, vfg_shown: 1, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, binds_direct: false, mapper_menu: None };
         menu.started = menu.values.clone();
         // A file saved by hand with a byte-order mark: its first line is kept over the save.
         std::fs::create_dir_all(&home).unwrap();
@@ -1815,7 +2346,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, vfg_supported: false, vfg_shown: 1, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, binds_direct: false, mapper_menu: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1830,7 +2361,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, vfg_supported: false, vfg_shown: 1, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, binds_direct: false, mapper_menu: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -1903,8 +2434,53 @@ mod tests {
     }
 
     #[test]
+    fn fsr_caps_frame_generation_at_2x_and_shows_2x_max() {
+        for line in ABOUT_FSR_MAX {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
+            assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+        }
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, vfg_supported: false, vfg_shown: 1, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, binds_direct: false, mapper_menu: None };
+        menu.started = menu.values.clone();
+        let fg = ITEMS.iter().position(|i| i.var == FRAMEGEN).expect("in the menu");
+        let fg_type = ITEMS.iter().position(|i| i.var == FG_TYPE).expect("in the menu");
+        // Pick 4X under auto/dlss, then switch FRAME GEN TYPE to fsr: capped at 2X honestly.
+        "4".clone_into(&mut menu.values[fg]);
+        "dlss".clone_into(&mut menu.values[fg_type]);
+        menu.change(fg_type, 1);
+        assert_eq!(menu.values[fg_type], "fsr");
+        assert_eq!(menu.values[fg], "2");
+        assert_eq!(menu.note, "FSR: 2X MAX (FRAME GENERATION CAPPED AT 2X)");
+        assert!(menu.note.len() <= COLUMNS as usize && menu.note.bytes().all(|c| glyph(c) != glyph(b'#')));
+        // Highlighting FG_TYPE shows ABOUT_FSR_MAX and the FRAME GENERATION row shows FSR: 2X MAX.
+        menu.at = fg_type;
+        let lines = menu.lines();
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FSR_MAX);
+        assert!(lines.iter().any(|l| l.contains("< 2X (FSR: 2X MAX) >")), "{lines:?}");
+        for line in &lines {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
+            assert!(line.bytes().all(|c| glyph(c.to_ascii_uppercase()) != glyph(b'#')), "{line}");
+        }
+        // Cycling FRAME GENERATION under FSR only toggles OFF <-> 2X (never 3X-6X).
+        menu.at = fg;
+        menu.change(fg, 1);
+        assert_eq!(menu.values[fg], "0");
+        let lines = menu.lines();
+        assert!(lines.iter().any(|l| l.contains("< OFF (FSR: 2X MAX) >")), "{lines:?}");
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FSR_MAX);
+        menu.change(fg, 1);
+        assert_eq!(menu.values[fg], "2");
+        menu.change(fg, -1);
+        assert_eq!(menu.values[fg], "0");
+        // Switching back to dlss unlocks 3X-6X again.
+        "dlss".clone_into(&mut menu.values[fg_type]);
+        menu.values[fg] = "2".to_owned();
+        menu.change(fg, 1);
+        assert_eq!(menu.values[fg], "3");
+    }
+
+    #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, vfg_supported: false, vfg_shown: 1, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, binds_direct: false, mapper_menu: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -1975,7 +2551,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, vfg_supported: false, vfg_shown: 1, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), binds_direct: false, mapper_menu: None };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -1997,7 +2573,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, vfg_supported: false, vfg_shown: 1, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, binds_direct: false, mapper_menu: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2011,7 +2587,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, vfg_supported: false, vfg_shown: 1, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, binds_direct: false, mapper_menu: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -2265,5 +2841,341 @@ mod tests {
         assert!(left.contains(&"victory-nvidia-1.log".to_owned()), "{left:?}");
         assert!(!left.contains(&"restart-old-02.txt".to_owned()) && left.contains(&"restart-old-03.txt".to_owned()), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foxhound_key_routing_has_no_clashes_across_modes() {
+        use crate::foxhound::Profile;
+        // Other (unset or VICTORY_MNK=1): F2, F11, F12, Delete are untouched; F1 opens settings.
+        for open in [false, true] {
+            assert_eq!(route_key(KbmMode::Other, VK_F2, open, false, false, false), KeyRoute::Ignore);
+            assert_eq!(route_key(KbmMode::Other, VK_F2, open, true, false, false), KeyRoute::Ignore);
+            assert_eq!(route_key(KbmMode::Other, 0x7a, open, false, false, false), KeyRoute::Ignore);
+            assert_eq!(route_key(KbmMode::Other, 0x7b, open, false, false, false), KeyRoute::Ignore);
+            assert_eq!(route_key(KbmMode::Other, VK_DELETE, open, false, false, false), KeyRoute::Ignore);
+            assert_eq!(route_key(KbmMode::Other, VK_F1, open, false, false, false), KeyRoute::Queue(VK_F1));
+        }
+
+        // FoxHound (VICTORY_MNK=foxhound, no VICTORY_KBM_MODES): F2 opens/closes FoxHound controls,
+        // F1 opens/closes settings, F11/F12 are never hijacked, Delete only active while menu open.
+        assert_eq!(route_key(KbmMode::Foxhound, VK_F2, false, false, false, false), KeyRoute::Queue(VK_F2));
+        assert_eq!(route_key(KbmMode::Foxhound, VK_F2, true, false, false, false), KeyRoute::Queue(VK_F2));
+        assert_eq!(route_key(KbmMode::Foxhound, VK_F1, false, false, false, false), KeyRoute::Queue(VK_F1));
+        assert_eq!(route_key(KbmMode::Foxhound, 0x7a, false, false, false, false), KeyRoute::Ignore);
+        assert_eq!(route_key(KbmMode::Foxhound, 0x7b, false, false, false, false), KeyRoute::Ignore);
+        assert_eq!(route_key(KbmMode::Foxhound, VK_DELETE, false, false, false, false), KeyRoute::Ignore);
+        assert_eq!(route_key(KbmMode::Foxhound, VK_DELETE, true, false, false, false), KeyRoute::Queue(VK_DELETE));
+
+        // KBM_MODES (VICTORY_KBM_MODES=1): all mapper keys keep today's exact behaviour.
+        assert_eq!(route_key(KbmMode::Modes, 0x7a, false, false, false, false), KeyRoute::ToggleCapture(true));
+        assert_eq!(route_key(KbmMode::Modes, 0x7a, false, false, false, true), KeyRoute::ToggleCapture(false));
+        assert_eq!(route_key(KbmMode::Modes, 0x7b, false, false, false, true), KeyRoute::ToggleCapture(false));
+        assert_eq!(route_key(KbmMode::Modes, 0x7a, true, false, false, false), KeyRoute::Ignore);
+        assert_eq!(route_key(KbmMode::Modes, VK_F1, false, false, false, false), KeyRoute::SelectProfile(Profile::OnFoot));
+        assert_eq!(route_key(KbmMode::Modes, VK_F1, false, false, true, false), KeyRoute::Queue(VK_F1));
+        assert_eq!(route_key(KbmMode::Modes, VK_F1, true, false, false, false), KeyRoute::Queue(VK_F1));
+        assert_eq!(route_key(KbmMode::Modes, VK_F2, false, false, false, false), KeyRoute::SelectProfile(Profile::Driving));
+        assert_eq!(route_key(KbmMode::Modes, VK_F2, true, false, false, false), KeyRoute::Ignore);
+        assert_eq!(route_key(KbmMode::Modes, VK_F2, false, true, false, false), KeyRoute::Queue(VK_F2));
+        assert_eq!(route_key(KbmMode::Modes, VK_F2, true, true, false, false), KeyRoute::Queue(VK_F2));
+        assert_eq!(route_key(KbmMode::Modes, VK_DELETE, true, false, false, false), KeyRoute::Ignore);
+    }
+
+    #[test]
+    fn foxhound_f2_menu_opens_edits_clears_resets_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        std::fs::write(&path, crate::foxhound::Controls::default().text()).unwrap();
+        let open_fox = || {
+            let mut b = binds::Binds::read(path.clone())?;
+            b.fox = Some(crate::foxhound::Controls::parse(&std::fs::read_to_string(&path).ok()?));
+            Some(b)
+        };
+        let mut menu = Menu {
+            values: ITEMS.iter().map(|_| String::new()).collect(),
+            started: ITEMS.iter().map(|_| String::new()).collect(),
+            at: 0,
+            note: String::new(),
+            changed: false,
+            vfg_supported: false,
+            vfg_shown: 1,
+            painted: None,
+            buffers: None,
+            failed: false,
+            imports: Vec::new(),
+            import_at: 0,
+            picking: false,
+            binds: None,
+            binds_direct: false,
+            mapper_menu: None,
+        };
+        let mut open = false;
+
+        // Other mode: F2 does nothing.
+        menu.handle_key(KbmMode::Other, VK_F2, &mut open, open_fox);
+        assert!(!open && menu.binds.is_none());
+
+        // FoxHound mode: F2 opens FoxHound controls directly.
+        menu.handle_key(KbmMode::Foxhound, VK_F2, &mut open, open_fox);
+        assert!(open && menu.binds.is_some() && menu.binds_direct);
+
+        // Down to MOUSE SENSITIVITY (row 1), Right bumps 1.00 -> 1.05 and saves.
+        menu.handle_key(KbmMode::Foxhound, VK_DOWN, &mut open, open_fox);
+        menu.handle_key(KbmMode::Foxhound, VK_RIGHT, &mut open, open_fox);
+        assert_eq!(menu.note, "SAVED. ON NOW");
+        let saved = crate::foxhound::Controls::parse(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(saved.sensitivity, 1.05);
+
+        // Jump to A slot 1 (6 mouse options + 2*2 = row 10): Enter starts listening.
+        menu.binds.as_mut().unwrap().at = 10;
+        menu.handle_key(KbmMode::Foxhound, VK_RETURN, &mut open, open_fox);
+        assert!(menu.binds.as_ref().unwrap().waiting.is_some());
+        assert_eq!(menu.note, "PRESS A KEY OR MOUSE BUTTON (ESC CANCELS)");
+
+        // F2 while listening is refused without closing or binding.
+        menu.handle_key(KbmMode::Foxhound, VK_F2, &mut open, open_fox);
+        assert!(open && menu.binds.as_ref().unwrap().waiting.is_some());
+        assert_eq!(menu.note, "F1 AND F2 OPEN THE MENUS");
+
+        // Esc while listening cancels without overwriting A slot 1 (0x0D).
+        menu.handle_key(KbmMode::Foxhound, VK_ESCAPE, &mut open, open_fox);
+        assert!(open && menu.binds.as_ref().unwrap().waiting.is_none());
+        assert_eq!(menu.note, "CANCELLED");
+        assert_eq!(crate::foxhound::Controls::parse(&std::fs::read_to_string(&path).unwrap()).keys[2][0], 0x0D);
+
+        // Delete clears the highlighted key slot immediately.
+        menu.handle_key(KbmMode::Foxhound, VK_DELETE, &mut open, open_fox);
+        assert_eq!(menu.note, "CLEARED. SAVED");
+        assert_eq!(crate::foxhound::Controls::parse(&std::fs::read_to_string(&path).unwrap()).keys[2][0], 0);
+
+        // Reset to defaults (row 54 = 6 options + 48 keys) restores sensitivity and A slot 1.
+        menu.binds.as_mut().unwrap().at = 54;
+        menu.handle_key(KbmMode::Foxhound, VK_RETURN, &mut open, open_fox);
+        assert_eq!(menu.note, "RESET TO FOXHOUND DEFAULTS. SAVED");
+        let reset = crate::foxhound::Controls::parse(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(reset, crate::foxhound::Controls::default());
+
+        // F2 closes FoxHound controls back to the game.
+        menu.handle_key(KbmMode::Foxhound, VK_F2, &mut open, open_fox);
+        assert!(!open && menu.binds.is_none() && !menu.binds_direct);
+
+        // Direct F2 open -> Esc closes straight back to the game.
+        menu.handle_key(KbmMode::Foxhound, VK_F2, &mut open, open_fox);
+        assert!(open && menu.binds_direct);
+        menu.handle_key(KbmMode::Foxhound, VK_ESCAPE, &mut open, open_fox);
+        assert!(!open && menu.binds.is_none());
+
+        // Direct F2 open -> CLOSE row (row 55) + Enter closes straight back to the game.
+        menu.handle_key(KbmMode::Foxhound, VK_F2, &mut open, open_fox);
+        menu.binds.as_mut().unwrap().at = 55;
+        menu.handle_key(KbmMode::Foxhound, VK_RETURN, &mut open, open_fox);
+        assert!(!open && menu.binds.is_none());
+
+        // F1 settings -> F2 switches to FoxHound controls (non-direct) -> Esc returns to F1 settings.
+        menu.handle_key(KbmMode::Foxhound, VK_F1, &mut open, open_fox);
+        assert!(open && menu.binds.is_none());
+        menu.handle_key(KbmMode::Foxhound, VK_F2, &mut open, open_fox);
+        assert!(open && menu.binds.is_some() && !menu.binds_direct);
+        menu.handle_key(KbmMode::Foxhound, VK_ESCAPE, &mut open, open_fox);
+        assert!(open && menu.binds.is_none());
+    }
+
+    #[test]
+    fn foxhound_f2_menu_lines_fit_and_have_valid_glyphs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        std::fs::write(&path, crate::foxhound::Controls::default().text()).unwrap();
+        let mut b = binds::Binds::read(path).unwrap();
+        b.fox = Some(crate::foxhound::Controls::default());
+        let mut menu = Menu {
+            values: ITEMS.iter().map(|_| String::new()).collect(),
+            started: ITEMS.iter().map(|_| String::new()).collect(),
+            at: ITEMS.iter().position(|i| i.var == "VICTORY_MNK").unwrap(),
+            note: String::new(),
+            changed: false,
+            vfg_supported: false,
+            vfg_shown: 1,
+            painted: None,
+            buffers: None,
+            failed: false,
+            imports: Vec::new(),
+            import_at: 0,
+            picking: false,
+            binds: None,
+            binds_direct: false,
+            mapper_menu: None,
+        };
+        // F1 settings shows ABOUT_FOXHOUND when MOUSE AND KEYBOARD = FOXHOUND.
+        menu.values[menu.at] = "foxhound".to_owned();
+        let lines = menu.lines();
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FOXHOUND);
+        for line in ABOUT_FOXHOUND {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
+            assert!(line.bytes().all(|c| glyph(c.to_ascii_uppercase()) != glyph(b'#')), "{line}");
+        }
+
+        // Every row of FoxHound's F2 controls menu fits and uses only valid font glyphs.
+        let total = b.rows();
+        menu.binds = Some(b);
+        for direct in [true, false] {
+            menu.binds_direct = direct;
+            for at in 0..=total {
+                menu.binds.as_mut().unwrap().at = at;
+                let lines = menu.lines();
+                assert_eq!(lines.len(), LINES as usize);
+                assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FOX_CONTROLS);
+                assert!(lines.iter().any(|l| l.starts_with('>')));
+                for line in &lines {
+                    assert!(line.len() <= COLUMNS as usize, "{line}");
+                    for c in line.bytes() {
+                        assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
+                    }
+                }
+            }
+        }
+        // Listening state + every note string fits and has valid glyphs.
+        menu.binds.as_mut().unwrap().at = 6;
+        menu.binds.as_mut().unwrap().waiting = Some([false; 256]);
+        let waiting_lines = menu.lines();
+        assert!(waiting_lines.iter().any(|l| l.contains("PRESS A KEY...")));
+        for note in [
+            "PRESS A KEY OR MOUSE BUTTON (ESC CANCELS)",
+            "F1 AND F2 OPEN THE MENUS",
+            "CANCELLED",
+            "CLEARED. SAVED",
+            "RESET TO FOXHOUND DEFAULTS. SAVED",
+            "COULD NOT READ CONTROLS FILE",
+            "MOUSE LEFT ALSO: RIGHT TRIGGER (RT)",
+            "SAVED AT ONCE (CONTROLS.TXT)",
+        ] {
+            assert!(note.len() <= COLUMNS as usize, "{note}");
+            assert!(note.bytes().all(|c| glyph(c.to_ascii_uppercase()) != glyph(b'#')), "{note}");
+        }
+    }
+
+    #[test]
+    fn vfg_option_is_gated_by_gpu_and_driver_support() {
+        for line in ABOUT_NO_VFG {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
+            assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+        }
+        let fg_type = ITEMS.iter().position(|i| i.var == FG_TYPE).expect("FG_TYPE in menu");
+        let vfg_q = ITEMS.iter().position(|i| i.var == VFG_QUALITY).expect("VFG_QUALITY in menu");
+
+        // Unsupported GPU/driver: cycling forward or backward never selects "vfg", and quality stays hidden.
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: fg_type, note: String::new(), changed: false, vfg_supported: false, vfg_shown: 1, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: fg_type, picking: false, binds: None, binds_direct: false, mapper_menu: None };
+        menu.started = menu.values.clone();
+        assert_eq!(menu.values[fg_type], "auto");
+        assert!(menu.hidden(vfg_q));
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            menu.change(fg_type, 1);
+            seen.push(menu.values[fg_type].clone());
+            assert!(menu.hidden(vfg_q));
+        }
+        assert_eq!(seen, ["dlss", "fsr", "auto", "dlss", "fsr", "auto"]);
+        menu.change(fg_type, -1);
+        assert_eq!(menu.values[fg_type], "fsr");
+
+        // Supported GPU/driver: "vfg" is offered, quality row appears only when "vfg" is chosen.
+        menu.vfg_supported = true;
+        menu.values[fg_type] = "auto".to_owned();
+        assert!(menu.hidden(vfg_q));
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            menu.change(fg_type, 1);
+            seen.push(menu.values[fg_type].clone());
+            assert_eq!(menu.hidden(vfg_q), menu.values[fg_type] != "vfg");
+        }
+        assert_eq!(seen, ["dlss", "fsr", "vfg", "auto"]);
+        menu.change(fg_type, -1);
+        assert_eq!(menu.values[fg_type], "vfg");
+        assert!(!menu.hidden(vfg_q));
+    }
+
+    #[test]
+    fn mapper_menu_key_routing_never_clashes_with_f1_f2_f3_or_alt_f4() {
+        // F1 always opens game settings.
+        assert_eq!(route_mapper_menu_key(VK_F1, false, false, false), Some(VK_F1));
+        assert_eq!(route_mapper_menu_key(VK_F1, false, true, false), Some(VK_F1));
+        // Plain F2 is reserved for FoxHound (not stolen in mapper mode).
+        assert_eq!(route_mapper_menu_key(0x71, false, false, false), None);
+        // Shift+F2 opens the mapper control menu (routed to VK_F4).
+        assert_eq!(route_mapper_menu_key(0x71, true, false, false), Some(VK_F4));
+        // Plain F4 opens the mapper control menu; Alt+F4 is never intercepted.
+        assert_eq!(route_mapper_menu_key(VK_F4, false, false, false), Some(VK_F4));
+        assert_eq!(route_mapper_menu_key(VK_F4, false, false, true), None);
+        assert_eq!(route_mapper_menu_key(VK_F4, true, false, false), None);
+        // F3 (stats panel) and F11/F12 (capture/panic handled by Mapper) pass through untouched.
+        assert_eq!(route_mapper_menu_key(0x72, false, false, false), None);
+        assert_eq!(route_mapper_menu_key(0x7a, false, false, false), None);
+        assert_eq!(route_mapper_menu_key(0x7b, false, false, false), None);
+        // Navigation keys pass through cleanly.
+        for nav in [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE] {
+            assert_eq!(route_mapper_menu_key(nav, false, false, false), Some(nav));
+        }
+    }
+
+    #[test]
+    fn mapper_option_and_menu_glyphs_all_render() {
+        let mnk = ITEMS.iter().position(|i| i.var == "VICTORY_MNK").expect("VICTORY_MNK item");
+        assert!(ITEMS[mnk].values.contains(&("mapper", "MAPPER")));
+        let mut menu = Menu {
+            values: ITEMS.iter().map(|_| String::new()).collect(),
+            started: ITEMS.iter().map(|_| String::new()).collect(),
+            at: mnk,
+            note: String::new(),
+            changed: false,
+            vfg_supported: false,
+            vfg_shown: 1,
+            painted: None,
+            buffers: None,
+            failed: false,
+            imports: Vec::new(),
+            import_at: 0,
+            picking: false,
+            binds: None,
+            binds_direct: false,
+            mapper_menu: None,
+        };
+        menu.values[mnk] = "mapper".to_owned();
+        let lines = menu.lines();
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_MAPPER);
+        for line in &lines {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
+            for c in line.bytes() {
+                assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
+            }
+        }
+        // Also verify every screen of MapperMenu renders strictly supported glyphs.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mapper-controls.ini");
+        std::fs::write(&path, crate::mapper::config::DEFAULTS).unwrap();
+        let mut mm = crate::mapper::menu_ui::MapperMenu::from_text_for_test(
+            path,
+            crate::mapper::config::DEFAULTS.to_owned(),
+        );
+        let verify = |ls: &[String]| {
+            assert_eq!(ls.len(), LINES as usize);
+            for line in ls {
+                assert!(line.len() <= COLUMNS as usize, "{line}");
+                for c in line.bytes() {
+                    assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
+                }
+            }
+        };
+        verify(&mm.lines());
+        for row in 2..=7 {
+            let mut m = crate::mapper::menu_ui::MapperMenu::from_text_for_test(
+                dir.path().join("mapper-controls.ini"),
+                crate::mapper::config::DEFAULTS.to_owned(),
+            );
+            for _ in 0..row {
+                m.on_key(VK_DOWN);
+            }
+            m.on_key(VK_RETURN);
+            verify(&m.lines());
+        }
+        let _ = mm.on_key(VK_ESCAPE);
     }
 }

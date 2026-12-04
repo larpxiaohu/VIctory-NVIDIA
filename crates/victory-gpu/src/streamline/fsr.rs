@@ -52,6 +52,7 @@ const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
 const SWAPCHAIN_VERSION: u32 = 4 << 22;
 
 // Frame generation context creation flags.
+const FG_ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const FG_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const FG_MV_JITTER_CANCELLATION: u32 = 1 << 2;
 const FG_DEPTH_INVERTED: u32 = 1 << 3;
@@ -307,6 +308,20 @@ pub(crate) fn asked_from_env() -> bool {
     std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
 }
 
+/// `VICTORY_FSR_ASYNC=1` (off by default): allow FidelityFX's optical flow and
+/// frame interpolation to run on its async compute queue instead of serialized
+/// on the main graphics queue.
+pub(crate) fn async_workloads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FSR_ASYNC").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FSR 3 frame generation: async compute workloads enabled (VICTORY_FSR_ASYNC=1)");
+        }
+        on
+    })
+}
+
 /// `VICTORY_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
 pub(crate) fn dir_from_env() -> PathBuf {
     match std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {
@@ -445,11 +460,12 @@ pub(crate) fn swap_chain(
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
     let hudless = std::env::var("VICTORY_FRAMEGEN_HUDLESS").map_or(true, |v| v.trim() != "0");
-    super::HUDLESS_WANTED.store(hudless, Release);
+    super::set_hudless_enabled(hudless);
     tracing::info!(
         width = desc.Width,
         height = desc.Height,
         format = desc.Format.0,
+        async_workloads = async_workloads(),
         "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
     );
     Some(swap_chain)
@@ -541,7 +557,7 @@ pub(crate) fn before_present(
     // (Taken at every present: the copies of a texture not presented go.)
     let hudless: Option<(ID3D12Resource, u32)> = if two_planes {
         Some((base.0.clone(), base.1))
-    } else if super::hudless_wanted() {
+    } else if super::hudless_enabled_for_present() {
         super::hudless_for(base.0).map(|copy| (copy, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
     } else {
         None
@@ -578,10 +594,18 @@ pub(crate) fn before_present(
     if !line {
         once!(warn, "FSR 3 frame generation: the line of submissions did not start; frame generation stays off");
     }
-    if video && line && super::framegen_wanted() != 0 {
+    let asked_times = super::framegen_wanted();
+    if asked_times > 2 {
+        once!(
+            warn,
+            asked = asked_times,
+            "FSR 3 frame generation: FSR: 2X MAX (FidelityFX generates at most one frame per rendered frame; capped at 2x)"
+        );
+    }
+    if video && line && asked_times != 0 {
         once!(info, "FSR 3 frame generation: held off for a movie plane letterbox");
     }
-    let wanted = super::framegen_wanted() != 0 && line && !video;
+    let wanted = asked_times != 0 && line && !video;
     // Take the newest inputs even while held off: leaving them queued would
     // let the first present after the movie generate from stale movie frames.
     let fresh = super::fresh_inputs().filter(|_| wanted);
@@ -688,7 +712,7 @@ pub(crate) fn before_present(
         frame_generation_callback: Some(generate),
         frame_generation_callback_user: (&raw mut **context).cast(),
         frame_generation_enabled: on,
-        allow_async_workloads: false,
+        allow_async_workloads: async_workloads(),
         hudless_color: match (&hudless, on) {
             (Some((texture, state)), true) => Resource::texture(texture, *state),
             _ => Resource::NONE,
@@ -758,7 +782,11 @@ fn create_context(
 /// The frame generation context's flags from the title's upscaler's (the
 /// same meanings, other bits) and our back buffer.
 fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT) -> u32 {
-    let mut flags = 0;
+    create_flags_with(camera, format, async_workloads())
+}
+
+fn create_flags_with(camera: &plan::Camera, format: DXGI_FORMAT, async_on: bool) -> u32 {
+    let mut flags = if async_on { FG_ASYNC_WORKLOAD_SUPPORT } else { 0 };
     if camera.flags & plan::FFX_DISPLAY_RESOLUTION_MOTION_VECTORS != 0 {
         flags |= FG_DISPLAY_RESOLUTION_MV;
     }
@@ -980,5 +1008,38 @@ mod tests {
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), 10);
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), 17);
         assert_eq!(surface_format(DXGI_FORMAT_R32_TYPELESS), 37);
+    }
+
+    #[test]
+    fn create_flags_carry_async_support_only_when_asked() {
+        let cam = plan::Camera {
+            jitter: [0.0, 0.0],
+            motion_scale: [1.0, 1.0],
+            render: [1706, 960],
+            output: [2560, 1440],
+            near: 10_000.0,
+            far: 0.15,
+            fov_y: 0.5,
+            reset: false,
+            flags: plan::FFX_DEPTH_INVERTED | plan::FFX_HIGH_DYNAMIC_RANGE,
+        };
+        let sync = create_flags_with(&cam, DXGI_FORMAT_R8G8B8A8_UNORM, false);
+        let async_on = create_flags_with(&cam, DXGI_FORMAT_R8G8B8A8_UNORM, true);
+        assert_eq!(sync, FG_DEPTH_INVERTED);
+        assert_eq!(async_on, FG_DEPTH_INVERTED | FG_ASYNC_WORKLOAD_SUPPORT);
+        assert_eq!(FG_ASYNC_WORKLOAD_SUPPORT, 1);
+    }
+
+    #[test]
+    fn fsr_live_clamps_framegen_multiplier_to_2x_max() {
+        use super::super::clamp_framegen_times;
+        assert_eq!(clamp_framegen_times(0, true), 0);
+        assert_eq!(clamp_framegen_times(2, true), 2);
+        assert_eq!(clamp_framegen_times(3, true), 2);
+        assert_eq!(clamp_framegen_times(6, true), 2);
+        assert_eq!(clamp_framegen_times(0, false), 0);
+        assert_eq!(clamp_framegen_times(3, false), 3);
+        assert_eq!(clamp_framegen_times(6, false), 6);
+        assert_eq!(clamp_framegen_times(9, false), 6);
     }
 }

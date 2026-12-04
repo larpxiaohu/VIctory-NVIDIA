@@ -41,6 +41,18 @@ const GAME: &str = "game_scarlett_master.exe";
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
 
+/// `scripts\get-nvidia-vfg.ps1`, run by Windows PowerShell.
+const FETCH_VFG: &str = include_str!("../../../scripts/get-nvidia-vfg.ps1");
+
+/// Official NVIDIA runtime DLLs required for optional NVIDIA VFG frame generation.
+const VFG_FILES: [&str; 5] = [
+    "cudart64_12.dll",
+    "NVCVImage.dll",
+    "nvngxruntime.dll",
+    "NVVideoEffects.dll",
+    "nvVFXVideoFrameGeneration.dll",
+];
+
 /// `scripts\get-amd-fsr.ps1`, run by Windows PowerShell.
 const FETCH_FSR: &str = include_str!("../../../scripts/get-amd-fsr.ps1");
 
@@ -293,6 +305,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // DirectStorage reads through worker buffers kept steady (Darner; spare memory capped, STAGING_NEXT off).
     ("VICTORY_DSTORAGE_BUFFERS", "1"),
     ("VICTORY_DSTORAGE_STEADY", "1"),
+    // v2.2: the changes that passed on 4 Dec (scripts\play-foxhound.ps1 gives each one's measured result).
+    // The texture pass's per-slot work on worker threads; lock-free per-list descriptor references; frames in
+    // flight paced so the submit thread no longer waits on the relay lock.
+    ("VICTORY_TEXPAR", "1"),
+    ("VICTORY_KEEP_REF_LOCAL", "1"),
+    ("VICTORY_FLIGHT_PACE", "1"),
 ];
 
 /// A card with less of its own (dedicated) memory than this, in MB, gets the
@@ -387,13 +405,14 @@ const KEPT: &[&str] = &[
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
+    "VICTORY_VFG_RUNTIME",
     "VICTORY_LOG",
     // Set (to the old process's GetTickCount) only by the F1 menu's restart (crates\victory-gpu\src\host\menu.rs), carried to
     // the game; PLAY_FRAMEGEN.cmd clears it for an ordinary start.
     "VICTORY_MENU_RESTART",
 ];
 
-const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
+const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "vfg"];
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
@@ -440,9 +459,10 @@ pub(crate) struct Play {
     #[arg(long)]
     no_framegen_ready: bool,
     /// Which frame generation: auto (DLSS frame generation where the card has
-    /// it, RTX 40 and later, else AMD FSR 3), dlss, or fsr (2X at most). FSR 3
-    /// needs AMD's FidelityFX DLLs (`VICTORY_FIDELITYFX_DIR`, else a
-    /// `fidelityfx` folder beside this program) and, on Series X, DLSS.
+    /// it, RTX 40 and later, else AMD FSR 3), dlss, fsr (2X at most), or vfg
+    /// (optional NVIDIA Video Effects, 2X-6X on RTX + CUDA 12). FSR 3 needs
+    /// AMD's FidelityFX DLLs (`VICTORY_FIDELITYFX_DIR`, else a `fidelityfx`
+    /// folder beside this program) and, on Series X, DLSS.
     #[arg(long, default_value = "auto", value_parser = FG_TYPES)]
     fg_type: String,
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
@@ -579,6 +599,26 @@ fn has_streamline(dir: &Path) -> bool {
     dir.join("sl.interposer.dll").is_file()
 }
 
+/// Where `victory get-vfg` puts NVIDIA's official `nvidia-vfx` runtime DLLs.
+fn vfg_home() -> Result<PathBuf> {
+    Ok(nvidia_home()?.join("vfg"))
+}
+
+fn has_vfg(dir: &Path) -> bool {
+    VFG_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+/// The folder with NVIDIA's official VFG runtime DLLs: `VICTORY_VFG_RUNTIME`,
+/// where `victory get-vfg` puts them, or `nvidia-sdk\vfg` beside this program
+/// or at the repository root.
+fn vfg_dir(here: &Path) -> Option<PathBuf> {
+    let named = std::env::var_os("VICTORY_VFG_RUNTIME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let ours = vfg_home().ok();
+    let repo_vfg = here.parent().and_then(Path::parent).map(|r| r.join("nvidia-sdk").join("vfg"));
+    let beside = [here.join("nvidia-sdk").join("vfg")];
+    named.into_iter().chain(ours).chain(beside).chain(repo_vfg).find(|d| has_vfg(d))
+}
+
 /// The folder with NVIDIA's files: the one `VICTORY_STREAMLINE_DIR` names,
 /// where `get-dlss` puts them, or beside this program (a repository's
 /// `nvidia-sdk`, or the files themselves).
@@ -622,6 +662,31 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether an adapter is an NVIDIA RTX 20/30 card (including Turing/Ampere RTX
+/// workstation cards) where DLSS Frame Generation is unavailable and NVIDIA VFG
+/// is the recommended `auto` choice when its official runtime files are present.
+fn vfg_auto_card(name: &str) -> bool {
+    if victory_hle::streamline::dlss_framegen_card(name) {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    if upper.contains("RADEON")
+        || upper.contains("AMD")
+        || upper.contains("INTEL")
+        || upper.contains("GTX")
+        || upper.contains("MX")
+    {
+        return false;
+    }
+    older_rtx(name)
+        || upper.contains("QUADRO RTX")
+        || upper.contains("TITAN RTX")
+        || upper
+            .split("RTX A")
+            .nth(1)
+            .is_some_and(|s| s.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one. `card8`: the
@@ -631,6 +696,17 @@ fn settings(
     menu: &[(String, String)],
     streamline: Option<&Path>,
     card8: &[(&str, &str)],
+) -> (BTreeMap<String, String>, bool) {
+    settings_for(o, menu, streamline, card8, None, false)
+}
+
+fn settings_for(
+    o: &Play,
+    menu: &[(String, String)],
+    streamline: Option<&Path>,
+    card8: &[(&str, &str)],
+    adapter_name: Option<&str>,
+    has_vfg_files: bool,
 ) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
@@ -658,6 +734,17 @@ fn settings(
         }
     }
     let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
+    let fg_asked = framegen || (o.framegen_ready && !o.no_framegen_ready);
+    // On RTX 20/30 cards, `auto` recommends NVIDIA VFG when its official runtime files are present;
+    // otherwise it falls back to FSR 3 exactly as before. RTX 40/50 and non-NVIDIA are unchanged.
+    let auto_vfg =
+        fg_type == "auto" && fg_asked && has_vfg_files && adapter_name.is_some_and(vfg_auto_card);
+    let use_vfg = fg_type == "vfg" || auto_vfg;
+    // AMD FidelityFX FSR 3 frame generation generates at most one frame per rendered frame (2X max).
+    // Cap before choosing VICTORY_TEXTURE_ROOM_PERCENT so FSR never gets the tighter 3X-6X DLSS budget.
+    if fg_type == "fsr" && framegen && times > 2 {
+        times = 2;
+    }
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
@@ -683,36 +770,39 @@ fn settings(
         // Upscalings DLSS answers "out of VRAM" (a warning; 0-214 a run in
         // mode 3) kept, not thrown away for a stale frame.
         set("VICTORY_DLSS_VRAM_WARNING_KEPT", "1");
-        if framegen {
-            framegen_x = Some(times);
-        } else if o.framegen_ready && !o.no_framegen_ready {
-            framegen_x = Some(0); // ready, off
-        }
-        if let Some(x) = framegen_x {
-            set("VICTORY_FRAMEGEN", "1");
-            set("VICTORY_FRAMEGEN_X", &x.to_string());
-            // Frame generation kept on while a movie plays inside an upscaled
-            // scene: without it mode 3 had 0 presents of the world with frame
-            // generation (an in-world movie kept it shut); with it 2x, 62-66
-            // fps shown.
-            set("VICTORY_MOVIE_GATE_SCENE", "1");
-            // At 2x, raising the limit from 80 to 90 gave textures another GB on the RTX 4070.
-            // The card stayed a GB under budget for seven minutes with two frames shown per render.
-            let room = match x {
-                0 => "86",
-                2 => "90",
-                _ => "74",
-            };
-            set("VICTORY_TEXTURE_ROOM_PERCENT", room);
+        if !use_vfg {
+            if framegen {
+                framegen_x = Some(times);
+            } else if o.framegen_ready && !o.no_framegen_ready {
+                framegen_x = Some(0); // ready, off
+            }
+            if let Some(x) = framegen_x {
+                set("VICTORY_FRAMEGEN", "1");
+                set("VICTORY_FRAMEGEN_X", &x.to_string());
+                // Frame generation kept on while a movie plays inside an upscaled
+                // scene: without it mode 3 had 0 presents of the world with frame
+                // generation (an in-world movie kept it shut); with it 2x, 62-66
+                // fps shown.
+                set("VICTORY_MOVIE_GATE_SCENE", "1");
+                // At 2x, raising the limit from 80 to 90 gave textures another GB on the RTX 4070.
+                // The card stayed a GB under budget for seven minutes with two frames shown per render.
+                let room = match x {
+                    0 => "86",
+                    2 => "90",
+                    _ => "74",
+                };
+                set("VICTORY_TEXTURE_ROOM_PERCENT", room);
+            }
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
-    // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
+    // it only where DLSS frame generation does not run (and on RTX 20/30 only when VFG files are
+    // absent); fsr, DLSS frame generation is not asked.
     // The layer checks the files and the card and says at the start what runs and why not.
     // Only with DLSS on: it never runs without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    if dlss_on && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+    if dlss_on && !use_vfg && matches!(fg_type, "auto" | "fsr") && fg_asked {
         set("VICTORY_FSR_FRAMEGEN", "1");
         if fg_type == "fsr" {
             s.remove("VICTORY_FRAMEGEN");
@@ -723,6 +813,16 @@ fn settings(
         if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
             s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
         }
+    }
+    if use_vfg {
+        s.remove("VICTORY_FRAMEGEN");
+        s.remove("VICTORY_FRAMEGEN_X");
+        s.remove("VICTORY_FSR_FRAMEGEN");
+        let x = if framegen { times } else { 0 };
+        framegen_x = Some(x);
+        s.insert("VICTORY_VFG_X".to_owned(), x.to_string());
+        // Default VFG quality is Medium (1); menu / --set overrides below.
+        s.insert("VICTORY_VFG_QUALITY".to_owned(), "1".to_owned());
     }
     if o.no_picture_fixes {
         for k in PICTURE_FIXES {
@@ -746,6 +846,14 @@ fn settings(
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         s.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    // The title's shipping upscaler cannot produce the patched 1440p target.
+    // VFG consumes finished frames and cannot provide that missing upscale.
+    let native_vfg = use_vfg && !s.get("VICTORY_DLSS").is_some_and(|v| v == "1");
+    let series_s = series_s || native_vfg;
+    if native_vfg {
+        s.remove("VICTORY_NATIVE_1440P");
+        s.remove("VICTORY_RENDER_1080P");
     }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -837,6 +945,32 @@ pub(crate) fn get_dlss() -> Result<()> {
     let to = nvidia_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
     fetch(&to)
+}
+
+/// Runs the official NVIDIA VFG fetcher (`nvidia-vfx` 0.2.0.0) into `to`.
+fn fetch_vfg(to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    let script = to.join("get-nvidia-vfg.ps1");
+    std::fs::write(&script, FETCH_VFG).with_context(|| format!("writing {}", script.display()))?;
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .arg("-To")
+        .arg(to)
+        .status()
+        .context("starting Windows PowerShell")?;
+    let _ = std::fs::remove_file(&script);
+    anyhow::ensure!(
+        status.success() && has_vfg(to),
+        "NVIDIA VFG files did not arrive (see above); the game runs without VFG"
+    );
+    Ok(())
+}
+
+/// `victory get-vfg`.
+pub(crate) fn get_vfg() -> Result<()> {
+    let to = vfg_home()?;
+    fetch_vfg(&to)
 }
 
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
@@ -1279,7 +1413,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let card_mb = if o.no_card_8gb { None } else { card_own_mb() };
     let card8 = card8_on(o, card_mb);
-    let (mut s, series_s) = settings(o, &menu, streamline.as_deref(), if card8 { CARD8 } else { &[] });
+    let card_name = victory_hle::streamline::adapter_name();
+    let vfg_found = vfg_dir(&here);
+    let (mut s, series_s) = settings_for(
+        o,
+        &menu,
+        streamline.as_deref(),
+        if card8 { CARD8 } else { &[] },
+        card_name.as_deref(),
+        vfg_found.is_some(),
+    );
     if let Some(line) = card8_line(o, card_mb, CARD8.is_empty()) {
         println!("{line}");
     }
@@ -1308,6 +1451,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
         if let Some(dir) = fidelityfx_dir(&here) {
             s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
+        }
+    }
+    if s.contains_key("VICTORY_VFG_X") {
+        if let Some(dir) = vfg_dir(&here) {
+            s.entry("VICTORY_VFG_RUNTIME".to_owned())
+                .or_insert_with(|| dir.to_string_lossy().into_owned());
+        } else {
+            println!("No NVIDIA VFG runtime files found (`victory get-vfg` or Get-NVIDIA-VFG.cmd fetches official nvidia-vfx 0.2.0.0, ~210 MB).");
         }
     }
     // MFG Unlocker (F1, MFG UNLOCKER): DLSS frame generation on RTX 20 and 30 cards. Asked once
@@ -1954,12 +2105,119 @@ mod tests {
         let (s, _) = settings(&o, &menu, Some(Path::new("x")), &[]);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (Some("1"), None));
-        assert_eq!((get("VICTORY_FSR_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("3")));
-        assert_eq!((get("VICTORY_MENU_FG_TYPE"), get("VICTORY_MENU_FRAMEGEN")), (Some("fsr"), Some("3")));
-        // dlss: no FSR 3
+        // FSR: 2X MAX (capped from 3x, and keeps the 2x 90% texture budget rather than DLSS 3x+'s 74%)
+        assert_eq!((get("VICTORY_FSR_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("2")));
+        assert_eq!((get("VICTORY_MENU_FG_TYPE"), get("VICTORY_MENU_FRAMEGEN")), (Some("fsr"), Some("2")));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("90"));
+        // Saved 6x in victory-settings.txt with fsr is also capped at 2x
+        let menu6 = parse_menu("VICTORY_MENU_FG_TYPE=fsr\r\nVICTORY_MENU_FRAMEGEN=6\r\n");
+        let (s6, _) = settings(&o, &menu6, Some(Path::new("x")), &[]);
+        assert_eq!((s6.get("VICTORY_FRAMEGEN_X").map(String::as_str), s6.get("VICTORY_MENU_FRAMEGEN").map(String::as_str)), (Some("2"), Some("2")));
+        assert_eq!(s6.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("90"));
+        // dlss: no FSR 3, keeps 3x and 74% texture room
         o.fg_type = "dlss".to_owned();
         let (s, _) = settings(&o, &[], Some(Path::new("x")), &[]);
         assert_eq!((s.get("VICTORY_FRAMEGEN").map(String::as_str), s.get("VICTORY_FSR_FRAMEGEN")), (Some("1"), None));
+        assert_eq!(s.get("VICTORY_VFG_X"), None);
+        assert_eq!((s.get("VICTORY_FRAMEGEN_X").map(String::as_str), s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str)), (Some("3"), Some("74")));
+    }
+
+    #[test]
+    fn vfg_chosen_is_optional_and_leaves_streamline_and_fsr_fg_off() {
+        // With DLSS upscaling present: VFG sets VICTORY_VFG_X, keeps VICTORY_DLSS=1,
+        // and leaves Streamline FG and FSR 3 FG unasked.
+        let mut o = options();
+        o.framegen = Some(4);
+        let menu = parse_menu("VICTORY_MENU_FG_TYPE=vfg\r\nVICTORY_VFG_QUALITY=2\r\n");
+        let (s, series_s) = settings(&o, &menu, Some(Path::new("x")), &[]);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert!(!series_s);
+        assert_eq!(get("VICTORY_DLSS"), Some("1"));
+        assert_eq!(get("VICTORY_VFG_X"), Some("4"));
+        assert_eq!(get("VICTORY_VFG_QUALITY"), Some("2"));
+        assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("vfg"));
+        assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("4"));
+        assert_eq!(get("VICTORY_FRAMEGEN"), None);
+        assert_eq!(get("VICTORY_FRAMEGEN_X"), None);
+        assert_eq!(get("VICTORY_FSR_FRAMEGEN"), None);
+
+        // Without DLSS: VFG falls back to Series S and drops patched 1440p/1080p flags.
+        let (s, series_s) = settings(&o, &menu, None, &[]);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert!(series_s);
+        assert_eq!(get("VICTORY_VFG_X"), Some("4"));
+        assert_eq!(get("VICTORY_NATIVE_1440P"), None);
+        assert_eq!(get("VICTORY_RENDER_1080P"), None);
+        assert_eq!(get("VICTORY_MENU_CONSOLE"), Some("series-s"));
+
+        // Default auto: VFG stays completely off.
+        let (s, _) = settings(&o, &[], Some(Path::new("x")), &[]);
+        assert_eq!(s.get("VICTORY_VFG_X"), None);
+        assert_eq!(s.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+
+        // Explicit VFG with no quality saved defaults to Medium (1).
+        let menu_no_q = parse_menu("VICTORY_MENU_FG_TYPE=vfg\r\n");
+        let (s, _) = settings(&o, &menu_no_q, Some(Path::new("x")), &[]);
+        assert_eq!(s.get("VICTORY_VFG_QUALITY").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn auto_fg_type_picks_vfg_on_rtx_20_30_only_when_files_present() {
+        let mut o = options();
+        o.framegen = Some(2);
+
+        // RTX 20 / 30 with official VFG files present: auto picks VFG (Medium, 2x), no DLSS-G/FSR.
+        for card in [
+            "NVIDIA GeForce RTX 2060",
+            "NVIDIA GeForce RTX 2080 Ti",
+            "NVIDIA GeForce RTX 3060",
+            "NVIDIA GeForce RTX 3080 Ti",
+            "NVIDIA Quadro RTX 4000",
+            "NVIDIA RTX A4000",
+            "NVIDIA TITAN RTX",
+        ] {
+            let (s, _) = settings_for(&o, &[], Some(Path::new("x")), &[], Some(card), true);
+            let get = |k: &str| s.get(k).map(String::as_str);
+            assert_eq!(get("VICTORY_VFG_X"), Some("2"), "card {card}");
+            assert_eq!(get("VICTORY_VFG_QUALITY"), Some("1"), "card {card}");
+            assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"), "card {card}");
+            assert_eq!(get("VICTORY_DLSS"), Some("1"), "card {card}");
+            assert_eq!(get("VICTORY_FRAMEGEN"), None, "card {card}");
+            assert_eq!(get("VICTORY_FSR_FRAMEGEN"), None, "card {card}");
+
+            // Missing VFG files on RTX 20/30: exact same FSR fallback as today.
+            let (s, _) = settings_for(&o, &[], Some(Path::new("x")), &[], Some(card), false);
+            let get = |k: &str| s.get(k).map(String::as_str);
+            assert_eq!(get("VICTORY_VFG_X"), None, "fallback {card}");
+            assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"), "fallback {card}");
+            assert_eq!(get("VICTORY_FRAMEGEN_X"), Some("2"), "fallback {card}");
+        }
+
+        // RTX 40 / 50 (even WITH VFG files installed): auto stays DLSS Frame Generation.
+        for card in [
+            "NVIDIA GeForce RTX 4070",
+            "NVIDIA GeForce RTX 5070 Ti",
+            "NVIDIA RTX 2000 Ada Generation",
+            "NVIDIA RTX PRO 4000 Blackwell SFF Edition",
+        ] {
+            let (s, _) = settings_for(&o, &[], Some(Path::new("x")), &[], Some(card), true);
+            let get = |k: &str| s.get(k).map(String::as_str);
+            assert_eq!(get("VICTORY_VFG_X"), None, "rtx40/50 {card}");
+            assert_eq!(get("VICTORY_FRAMEGEN"), Some("1"), "rtx40/50 {card}");
+            assert_eq!(get("VICTORY_FRAMEGEN_X"), Some("2"), "rtx40/50 {card}");
+        }
+
+        // Non-NVIDIA / GTX (even WITH VFG files installed): unchanged.
+        for card in [
+            "NVIDIA GeForce GTX 1080 Ti",
+            "NVIDIA GeForce GTX 1660 SUPER",
+            "AMD Radeon RX 7900 XTX",
+            "Intel(R) Arc(TM) A770 Graphics",
+        ] {
+            let (s, _) = settings_for(&o, &[], Some(Path::new("x")), &[], Some(card), true);
+            assert_eq!(s.get("VICTORY_VFG_X"), None, "non-rtx {card}");
+            assert_eq!(s.get("VICTORY_FSR_FRAMEGEN").map(String::as_str), Some("1"), "non-rtx {card}");
+        }
     }
 
     #[test]

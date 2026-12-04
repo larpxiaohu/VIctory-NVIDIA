@@ -12,12 +12,28 @@ fn selected(value: Option<&str>) -> bool {
     value == Some("foxhound")
 }
 
-pub fn enabled() -> bool {
+fn fox_selected() -> bool {
+    if crate::mapper::enabled() {
+        return false;
+    }
     static MODE: OnceLock<bool> = OnceLock::new();
-    modes_enabled() || *MODE.get_or_init(|| selected(std::env::var("VICTORY_MNK").ok().as_deref()))
+    *MODE.get_or_init(|| selected(std::env::var("VICTORY_MNK").ok().as_deref()))
+}
+
+pub fn enabled() -> bool {
+    modes_enabled() || fox_selected()
+}
+
+/// `VICTORY_MNK=foxhound` without `VICTORY_KBM_MODES=1`: FoxHound's own
+/// controls (`controls.txt`) and its F2 controls menu.
+pub fn fox_controls_enabled() -> bool {
+    !modes_enabled() && fox_selected()
 }
 
 pub fn modes_enabled() -> bool {
+    if crate::mapper::enabled() {
+        return false;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("VICTORY_KBM_MODES").as_deref() == Ok("1"))
 }
@@ -101,6 +117,77 @@ pub const FUNCTIONS: [(&str, [u8; 2]); 24] = [
     ("look_left", [b'J', 0]),
     ("look_right", [b'L', 0]),
 ];
+
+/// Display labels for each of the 24 pad functions in FoxHound's controls menu
+/// (ported from `readmet3xt-lab/foxhound` 95031b8 `ControlSet.Labels`).
+pub const FUNCTION_LABELS: [&str; 24] = [
+    "MENU (START)",
+    "VIEW (BACK)",
+    "A",
+    "B",
+    "X",
+    "Y",
+    "D-PAD UP",
+    "D-PAD DOWN",
+    "D-PAD LEFT",
+    "D-PAD RIGHT",
+    "LEFT BUMPER (LB)",
+    "RIGHT BUMPER (RB)",
+    "LEFT STICK CLICK (LS)",
+    "RIGHT STICK CLICK (RS)",
+    "LEFT TRIGGER (LT)",
+    "RIGHT TRIGGER (RT)",
+    "MOVE FORWARD",
+    "MOVE BACK",
+    "MOVE LEFT",
+    "MOVE RIGHT",
+    "LOOK UP",
+    "LOOK DOWN",
+    "LOOK LEFT",
+    "LOOK RIGHT",
+];
+
+/// Human-readable key or mouse button name for FoxHound's controls menu
+/// (ported from `readmet3xt-lab/foxhound` 95031b8 `ControlSet.KeyName`).
+pub fn key_name(vk: u8) -> String {
+    match vk {
+        0 => "-".into(),
+        0x01 => "MOUSE LEFT".into(),
+        0x02 => "MOUSE RIGHT".into(),
+        0x04 => "MOUSE MIDDLE".into(),
+        0x05 => "MOUSE SIDE 1".into(),
+        0x06 => "MOUSE SIDE 2".into(),
+        0x08 => "BACKSPACE".into(),
+        0x09 => "TAB".into(),
+        0x0D => "ENTER".into(),
+        0x10 => "SHIFT".into(),
+        0x11 => "CTRL".into(),
+        0x12 => "ALT".into(),
+        0x14 => "CAPS LOCK".into(),
+        0x1B => "ESC".into(),
+        0x20 => "SPACE".into(),
+        0x21 => "PAGE UP".into(),
+        0x22 => "PAGE DOWN".into(),
+        0x23 => "END".into(),
+        0x24 => "HOME".into(),
+        0x25 => "LEFT".into(),
+        0x26 => "UP".into(),
+        0x27 => "RIGHT".into(),
+        0x28 => "DOWN".into(),
+        0x2D => "INSERT".into(),
+        0x2E => "DELETE".into(),
+        0x30..=0x39 | 0x41..=0x5A => (vk as char).to_string(),
+        0x60..=0x69 => format!("NUM {}", vk - 0x60),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0xA0 => "LSHIFT".into(),
+        0xA1 => "RSHIFT".into(),
+        0xA2 => "LCTRL".into(),
+        0xA3 => "RCTRL".into(),
+        0xA4 => "LALT".into(),
+        0xA5 => "RALT".into(),
+        _ => format!("0X{vk:02X}"),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Controls {
@@ -218,14 +305,44 @@ impl Controls {
         }
         text
     }
+
+    /// Other pad functions that also use virtual key `vk` (excluding `slot` in `0..48`),
+    /// ported from `readmet3xt-lab/foxhound` 95031b8 `ControlsForm.Bind`.
+    pub fn duplicate_labels(&self, slot: usize, vk: u8) -> Vec<&'static str> {
+        if vk == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for m in 0..FUNCTIONS.len() * 2 {
+            if m != slot && self.keys[m / 2][m % 2] == vk {
+                let label = FUNCTION_LABELS[m / 2];
+                if !out.contains(&label) {
+                    out.push(label);
+                }
+            }
+        }
+        out
+    }
 }
+
+fn controls_path(
+    controls_file: Option<std::ffi::OsString>,
+    victory_home: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+) -> io::Result<PathBuf> {
+    let non_empty = |v: Option<std::ffi::OsString>| v.filter(|s| !s.is_empty()).map(PathBuf::from);
+    non_empty(controls_file)
+        .or_else(|| non_empty(victory_home).map(|p| p.join("controls.txt")))
+        .or_else(|| non_empty(local_app_data).map(|p| p.join("victory").join("controls.txt")))
+        .ok_or_else(|| io::Error::other("no controls directory"))
+}
+
 pub fn file() -> io::Result<PathBuf> {
-    let path = std::env::var_os("VICTORY_CONTROLS_FILE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("victory/controls.txt"))
-        })
-        .ok_or_else(|| io::Error::other("no controls directory"))?;
+    let path = controls_path(
+        std::env::var_os("VICTORY_CONTROLS_FILE"),
+        std::env::var_os("VICTORY_HOME"),
+        std::env::var_os("LOCALAPPDATA"),
+    )?;
     if modes_enabled() {
         return ensure_file(path.with_file_name("controller-mapper-v2.ini"), true);
     }
@@ -313,5 +430,54 @@ mod tests {
         assert_eq!(mouse_stick(0., 1200., &c), (0., -1.));
         let c = Controls::parse("curve 2\nfull_at 2400\ninvert_y 1");
         assert_eq!(mouse_stick(0., 1200., &c), (0., 0.4));
+    }
+
+    #[test]
+    fn foxhound_key_names_duplicates_and_paths() {
+        assert_eq!(key_name(0), "-");
+        assert_eq!(key_name(0x01), "MOUSE LEFT");
+        assert_eq!(key_name(0x02), "MOUSE RIGHT");
+        assert_eq!(key_name(0x04), "MOUSE MIDDLE");
+        assert_eq!(key_name(0x05), "MOUSE SIDE 1");
+        assert_eq!(key_name(0x06), "MOUSE SIDE 2");
+        assert_eq!(key_name(0x1B), "ESC");
+        assert_eq!(key_name(0x2E), "DELETE");
+        assert_eq!(key_name(0x65), "NUM 5");
+        assert_eq!(key_name(0x71), "F2");
+        assert_eq!(key_name(b'W'), "W");
+
+        let mut c = Controls::default();
+        assert!(c.duplicate_labels(0, 0).is_empty());
+        assert!(c.duplicate_labels(0, 0x1B).is_empty());
+        // Bind B slot 2 to Space (already on A slot 2): duplicate reported.
+        c.keys[3][1] = 0x20;
+        assert_eq!(c.duplicate_labels(7, 0x20), vec!["A"]);
+        // Also parse FoxHound's own BOM + CRLF + single-key format cleanly.
+        let parsed = Controls::parse(
+            "\u{FEFF}a 20\r\nrt 43 02\r\nmouse 0\r\nsensitivity 2.5\r\ninvert_y 1\r\ncurve 1.5\r\nfull_at 2400\r\nnonsense 1\r\n",
+        );
+        assert_eq!(parsed.keys[2], [0x20, 0]);
+        assert_eq!(parsed.keys[15], [0x43, 0x02]);
+        assert!(!parsed.mouse && parsed.invert_y);
+        assert_eq!((parsed.sensitivity, parsed.curve, parsed.full_at), (2.5, 1.5, 2400.0));
+        assert_eq!(Controls::parse(&parsed.text()), parsed);
+
+        // Path resolution skips empty env vars and checks VICTORY_CONTROLS_FILE -> VICTORY_HOME -> LOCALAPPDATA.
+        let p = controls_path(
+            Some("".into()),
+            Some(r"C:\Home".into()),
+            Some(r"C:\AppData".into()),
+        )
+        .unwrap();
+        assert_eq!(p, PathBuf::from(r"C:\Home\controls.txt"));
+        let p = controls_path(None, Some("".into()), Some(r"C:\AppData".into())).unwrap();
+        assert_eq!(p, PathBuf::from(r"C:\AppData\victory\controls.txt"));
+        let p = controls_path(
+            Some(r"D:\custom\controls.txt".into()),
+            Some(r"C:\Home".into()),
+            Some(r"C:\AppData".into()),
+        )
+        .unwrap();
+        assert_eq!(p, PathBuf::from(r"D:\custom\controls.txt"));
     }
 }

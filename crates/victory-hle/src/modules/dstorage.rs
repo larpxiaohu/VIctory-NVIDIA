@@ -33,6 +33,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use victory_formats::bcpack::{self, Tables};
+use victory_formats::bcpack_fast;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -907,6 +908,15 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// Multicore burst-scaling pool state (`VICTORY_DSTORAGE_MT=1`).
+    /// When unset, `steady_workers == burst_workers` so all workers behave
+    /// identically to baseline.
+    steady_workers: usize,
+    burst_workers: usize,
+    idle_workers: usize,
+    decode_helpers: VecDeque<Box<dyn FnOnce() + Send>>,
+    /// Diagnostic counters under `VICTORY_DSTORAGE_MT=1`: `(burst_jobs, helper_dispatches)`.
+    mt_stats: (u64, u64),
 }
 
 /// A queue's requests in the scheduler.
@@ -978,6 +988,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    steady_workers: 0,
+                    burst_workers: 0,
+                    idle_workers: 0,
+                    decode_helpers: VecDeque::new(),
+                    mt_stats: (0, 0),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -996,13 +1011,27 @@ fn scheduler() -> Option<&'static Scheduler> {
         // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
         // other programs' threads.
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
-        let workers = match number("VICTORY_DSTORAGE_WORKERS") {
+        let configured_workers = match number("VICTORY_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
             _ => victory_gpu::off_the_frames_cores(),
         };
-        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
+        let configured_priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
+        let (steady, workers, priority) = if let Some(explicit_cap) = dstorage_mt_cap() {
+            let hw = std::thread::available_parallelism().map_or(8, |n| n.get());
+            let (steady, burst) = mt_worker_counts(hw, configured_workers, explicit_cap);
+            // Keep decode/burst workers strictly below the frame threads' priority.
+            let mt_priority = configured_priority.min(-1);
+            (steady, burst, mt_priority)
+        } else {
+            (configured_workers, configured_workers, configured_priority)
+        };
+        {
+            let mut lanes = scheduler.lock();
+            lanes.steady_workers = steady;
+            lanes.burst_workers = workers;
+        }
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
@@ -1014,12 +1043,20 @@ fn scheduler() -> Option<&'static Scheduler> {
                             // SAFETY: this thread's own priority.
                             unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                         }
-                        work(scheduler)
+                        work(scheduler, i)
                     })
                     .is_ok()
             })
             .count();
         tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
+        if dstorage_mt_on() {
+            tracing::info!(
+                steady,
+                burst = started,
+                priority,
+                "dstorage: multicore burst decode and strip pipelining on (VICTORY_DSTORAGE_MT)"
+            );
+        }
         // Registered once the scheduler is made, so that asking never makes it.
         #[cfg(windows)]
         victory_gpu::last_file_streaming(in_flight);
@@ -1052,6 +1089,30 @@ fn in_flight_line(running: i64, waiting: i64, staged: u64) -> String {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Dispatches a Stage B BCPack reconstruction helper onto an already-warm
+    /// idle `dstorage` worker if and only if no queued reads are waiting and at
+    /// least one other worker is parked idle. Guaranteed deadlock-free because
+    /// waking workers always drain `decode_helpers` before pulling new reads.
+    fn try_dispatch_helper(
+        &self,
+        task: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), Box<dyn FnOnce() + Send>> {
+        if IN_FLIGHT[1].load(Ordering::Relaxed) > 0 {
+            return Err(task);
+        }
+        let mut lanes = self.lock();
+        if lanes.burst_workers <= 1
+            || lanes.idle_workers <= lanes.decode_helpers.len()
+            || IN_FLIGHT[1].load(Ordering::Relaxed) > 0
+        {
+            return Err(task);
+        }
+        lanes.decode_helpers.push_back(task);
+        lanes.mt_stats.1 += 1;
+        self.work.notify_one();
+        Ok(())
     }
 }
 
@@ -1178,17 +1239,39 @@ pub(crate) mod stream_log {
     }
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// A worker: runs Stage B decode helpers (when idle) or the next read of the
+/// most deserving queue.
+fn work(scheduler: &'static Scheduler, worker_idx: usize) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        // Always drain pending Stage B BCPack strip-reconstruction helpers first
+        // so dispatched helpers never deadlock behind queued reads.
+        if let Some(helper) = lanes.decode_helpers.pop_front() {
+            drop(lanes);
+            helper();
+            lanes = scheduler.lock();
+            continue;
+        }
+        let waiting = IN_FLIGHT[1].load(Ordering::Relaxed).max(0) as usize;
+        let loading = victory_gpu::frames_presented() < 60;
+        let job = if lanes.allow_worker(worker_idx, waiting, loading) {
+            let started = lanes.start();
+            if started.is_some() && worker_idx >= lanes.steady_workers {
+                lanes.mt_stats.0 += 1;
+            }
+            started
+        } else {
+            None
+        };
+        let Some(mut job) = job else {
+            lanes.idle_workers += 1;
             if buffers_on() && has_spares() {
                 let (guard, wait) = scheduler
                     .work
                     .wait_timeout(lanes, std::time::Duration::from_secs(2))
                     .unwrap_or_else(|e| e.into_inner());
                 lanes = guard;
+                lanes.idle_workers -= 1;
                 if wait.timed_out() {
                     drop(lanes);
                     drain_spares();
@@ -1196,6 +1279,7 @@ fn work(scheduler: &'static Scheduler) {
                 }
             } else {
                 lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                lanes.idle_workers -= 1;
             }
             continue;
         };
@@ -1206,7 +1290,7 @@ fn work(scheduler: &'static Scheduler) {
         // With `staging_next`, staging returns once the source file bytes are
         // read; decompression still runs on this worker.
         let (staging, mut released) = (job.staging, false);
-        let result = execute(&job.request, || {
+        let result = execute_with_scheduler(&job.request, Some(scheduler), || {
             if staging > 0 && staging_next() {
                 let mut lanes = scheduler.lock();
                 lanes.staged -= staging;
@@ -1237,6 +1321,21 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    /// Whether worker `worker_idx` may pull a queued read right now.
+    /// Steady workers (`0..steady_workers`) always run; burst workers ramp in
+    /// progressively as backlog grows (2 waiting reads per extra worker) or
+    /// immediately during initial pre-gameplay loading (`loading`).
+    fn allow_worker(&self, worker_idx: usize, waiting: usize, loading: bool) -> bool {
+        if worker_idx < self.steady_workers || self.steady_workers == 0 {
+            return true;
+        }
+        if loading && waiting > 0 {
+            return true;
+        }
+        let extra = worker_idx - self.steady_workers + 1;
+        waiting >= extra * 2
+    }
+
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
@@ -1252,6 +1351,7 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let (mt_burst, mt_helpers) = std::mem::take(&mut self.mt_stats);
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -1260,6 +1360,8 @@ impl Lanes {
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
+                mt_burst,
+                mt_helpers,
                 waiting,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
@@ -2233,7 +2335,16 @@ fn damaged_file(path: &str, offset: u64) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 /// `landed` is called once the source of a decoded read is read.
+#[cfg(test)]
 fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
+    execute_with_scheduler(request, None, landed)
+}
+
+fn execute_with_scheduler(
+    request: &Request,
+    scheduler: Option<&'static Scheduler>,
+    landed: impl FnOnce(),
+) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -2268,7 +2379,20 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    enum BcTables {
+        Baseline(&'static Tables),
+        Fast(&'static bcpack_fast::Tables),
+    }
+    let use_mt = dstorage_mt_on();
+    let tables = if bc != 0 {
+        if bcpack_fast_on() || use_mt {
+            Some(BcTables::Fast(bcpack_fast_tables()?))
+        } else {
+            Some(BcTables::Baseline(bcpack_tables()?))
+        }
+    } else {
+        None
+    };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
     // The console's order: zlib first, then BCPack.
@@ -2281,9 +2405,29 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(BcTables::Baseline(tables)) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(BcTables::Fast(tables)) => {
+            let res = if use_mt {
+                if let Some(sched) = scheduler {
+                    bcpack_fast::decode_pipelined(
+                        bc,
+                        &source,
+                        out,
+                        tables,
+                        bcpack_fast::PIPELINE_MIN_BLOCKS,
+                        |task| sched.try_dispatch_helper(task),
+                    )
+                } else {
+                    bcpack_fast::decode(bc, &source, out, tables)
+                }
+            } else {
+                bcpack_fast::decode(bc, &source, out, tables)
+            };
+            res.map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -2340,6 +2484,103 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+/// `VICTORY_DSTORAGE_MT` (off by default; unset or `0` = exact `rel/v2.1-rc2`
+/// path). When set to `1`, enables burst-scaling DirectStorage workers up to
+/// half the hardware threads (`available_parallelism() / 2`, clamped to
+/// `[steady, 16]`) at `THREAD_PRIORITY_BELOW_NORMAL (-1)` off the frame cores,
+/// fast zero-alloc BCPack decode (`bcpack_fast`), and 2-stage strip pipelining
+/// on large textures when another worker is idle. A value `>= 2` sets an
+/// explicit burst worker cap (still `>= steady`, `<= 16`).
+fn dstorage_mt_cap() -> Option<Option<usize>> {
+    static CAP: OnceLock<Option<Option<usize>>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = std::env::var("VICTORY_DSTORAGE_MT").ok()?;
+        let n = raw.trim().parse::<usize>().ok()?;
+        match n {
+            0 => None,
+            1 => Some(None),
+            k => Some(Some(k.min(16))),
+        }
+    })
+}
+
+#[cfg(not(test))]
+fn dstorage_mt_on() -> bool {
+    dstorage_mt_cap().is_some()
+}
+
+#[cfg(test)]
+static TEST_DSTORAGE_MT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn dstorage_mt_on() -> bool {
+    TEST_DSTORAGE_MT.load(Ordering::Relaxed) || dstorage_mt_cap().is_some()
+}
+
+/// Computes `(steady_workers, burst_workers)` from logical CPU count `hw`,
+/// configured base worker count `base` (4 in v2.1 launchers), and optional
+/// explicit burst cap. Never exceeds half the hardware threads (unless `base`
+/// itself was set higher) and never drops below `base` / 4 on 6-core CPUs.
+fn mt_worker_counts(hw: usize, base: usize, explicit_cap: Option<usize>) -> (usize, usize) {
+    let steady = base.max(1);
+    let half = (hw / 2).clamp(4, 16);
+    let target = explicit_cap.map_or(half, |c| c.clamp(1, 16).min(half.max(steady)));
+    let burst = steady.max(target);
+    (steady, burst)
+}
+
+/// Whether to use the ported fast/fixed BCPack decoder (`VICTORY_BCPACK_FAST=1`,
+/// off by default; unset = baseline `victory_formats::bcpack` untouched).
+#[cfg(not(test))]
+fn bcpack_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BCPACK_FAST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("dstorage: fast BCPack decoder on (VICTORY_BCPACK_FAST=1)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+static TEST_BCPACK_FAST: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn bcpack_fast_on() -> bool {
+    TEST_BCPACK_FAST.load(Ordering::Relaxed)
+}
+
+/// The BCPack format's constant tables for the fast/fixed decoder
+/// (`VICTORY_BCPACK_FAST=1`), parsed once for the process.
+fn bcpack_fast_tables() -> Result<&'static bcpack_fast::Tables, HRESULT> {
+    static TABLES: OnceLock<Result<bcpack_fast::Tables, String>> = OnceLock::new();
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    match TABLES.get_or_init(load_bcpack_fast_tables) {
+        Ok(tables) => Ok(tables),
+        Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
+            tracing::warn!("dstorage: fast BCPack requests fail: {why} (more at debug)");
+            Err(E_NOTIMPL)
+        }
+        Err(_) => {
+            tracing::debug!("dstorage: fast BCPack request failed: no tables");
+            Err(E_NOTIMPL)
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn load_bcpack_fast_tables() -> Result<bcpack_fast::Tables, String> {
+    bcpack_fast::Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+}
+
+#[cfg(test)]
+fn load_bcpack_fast_tables() -> Result<bcpack_fast::Tables, String> {
+    let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
+    let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
+    bcpack_fast::Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -2754,7 +2995,7 @@ fn into_destination(
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
-            victory_gpu::kernel_will_write(request.destination as usize, len);
+            victory_gpu::stream_memory_written(request.destination as usize, len, false);
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
@@ -3371,6 +3612,11 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            steady_workers: 0,
+            burst_workers: 0,
+            idle_workers: 0,
+            decode_helpers: VecDeque::new(),
+            mt_stats: (0, 0),
         }
     }
 
@@ -3521,6 +3767,158 @@ mod tests {
     #[test]
     fn bcpack_requests_unpack_into_the_destination() {
         with_test_tables();
+        let mut contents = pattern(100);
+        contents.extend_from_slice(&BC4_STREAM);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 16];
+        enqueue(queue, &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, bc4_blocks());
+    }
+
+    /// One synthetic BC2 block: zero predictor/residuals, explicit alpha 8,
+    /// black endpoints and rank-zero colour indices (code 2 for every pixel).
+    /// Encoded with uniform test models, independently of the built-in tables.
+    /// Adapted from wish131400 (`b5327115a`), exercised under `VICTORY_BCPACK_FAST=1`.
+    #[test]
+    fn bc2_requests_support_file_memory_and_zlib_sources() {
+        with_test_tables();
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_BCPACK_FAST.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _guard = Guard(TEST_BCPACK_FAST.swap(true, Ordering::Relaxed));
+        let packed = [
+            0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4,
+            1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+            2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
+            2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 4,
+            4, 4, 4, 4, 5, 5, 1, 1, 4, 16, 4, 1, 1, 0, 0, 1,
+            8, 1, 2, 2, 2, 2, 0, 0, 0, 0, 0, 1, 1, 2, 9, 2,
+            3, 3, 2, 2, 5, 17, 5, 2, 2, 0, 0,
+        ];
+        let expected = [
+            0x88u8, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa,
+        ];
+        for memory in [false, true] {
+            for zlib in [false, true] {
+                let source = if zlib {
+                    compress_zlib(&packed)
+                } else {
+                    packed.to_vec()
+                };
+                let (_dir, file) = file_with(&source);
+                let (queue, array) = (new_queue(u64::from(memory)), status_array(1));
+                let mut out = [0xa5u8; 16];
+                let options = (2 << 1)
+                    | if memory { MEMORY_SOURCE } else { 0 }
+                    | if zlib { ZLIB } else { 0 };
+                let origin = if memory { source.as_ptr().cast() } else { file };
+                let mut r = request(
+                    options,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                    origin,
+                    0,
+                    source.len(),
+                );
+                r.intermediate_size = packed.len() as u32;
+                enqueue(queue, &r);
+                enqueue_status(queue, array, 0);
+                void(queue, 0x30);
+                assert_eq!(wait(array, 0), S_OK, "memory={memory} zlib={zlib}");
+                assert_eq!(out, expected, "memory={memory} zlib={zlib}");
+            }
+        }
+    }
+
+    #[test]
+    fn bcpack_fast_matches_baseline_on_bc4_stream() {
+        with_test_tables();
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_BCPACK_FAST.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _guard = Guard(TEST_BCPACK_FAST.swap(true, Ordering::Relaxed));
+        let mut contents = pattern(100);
+        contents.extend_from_slice(&BC4_STREAM);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 16];
+        enqueue(queue, &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, bc4_blocks());
+    }
+
+    #[test]
+    fn mt_worker_counts_scale_within_half_cores_and_never_below_base() {
+        // 4c/8t: steady 4, burst 4 (half = 4)
+        assert_eq!(mt_worker_counts(8, 4, None), (4, 4));
+        // 6c/12t: steady 4, burst 6 (half = 6, never below today's 4)
+        assert_eq!(mt_worker_counts(12, 4, None), (4, 6));
+        // 8c/16t (9800X3D): steady 4, burst 8 (half = 8)
+        assert_eq!(mt_worker_counts(16, 4, None), (4, 8));
+        // 12c/24t: steady 4, burst 12 (half = 12)
+        assert_eq!(mt_worker_counts(24, 4, None), (4, 12));
+        // 16c/32t: steady 4, burst 16 (half = 16)
+        assert_eq!(mt_worker_counts(32, 4, None), (4, 16));
+        // 32c/64t: capped at 16
+        assert_eq!(mt_worker_counts(64, 4, None), (4, 16));
+        // Explicit cap respects steady floor and half-core bound
+        assert_eq!(mt_worker_counts(16, 4, Some(6)), (4, 6));
+        assert_eq!(mt_worker_counts(16, 4, Some(2)), (4, 4));
+        assert_eq!(mt_worker_counts(16, 4, Some(12)), (4, 8));
+    }
+
+    #[test]
+    fn allow_worker_ramps_burst_workers_progressively_and_during_load() {
+        let mut l = lanes(STAGING);
+        l.steady_workers = 4;
+        l.burst_workers = 8;
+        // Steady workers 0..4 always allowed.
+        for w in 0..4 {
+            assert!(l.allow_worker(w, 1, false));
+        }
+        // During gameplay (loading = false), burst workers 4..8 ramp at 2, 4, 6, 8 waiting.
+        assert!(!l.allow_worker(4, 1, false));
+        assert!(l.allow_worker(4, 2, false));
+        assert!(!l.allow_worker(5, 3, false));
+        assert!(l.allow_worker(5, 4, false));
+        assert!(!l.allow_worker(7, 7, false));
+        assert!(l.allow_worker(7, 8, false));
+        // During initial world load (loading = true), all burst workers engage on any backlog.
+        for w in 4..8 {
+            assert!(l.allow_worker(w, 1, true));
+            assert!(!l.allow_worker(w, 0, true));
+        }
+        // Unset mode (steady == burst == 4): all workers allowed unconditionally.
+        l.steady_workers = 4;
+        l.burst_workers = 4;
+        for w in 0..4 {
+            assert!(l.allow_worker(w, 0, false));
+        }
+    }
+
+    #[test]
+    fn dstorage_mt_defaults_off_and_decodes_bc4_identically() {
+        assert!(!dstorage_mt_on());
+        with_test_tables();
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_DSTORAGE_MT.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _guard = Guard(TEST_DSTORAGE_MT.swap(true, Ordering::Relaxed));
         let mut contents = pattern(100);
         contents.extend_from_slice(&BC4_STREAM);
         let (_dir, file) = file_with(&contents);

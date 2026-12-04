@@ -1,4 +1,4 @@
-# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
+﻿# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
@@ -35,10 +35,11 @@ param(
     [switch]$FrameGenReady,
     # (The default now; still taken.)
     [switch]$NoFrameGenReady,
-    # Which frame generation: auto (DLSS Frame Generation where it runs, else AMD's FSR 3), dlss, or fsr (FSR 3
-    # even on an RTX 40/50; 2X only). FSR 3 needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else
-    # amd-sdk\FidelityFX\bin here, where Get-AMD-FSR.cmd puts them) and DLSS upscaling on either console.
-    [ValidateSet('auto', 'dlss', 'fsr')][string]$FgType = 'auto',
+    # Which frame generation: auto (DLSS Frame Generation where it runs, else AMD's FSR 3), dlss, fsr (FSR 3
+    # even on an RTX 40/50; 2X only), or vfg (optional NVIDIA Video Effects, 2X-6X on RTX + CUDA 12). FSR 3
+    # needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else amd-sdk\FidelityFX\bin here, where Get-AMD-FSR.cmd
+    # puts them) and DLSS upscaling on either console.
+    [ValidateSet('auto', 'dlss', 'fsr', 'vfg')][string]$FgType = 'auto',
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
     # begins as soon as the last is done. 30: the title's own rate.
     [ValidateRange(1, 1000)][int]$Fps = 1000,
@@ -158,7 +159,13 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     $FrameGen = $menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$'
     if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$menu['VICTORY_MENU_FRAMEGEN'] }
 }
-if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
+if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr', 'vfg') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
+# AMD FidelityFX FSR 3 frame generation generates at most one frame per rendered frame (2X max).
+# Cap before choosing VICTORY_TEXTURE_ROOM_PERCENT so FSR never gets DLSS 3X-6X's tighter 74% budget.
+if ($FgType -eq 'fsr' -and $FrameGen -and $timesWanted -gt 2) {
+    $timesWanted = 2
+    Write-Host 'FSR: 2X MAX (capped from higher frame generation multiplier).'
+}
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
     # Submission and copy machinery
@@ -353,6 +360,12 @@ $settings = @{
     # A preload (-Preload, F1's PRELOAD SHADERS) builds only the pipelines earlier runs drew with into the driver's
     # cache, not all ~88k known ones: minutes instead of half an hour after a shader change. '0' for all.
     VICTORY_PRELOAD_USED = '1'
+    # v2.2: shaders checked before each start (apps\victory\src\play.rs auto_preload). The run writes what its shaders
+    # were made for (translator and its switches, card, driver) beside the pipeline library; when that, or this
+    # victory.exe, differs from what the last finished preload prepared, the next start first rebuilds the pipelines
+    # earlier runs drew with (`victory preload --used --auto`), so a new build or driver does not stutter in the world.
+    # Stopped half way, it runs again at the next start. '0' turns it off.
+    VICTORY_PRELOAD_AUTO = '1'
     # v2.1: the changes that passed on 3-4 Dec (RTX 4070 12 GB, 31 GB RAM, mode 3; BOAT and HEAVY against the load
     # baselines). Each one off with NAME=0 in victory-settings.txt (an empty value also unsets it).
     # Title threads capped at normal priority, audio's time critical kept (Darner PR #199): 2 runs, BOAT turn 28.6 -> 31.3 / 33.3 fps, turn frames > 50 ms 28 -> 6 / 1, HEAVY +1-4 %, no audio warnings. Its 0 is the cap: 'off' or an empty value turns it off.
@@ -388,6 +401,15 @@ $settings = @{
     # shrunk when RAM runs low, STAGING_NEXT off): HEAVY 40.3 / 40.7 fps, turn frames > 50 ms 0, peak RAM as v2.1.
     VICTORY_DSTORAGE_BUFFERS = '1'
     VICTORY_DSTORAGE_STEADY = '1'
+    # v2.2: the changes that passed on 4 Dec (same PC, BOAT and HEAVY against v2.1). Each one off with NAME=0 in
+    # victory-settings.txt.
+    # The texture pass's independent per-slot work spread over worker threads.
+    VICTORY_TEXPAR = '1'
+    # Dynamic descriptor references kept lock-free per list, retired in batches.
+    VICTORY_KEEP_REF_LOCAL = '1'
+    # Frames in flight paced so the submit thread no longer waits on the relay lock: HEAVY turn frames > 50 ms 7 -> 0,
+    # longest 73 -> 30 ms.
+    VICTORY_FLIGHT_PACE = '1'
 }
 # The 8 GB profile: switches that go over the ones above on a card with less than $card8BelowMB MB of its own
 # (dedicated) memory (the limit is in scripts\launch-checks.ps1), or with -Card8GB. What the F1 menu saved and -More
@@ -414,9 +436,14 @@ $ram16Settings = [ordered]@{
 $adapter = if ($menu['VICTORY_ADAPTER']) { $menu['VICTORY_ADAPTER'] } elseif ($More.VICTORY_ADAPTER) { $More.VICTORY_ADAPTER } else { $env:VICTORY_ADAPTER }
 $gpuName = if ($checks) { Get-CardOwnMB $adapter -NameOnly }
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
+$vfgDir = if ($checks) { Get-VfgDir $repo } elseif ($env:VICTORY_VFG_RUNTIME) { $env:VICTORY_VFG_RUNTIME } else { Join-Path $repo 'nvidia-sdk\vfg' }
+$hasVfgFiles = if ($checks) { Test-VfgFiles $vfgDir } else { Test-Path -LiteralPath (Join-Path $vfgDir 'NVVideoEffects.dll') -PathType Leaf }
+$fgAsked = $FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)
+$autoVfg = $checks -and $FgType -eq 'auto' -and $fgAsked -and $hasVfgFiles -and (Test-VfgAutoCard $gpuName)
+$effectiveFgType = if ($autoVfg) { 'vfg' } else { $FgType }
 if ($checks) {
     $fx = Get-FsrDir $repo
-    if ($FrameGen -or $FrameGenReady -or $noDlss) { Initialize-FsrFiles $gpuName $FgType $fx }
+    if ($noDlss -or ($effectiveFgType -ne 'vfg' -and ($FrameGen -or $FrameGenReady))) { Initialize-FsrFiles $gpuName $effectiveFgType $fx }
 }
 if ($noDlss) {
     if ($reportDetails) { $launchReasons += 'Card without DLSS: Series S upscaling, frame generation off.' }
@@ -441,8 +468,10 @@ if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
         # Upscalings DLSS answers "out of VRAM" (a warning; 0-214 a run in mode 3) kept, not thrown away for a stale frame
         $settings.VICTORY_DLSS_VRAM_WARNING_KEPT = '1'
-        if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
-        elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
+        if ($effectiveFgType -ne 'vfg') {
+            if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
+            elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
+        }
         # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
         # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
         # is left a fifth of the budget; ready but off, a little less is held back.
@@ -464,7 +493,7 @@ if ($Dlss -ne 'off') {
 }
 # AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
 # auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
-if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
+if ($effectiveFgType -in 'auto', 'fsr' -and $fgAsked) {
     if (-not $checks) {
         $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else { Join-Path $repo 'amd-sdk\FidelityFX\bin' }
     }
@@ -477,9 +506,23 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
         Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
         Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
     }
-    if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
+    if ($effectiveFgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
     if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' } }
+}
+if ($effectiveFgType -eq 'vfg') {
+    $settings.Remove('VICTORY_FRAMEGEN')
+    $settings.Remove('VICTORY_FRAMEGEN_X')
+    $settings.Remove('VICTORY_FSR_FRAMEGEN')
+    $settings.VICTORY_VFG_X = if ($FrameGen) { [string]$timesWanted } else { '0' }
+    $settings.VICTORY_VFG_QUALITY = '1'
+    if ($hasVfgFiles) {
+        $settings.VICTORY_VFG_RUNTIME = (Resolve-Path -LiteralPath $vfgDir).ProviderPath
+    } else {
+        if ($reportDetails) { $launchReasons += 'NVIDIA VFG runtime files missing.' }
+        Write-Host "No NVIDIA VFG runtime files in ${vfgDir}: Get-NVIDIA-VFG.cmd in the repository folder fetches"
+        Write-Host 'official NVIDIA nvidia-vfx 0.2.0.0 runtime files (about 210 MB, once); VICTORY_VFG_RUNTIME names another folder.'
+    }
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 elseif ($fpsWanted -ge 1000) {
@@ -518,12 +561,22 @@ if ($checks) {
     $cacheNamed = if ($menu['VICTORY_CACHE_DIR']) { $menu['VICTORY_CACHE_DIR'] } elseif ($More.VICTORY_CACHE_DIR) { $More.VICTORY_CACHE_DIR } else { $env:VICTORY_CACHE_DIR }
     try {
         $readings = Get-LaunchReadings $gameDir (Get-CacheDir $cacheNamed $repo)
-        $checkLines = @(Format-LaunchChecks $readings ($FrameGen -and $FgType -ne 'fsr') $cardMB $card8On $card8How)
+        $checkLines = @(Format-LaunchChecks $readings ($FrameGen -and $effectiveFgType -notin 'fsr', 'vfg') $cardMB $card8On $card8How)
         # For the log: what was read (0 or empty: not read).
         $checkRead = 'ram_mb={0} commit_mb={1} card_mb={2} hags={3} battery={4} power_saver={5} cold={6}' -f $readings.RamMB, $readings.CommitMB, $cardMB, $readings.Hags, [int]$readings.OnBattery, [int]$readings.PowerSaver, $(if ($null -eq $readings.Cold) { '' } else { [int]$readings.Cold })
     }
     catch { }
 }
+# The pipeline library's folder (apps\victory\src\warm.rs folder(): the cache folder's 'pipelines'), for the shader check
+# before the start. Unknown (no launch-checks.ps1): the check is left to victory.exe (`preload --used --auto`).
+$libDir = $null
+try {
+    if ($checks) {
+        if (-not $cacheNamed) { $cacheNamed = if ($menu['VICTORY_CACHE_DIR']) { $menu['VICTORY_CACHE_DIR'] } elseif ($More.VICTORY_CACHE_DIR) { $More.VICTORY_CACHE_DIR } else { $env:VICTORY_CACHE_DIR } }
+        $cacheDir = Get-CacheDir $cacheNamed $repo
+        if ($cacheDir) { $libDir = Join-Path $cacheDir 'pipelines' }
+    }
+} catch { }
 Set-WindowsReadDefaults $settings ([Environment]::OSVersion.Version.Build)
 $smallRamWindows = $false
 $smallRamRequest = if ($menu.Contains('VICTORY_SMALL_RAM_WINDOWS')) { $menu['VICTORY_SMALL_RAM_WINDOWS'] } else { $env:VICTORY_SMALL_RAM_WINDOWS }
@@ -559,6 +612,12 @@ if ($noDlss) {
         $settings.Remove($key)
     }
 }
+if ($effectiveFgType -eq 'vfg' -and $settings.VICTORY_DLSS -ne '1') {
+    if (-not $SeriesS) { Write-Host "NVIDIA VFG with the game's own upscaler uses the Series S profile." }
+    $SeriesS = $true
+    $settings.Remove('VICTORY_NATIVE_1440P')
+    $settings.Remove('VICTORY_RENDER_1080P')
+}
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (VICTORY_MENU_ARGS below, once the game's path is whole).
@@ -566,6 +625,7 @@ $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
 $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
+if ($effectiveFgType -eq 'vfg') { $settings.VICTORY_MENU_FRAMEGEN = $settings.VICTORY_VFG_X }
 $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
@@ -586,6 +646,36 @@ if (-not (Test-Path $victory)) {
     if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
 }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
+# VICTORY_PRELOAD_AUTO=1: whether the shaders need rebuilding before this start, read from the stamps beside the
+# library alone (no card open here), as known::auto_preload in crates\victory-gpu\src\pipeline\known.rs does it.
+# 'run: <why>' (victory.exe then compares again with the card open, and ends at once when nothing changed),
+# 'skip: <why>', or 'none: <why>' (nothing to rebuild: no earlier run has drawn yet).
+function Get-ShaderPreloadNeed([string]$LibDir, [string]$Victory) {
+    if (-not $LibDir) { return 'run: the cache folder was not found here (victory.exe checks)' }
+    $known = Join-Path $LibDir 'known-pipelines.bin'
+    if (-not (Test-Path -LiteralPath $known)) { return 'none: no earlier run on this PC yet (the first load makes them)' }
+    $read = {
+        param($file)
+        $path = Join-Path $LibDir $file
+        if (-not (Test-Path -LiteralPath $path)) { return $null }
+        $s = @{ fingerprint = ''; exe = '' }
+        foreach ($line in Get-Content -LiteralPath $path -ErrorAction SilentlyContinue) {
+            if ($line -match '^(fingerprint|exe)=(.*)$') { $s[$Matches[1]] = $Matches[2].Trim() }
+        }
+        if ($s.fingerprint) { $s } else { $null }
+    }
+    $prepared = & $read 'preload-prepared.txt'
+    $opened = & $read 'preload-opened.txt'
+    # This program as known::exe_id() writes it: the path in lower case, its size, and its time in whole seconds.
+    $fi = Get-Item -LiteralPath $Victory
+    $exe = '{0} {1} {2}' -f $fi.FullName.ToLowerInvariant(), $fi.Length, ([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeSeconds()
+    if (-not $prepared) { return 'run: no finished shader rebuild is recorded for this cache' }
+    if ($prepared.exe -ne $exe) { return 'run: a different victory.exe from the last rebuild (an update, or another fork or build was played)' }
+    if ($opened -and $opened.exe -eq $exe -and $opened.fingerprint -ne $prepared.fingerprint) {
+        return 'run: the last run''s shaders differed (a setting or the graphics driver changed)'
+    }
+    return 'skip: ready for this build, card and driver'
+}
 function Initialize-D3D12Runtime([int]$WindowsBuild, [string]$ExeDir) {
     if ($WindowsBuild -ge 22000) { return }
     try {
@@ -610,7 +700,7 @@ $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
 $given.Exe = $Exe
 $settings.VICTORY_MENU_ARGS = Format-RestartArgs $given $More
 # Switches left over in this window are cleared; path settings and the named card stay (victory.toml gives the paths otherwise).
-$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_RAM16_PROFILE', 'VICTORY_SMALL_RAM_WINDOWS', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
+$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_RAM16_PROFILE', 'VICTORY_SMALL_RAM_WINDOWS', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_VFG_RUNTIME'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 if ($menuRestart) { $env:VICTORY_MENU_RESTART = $menuRestart }
@@ -638,6 +728,20 @@ try {
         $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, ((Get-Date) - $began).TotalMinutes
         $writer.WriteLine("# $said"); Write-Host $said
         if ($preloadThen) { Write-Host $preloadThen }
+    }
+    elseif ($settings.VICTORY_PRELOAD_AUTO -eq '1') {
+        $need = Get-ShaderPreloadNeed $libDir $victory
+        $writer.WriteLine("# shaders: $need")
+        if ($need -like 'run:*') {
+            Write-Host "Shaders need rebuilding before the game starts ($($need.Substring(4).Trim()))."
+            Write-Host 'Rebuilding the shaders your earlier runs used (about 5-10 minutes after an update or after playing another build; closing this window just runs it again next start).'
+            $began = Get-Date
+            & $victory preload ([IO.Path]::GetDirectoryName($Exe)) --used --auto 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
+            $how = if ($LASTEXITCODE -eq 0) { 'done' } else { "ended with code $LASTEXITCODE" }
+            $said = 'Shader check {0} after {1:N1} min. Starting the game.' -f $how, ((Get-Date) - $began).TotalMinutes
+            $writer.WriteLine("# $said"); Write-Host $said
+        }
+        elseif ($need -like 'skip:*') { Write-Host "Shaders: $($need.Substring(5).Trim())." }
     }
 }
 finally { Pop-Location }

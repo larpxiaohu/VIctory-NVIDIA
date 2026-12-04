@@ -314,6 +314,18 @@ static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
 
 fn mouse_input(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    if victory_gpu::mapper::enabled() {
+        let devices = [
+            RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd },
+            // Passive background delivery preserves physical release edges and keypad scan codes.
+            RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: 0x100, hwndTarget: hwnd },
+        ];
+        // SAFETY: two device descriptions of the size given.
+        if unsafe { RegisterRawInputDevices(devices.as_ptr(), 2, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+            tracing::warn!("raw mapper input could not be registered: no mouse look or raw scan codes");
+        }
+        return;
+    }
     let device = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd };
     // SAFETY: one device description of the size given.
     if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
@@ -321,25 +333,53 @@ fn mouse_input(hwnd: HWND) {
     }
 }
 
-/// Movement of the mouse from a `WM_INPUT` message.
+/// Movement of the mouse (and raw keyboard/wheel in mapper mode) from a `WM_INPUT` message.
 fn raw_mouse(lparam: LPARAM) {
-    use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE};
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
+        RIM_TYPEMOUSE,
+    };
     // SAFETY: room for one input of the size given; the system fills it.
     unsafe {
         let mut input: RAWINPUT = std::mem::zeroed();
         let mut size = size_of::<RAWINPUT>() as u32;
         let got = GetRawInputData(lparam as HRAWINPUT, RID_INPUT, (&raw mut input).cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32);
+        if got == u32::MAX {
+            return;
+        }
+        if victory_gpu::mapper::enabled() {
+            // (0x1: MOUSE_MOVE_ABSOLUTE, a tablet or a remote desktop: left alone.)
+            if input.header.dwType == RIM_TYPEMOUSE && input.data.mouse.usFlags & 0x1 == 0 {
+                victory_gpu::mapper::mouse_moved(input.data.mouse.lLastX, input.data.mouse.lLastY);
+                if input.data.mouse.Anonymous.Anonymous.usButtonFlags & 0x400 != 0 {
+                    victory_gpu::mapper::wheel(
+                        input.data.mouse.Anonymous.Anonymous.usButtonData as i16,
+                    );
+                }
+            } else if input.header.dwType == RIM_TYPEKEYBOARD {
+                let key = input.data.keyboard;
+                victory_gpu::mapper::keyboard_event(
+                    key.MakeCode,
+                    key.Flags & 2 != 0,
+                    key.Flags & 1 == 0,
+                );
+            }
+            return;
+        }
         // (0x1: MOUSE_MOVE_ABSOLUTE, a tablet or a remote desktop: left alone.)
-        if got != u32::MAX && input.header.dwType == RIM_TYPEMOUSE && input.data.mouse.usFlags & 0x1 == 0 {
+        if input.header.dwType == RIM_TYPEMOUSE && input.data.mouse.usFlags & 0x1 == 0 {
             crate::modules::gameinput::fox_input::mouse_moved(input.data.mouse.lLastX, input.data.mouse.lLastY);
         }
     }
 }
 
 fn capture_mouse(hwnd: HWND, active: bool) {
+    let mapper = victory_gpu::mapper::enabled();
     let fox = victory_gpu::foxhound::enabled();
-    if !fox && !enabled("VICTORY_MOUSE_CAPTURE") { return; }
-    let active = active && (!fox || super::gameinput::fox_input::fox_capture());
+    if !mapper && !fox && !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    let active = active
+        && (!mapper || super::gameinput::mapper_input::mapper_capture())
+        && (!fox || super::gameinput::fox_input::fox_capture());
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
@@ -844,9 +884,12 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     // Refresh capture on the window thread when F1 or a live file edit changes mouse look.
     const FOX_CAPTURE_TIMER: usize = 0x464F584D;
-    if victory_gpu::foxhound::enabled() {
+    if victory_gpu::mapper::enabled() || victory_gpu::foxhound::enabled() {
         if matches!(message, wm::WM_KILLFOCUS | wm::WM_NCDESTROY) && victory_gpu::foxhound::modes_enabled() {
             victory_gpu::foxhound::rearm();
+        }
+        if message == wm::WM_NCDESTROY && victory_gpu::mapper::enabled() {
+            super::gameinput::mapper_input::disconnected();
         }
         match message {
             wm::WM_INPUT => raw_mouse(lparam),

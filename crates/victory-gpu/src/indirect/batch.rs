@@ -94,7 +94,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
-            // The console supplies only X for mesh dispatches.
+#if MESH_X11 == 2
+            // Loose (216bca964): the console supplies only X for mesh dispatches.
             if (record[0] > 65535u) {
                 record[0] = 0;
                 record[1] = 0;
@@ -105,6 +106,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             asked = record[0];
             cost = record[0] * 128u;
+#else
+            if (record[0] > 65535u) {
+                record[0] = 0;
+                record[1] = 0;
+                record[2] = 0;
+            }
+#if MESH_X11 == 1
+            if (record[0] > 0u && record[1] == 0u && record[2] == 0u) {
+                record[1] = 1u;
+                record[2] = 1u;
+            }
+#endif
+            asked = record[0];
+            record[1] = min(record[1], 1u);
+            record[2] = min(record[2], 1u);
+            cost = record[0] * record[1] * record[2] * 128u;
+#endif
         }
         cost *= job.x >> 16;
     }

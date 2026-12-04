@@ -147,7 +147,7 @@ fn config() -> Option<Arc<Bindings>> {
 }
 
 pub(crate) fn enabled() -> bool {
-    !victory_gpu::foxhound::enabled() && config().is_some()
+    !victory_gpu::mapper::enabled() && !victory_gpu::foxhound::enabled() && config().is_some()
 }
 
 #[derive(Default)]

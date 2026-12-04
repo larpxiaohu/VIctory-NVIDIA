@@ -600,6 +600,26 @@ fn batches() -> u8 {
     })
 }
 
+/// Whether an open `VICTORY_INDIRECT_BATCH>=2` batch ends before an indirect
+/// execution whose argument range shaders were declared to write since the
+/// batch opened (`VICTORY_INDIRECT_BATCH_BREAK=1`; OFF by default;
+/// ported from Darner 4938c39 by kisekinopureya).
+///
+/// The title's meshlet culling runs `CS_BatchCullMeshlets`,
+/// `CS_BatchCullPreSkinnedMeshlets_Prev`, and `CS_BatchCullInitArgs` as
+/// indirect dispatches over one argument buffer with no barrier between them;
+/// clamped in one batch, the last read stale arguments before the first two
+/// had written them. Left OFF by default after rc1 (with this ON) hit a GPU
+/// TDR (LiveKernelEvent 141) on BOAT gameplay entry; opt in with `=1`.
+fn parse_batch_break(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1")
+}
+
+fn batch_break() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_batch_break(std::env::var("VICTORY_INDIRECT_BATCH_BREAK").ok().as_deref()))
+}
+
 /// Range-aware batched clamps (upstream 70fddbac, no timing reported).
 /// Off by default. With the launcher's mode 2, KEEP can change at each
 /// indirect execution during an in-run A/B. Mode 3 opts in unconditionally.
@@ -941,7 +961,7 @@ pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
-    unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    unwatched: std::collections::HashMap<u64, (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     last_spans: usize,
 }
 
@@ -1158,6 +1178,23 @@ const GROW_KEEP_FREE: u64 = 512 << 20;
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+
+/// Next queue action after an unchanged post-upload recheck: always preserves
+/// every remaining step of [`RECHECK_FRAMES`] so late non-aliased CPU or
+/// DirectStorage fills (>4 frames after upload) are never dropped.
+fn next_recheck_told(
+    frame: u64,
+    at: u64,
+    len: u64,
+    print: u64,
+    looks: u8,
+    uploaded: u64,
+) -> crate::descriptor::host::Told {
+    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+        Some(wait) => crate::descriptor::host::Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+        None => crate::descriptor::host::Told::Done(None),
+    }
+}
 
 /// Slots with no host texture at all admitted just over the 72% room line.
 pub(crate) static HEAP_TEXTURES_FIRST_FULL: AtomicU64 = AtomicU64::new(0);
@@ -1485,6 +1522,7 @@ impl Tells<'_> {
     /// the slots due meanwhile on another thread finds few of these told
     /// late.
     const BATCH: usize = 64;
+    const BATCH_SNAPSHOT: usize = 256;
 
     fn tell(&mut self, index: u32, write: u64, what: crate::descriptor::host::Told) {
         use crate::descriptor::host::Told;
@@ -1496,12 +1534,16 @@ impl Tells<'_> {
                     host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
                 }
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
+                Told::ParkAway(frame, most, immediate) => {
+                    host.texture_slot_park_away(index, write, frame, most, immediate);
+                }
                 Told::Held(due) => host.texture_slot_held(index, write, due),
             });
             return;
         }
         self.told.push((index, write, crate::frame::current(), what));
-        if self.told.len() >= Self::BATCH {
+        let limit = if crate::descriptor::host::queue_snapshot() { Self::BATCH_SNAPSHOT } else { Self::BATCH };
+        if self.told.len() >= limit {
             self.flush();
         }
     }
@@ -1697,12 +1739,16 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
-    let look = |index: u32| {
+    let look = |batch: &mut Option<crate::descriptor::host::QueueFlusher<'_>>, index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let (view, _refs) = host.mirror(index, heap.handle(index)?, true)?;
+        let handle = heap.handle(index)?;
+        let (view, _refs) = match batch.as_mut() {
+            Some(batch) => batch.mirror(index, handle, true)?,
+            None => host.mirror(index, handle, true)?,
+        };
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
@@ -1717,8 +1763,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     const AT_A_TIME: usize = 256;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
+    let batch_on = crate::descriptor::host::queue_snapshot();
     crate::land::each_view(false, parts.len(), &|n| {
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
+        let mut batch = batch_on.then(|| crate::descriptor::host::QueueFlusher::new(host));
+        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(&mut batch, index))).collect();
         let _ = found[n].set(looked);
     });
     if alive
@@ -1769,7 +1817,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     });
     let mut found = Vec::with_capacity(spans.len());
     if every > 1 {
-        let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
+        let mut next_unwatched = std::collections::HashMap::with_capacity_and_hasher(unwatched.len(), Default::default());
         for (_, (shadow, from, to)) in spans {
             if shadow.unwatched() {
                 let id = shadow.id();
@@ -1995,6 +2043,93 @@ impl State {
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.targets.clear();
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let bind_cache = *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"));
+        if crate::host::fast_alloc() && handles.len() <= 8 {
+            let mut views: [(Option<&'static ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>); 8] =
+                [const { (None, None) }; 8];
+            let mut keys: [TargetKey; 8] = [TargetKey::default(); 8];
+            let mut count = 0usize;
+            for &h in handles {
+                let Some(record) = crate::descriptor::rtv_record(h) else {
+                    once!(
+                        handle = format_args!("{h:#x}"),
+                        "render target without a recorded view"
+                    );
+                    continue;
+                };
+                let Some(texture) = crate::resource::host_resource(record.resource) else {
+                    let null = record
+                        .desc()
+                        .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
+                    if let Some(desc) = null {
+                        views[count] = (None, Some(desc));
+                        keys[count] = (0, record.key());
+                        count += 1;
+                    }
+                    continue;
+                };
+                self.targets.push(record.resource as usize);
+                #[cfg(feature = "diagnostics")]
+                crate::capture::note_target(record.resource);
+                views[count] = (Some(texture), record.desc());
+                keys[count] = (texture.as_raw() as usize, record.key());
+                count += 1;
+            }
+            self.depth = 0;
+            self.depth_state = DEPTH_WRITE;
+            let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+                let texture = crate::resource::host_resource(record.resource)?;
+                self.depth = record.resource as usize;
+                self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+                if crate::resource::depth_and_unordered(record.resource) {
+                    crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::capture::note_target(record.resource);
+                Some((texture, record))
+            });
+            let views = &views[..count];
+            let keys = &keys[..count];
+            if crate::host::card_times::on() {
+                // SAFETY: plain queries of live host textures.
+                let widths = views.iter().filter_map(|(texture, _)| *texture).map(|t| unsafe { t.GetDesc() }.Width);
+                self.card_target = crate::host::card_times::draw_kind(widths, dsv.is_some());
+            }
+            let dsv_key = dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key()));
+            if bind_cache
+                && self.host_targets.as_ref().is_some_and(|(prev_keys, prev_dsv)| {
+                    prev_keys.as_slice() == keys && *prev_dsv == dsv_key
+                })
+            {
+                return;
+            }
+            match &mut self.host_targets {
+                Some((prev_keys, prev_dsv)) => {
+                    prev_keys.clear();
+                    prev_keys.extend_from_slice(keys);
+                    *prev_dsv = dsv_key;
+                }
+                slot @ None => {
+                    *slot = Some((keys.to_vec(), dsv_key));
+                }
+            }
+            let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+            let mut rtvs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+            for (dst, &(texture, ref desc)) in rtvs.iter_mut().zip(views.iter()) {
+                *dst = host.rtv(texture, desc.as_ref());
+            }
+            // SAFETY: an open list; the views were just made.
+            unsafe {
+                list.list.OMSetRenderTargets(
+                    views.len() as u32,
+                    (!views.is_empty()).then_some(rtvs.as_ptr()),
+                    false,
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            };
+            return;
+        }
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
         for &h in handles {
@@ -2046,10 +2181,7 @@ impl State {
             self.card_target = crate::host::card_times::draw_kind(widths, dsv.is_some());
         }
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
-        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref() == Some(&now)
-        {
+        if bind_cache && self.host_targets.as_ref() == Some(&now) {
             return;
         }
         self.host_targets = Some(now);
@@ -2305,23 +2437,27 @@ impl State {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        let mut addresses: Few<u64, 16> = Few::default();
+        let mut constants: Few<u32, 32> = Few::default();
         // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
+        let mut written: Few<u64, 8> = Few::default();
+        for u in &t.used {
+            if u.kind == ResourceType::Uav && u.root == RootType::Descriptor
+                && let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(u.slot))
+            {
+                written.push(address);
+            }
+        }
         for root in self.roots_ref(compute) {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
                 Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
-                Root::Constants(values) => constants.extend_from_slice(values),
+                Root::Constants(values) => {
+                    for &v in values {
+                        constants.push(v);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2535,18 +2671,21 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut heap_count = 0usize;
             if let Some(h) = view_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[heap_count] = Some(h);
+                heap_count += 1;
             }
             if let Some(h) = sampler_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[heap_count] = Some(h);
+                heap_count += 1;
             }
-            if !heaps.is_empty() {
+            if heap_count > 0 {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { l.SetDescriptorHeaps(&heaps[..heap_count]) };
             }
             self.clear_for_heap_change();
         }
@@ -3664,8 +3803,12 @@ impl State {
                 } else if !sync.publish.is_empty() {
                     crate::host::settle_for_fence();
                 }
-                for (index, handle, key) in sync.publish {
-                    let _ = host.publish_uploaded_slot(index, handle, key);
+                if crate::descriptor::host::tex_pub_batch() {
+                    host.publish_uploaded_slots_batch(&sync.publish);
+                } else {
+                    for (index, handle, key) in sync.publish {
+                        let _ = host.publish_uploaded_slot(index, handle, key);
+                    }
                 }
                 host.texture_views_remade();
                 host.texture_slots_flip();
@@ -4018,8 +4161,33 @@ impl State {
         if sync.is_none() {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
+        if !baking && sync.is_none() && crate::texture::par::enabled_for(due.len()) {
+            return self.heap_textures_par(
+                list,
+                heap,
+                host,
+                &due,
+                &known,
+                frame,
+                most,
+                memory,
+                room,
+                small_enabled,
+                required,
+                frame_pass,
+                span,
+                bytes_at_most,
+                began,
+                kind,
+                &sampled,
+                &SPENT,
+            );
+        }
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
+        let pub_batch_on = crate::descriptor::host::tex_pub_batch();
+        let mut pub_batch = pub_batch_on.then(|| crate::descriptor::host::PublishBatch::new(host, list));
+        let fast_hash = crate::texture::tex_hash_fast();
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
             let at_time = began.elapsed() > span;
@@ -4069,17 +4237,16 @@ impl State {
                 Some(0) => None,
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
+            let mut recheck_changed = false;
             if let Some((at, len, print, looks, uploaded)) = checked {
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
-                        None => Told::Done(None),
-                    });
+                    tells.tell(index, write, next_recheck_told(frame, at, len, print, looks, uploaded));
                     continue;
                 }
+                recheck_changed = true;
                 if recheck_soon() {
                     again_in = 1;
                 }
@@ -4132,8 +4299,19 @@ impl State {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
-                    rest(0, || host.texture_slot_gone(index));
-                    tells.tell(index, write, Told::Later(frame, most));
+                    if crate::descriptor::host::tex_skip() {
+                        let away_state = rest(0, || host.texture_slot_gone_state(index));
+                        let can_park = away_state != crate::descriptor::host::AwayState::Counting
+                            && (address == 0 || host.texture_slot_in_spans_exclusively(index));
+                        tells.tell(index, write, if can_park {
+                            Told::ParkAway(frame, most, address == 0)
+                        } else {
+                            Told::Later(frame, most)
+                        });
+                    } else {
+                        rest(0, || host.texture_slot_gone(index));
+                        tells.tell(index, write, Told::Later(frame, most));
+                    }
                     continue;
                 }
                 rest(0, || host.texture_slot_here(index));
@@ -4328,20 +4506,26 @@ impl State {
                 && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
-            let late = !shows_other
-                && !baking
-                && !sync_bake
-                && crate::descriptor::host::show_after()
-                && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
+            let (late, already_made) = if !shows_other && !baking && !sync_bake && crate::descriptor::host::show_after() {
+                match rest(1, || heap.handle(index).map(|handle| host.texture_slot_made_from(index, handle))) {
+                    Some(true) => (false, true),
+                    Some(false) => (true, false),
+                    None => (false, false),
+                }
+            } else {
+                (false, false)
+            };
             let (view, upload_key) = timed(6, || {
                 if sync_bake {
                     match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
                         Some((view, key)) => (Some(view), Some(key)),
                         None => (None, None),
                     }
-                } else if shows_other || late {
+                } else if shows_other || late || (pub_batch_on && already_made) {
                     // The view read at the start of this slot's turn (read
-                    // again, the views' table was asked twice a slot).
+                    // again, the views' table was asked twice a slot). When
+                    // `already_made`, `host.mirror` would only re-read the same
+                    // view without writing the slot.
                     (held, held_key)
                 } else {
                     (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
@@ -4350,15 +4534,25 @@ impl State {
             let bake_key = if sync_bake { upload_key } else { None };
             let view = view.as_ref().map(|(view, _)| view);
             // (`nothing`: the slot has nothing to bring up to date.)
-            let at_once = |nothing: bool| {
+            let at_once = |nothing: bool, pub_batch: &mut Option<crate::descriptor::host::PublishBatch<'_>>| {
                 if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
                     HEAP_TEXTURE_NOTHING[3].fetch_add(u64::from(nothing), Ordering::Relaxed);
                     shown(0, || {
-                        let _ = host.mirror(index, handle, true);
+                        if let Some(batch) = pub_batch.as_mut() {
+                            let _ = batch.mirror(index, handle, true);
+                        } else {
+                            let _ = host.mirror(index, handle, true);
+                        }
                     });
                 }
             };
-            let placed = timed(6, || view.and_then(crate::descriptor::host::placed_texture));
+            let placed = timed(6, || {
+                view.and_then(if pub_batch_on {
+                    crate::descriptor::host::placed_texture_cached
+                } else {
+                    crate::descriptor::host::placed_texture
+                })
+            });
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -4366,7 +4560,7 @@ impl State {
             let resource = match placed.as_ref().or(view) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
-                    at_once(true);
+                    at_once(true, &mut pub_batch);
                     outcome(slot_outcome::NOTHING);
                     HEAP_TEXTURE_NOTHING[1].fetch_add(1, Ordering::Relaxed);
                     tells.tell(index, write, Told::Done(None));
@@ -4383,7 +4577,7 @@ impl State {
             }
             let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
             if !title_fills {
-                at_once(true);
+                at_once(true, &mut pub_batch);
                 // a render target, a depth or unordered access texture: the host's own
                 outcome(slot_outcome::NOTHING);
                 HEAP_TEXTURE_NOTHING[2].fetch_add(1, Ordering::Relaxed);
@@ -4399,7 +4593,21 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
+            let (same, same_print) = if tabled {
+                (false, None)
+            } else if fast_hash {
+                let need_print = partly.is_none() && heap_recheck();
+                timed(2, || {
+                    crate::texture::unchanged_fast(
+                        resource,
+                        first,
+                        need_print,
+                        recheck_changed,
+                    )
+                })
+            } else {
+                (timed(2, || crate::texture::unchanged(resource, first)), None)
+            };
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
@@ -4411,22 +4619,38 @@ impl State {
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
                         shown(2, || {
-                            let _ = host.mirror(index, handle, true);
+                            if let Some(batch) = pub_batch.as_mut() {
+                                let _ = batch.mirror(index, handle, true);
+                            } else {
+                                let _ = host.mirror(index, handle, true);
+                            }
                         });
                     }
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                         if let Some(handle) = heap.handle(index) {
-                            shown(1, || host.texture_slot_show_after(list, index, handle, upload_key));
+                            shown(1, || {
+                                if let Some(batch) = pub_batch.as_mut() {
+                                    batch.show_after(index, handle, upload_key);
+                                } else {
+                                    host.texture_slot_show_after(list, index, handle, upload_key);
+                                }
+                            });
                         }
                     } else {
-                        at_once(false);
+                        at_once(false, &mut pub_batch);
                     }
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = rest(2, || {
-                    let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                    if again.is_none() && heap_recheck() {
+                        same_print.or_else(|| {
+                            crate::texture::title_span(resource, first)
+                                .map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                        })
+                    } else {
+                        None
+                    }
                 });
                 tells.tell(index, write, match memory {
                     Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
@@ -4434,12 +4658,34 @@ impl State {
                 });
                 continue;
             }
-            // The first upload of a texture no list has used: on a queue of
-            // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
-                rest(3, || {
-                    crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
-                })
+            // The first upload of a texture no list has used (and, with
+            // `VICTORY_UPLOAD_AHEAD_MORE=1`, sharp-mip upgrades that replaced
+            // an older copy): on a queue of its own, and the slot shows it as
+            // soon as that has run.
+            let ahead_more = crate::texture::ahead::more();
+            let ahead = if !ahead_more {
+                if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+                    rest(3, || {
+                        crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
+                    })
+                } else {
+                    None
+                }
+            } else if !tabled && (late || shows_other) {
+                let fresh = !shows_other && texture.is_some_and(crate::pool::fresh);
+                if fresh || shows_other {
+                    rest(3, || {
+                        crate::texture::ahead::take_slot(
+                            resource,
+                            first,
+                            there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
+                            shows_other,
+                            fresh,
+                        )
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -4448,7 +4694,13 @@ impl State {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
                     if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle, upload_key);
+                        if shows_other {
+                            host.texture_slot_flip_ahead(job, index, handle, upload_key);
+                        } else if let Some(batch) = pub_batch.as_mut() {
+                            batch.show_ahead(job, index, handle, upload_key);
+                        } else {
+                            host.texture_slot_show_ahead(job, index, handle, upload_key);
+                        }
                     }
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);
@@ -4459,6 +4711,7 @@ impl State {
                 served = false;
                 break;
             }
+            let shows_other = shows_other && ahead.is_none();
             let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
             if let Some(view) = view
@@ -4486,10 +4739,22 @@ impl State {
                 sync.publish.push((index, handle, key));
             }
             if shows_other && let Some(handle) = heap.handle(index) {
-                shown(2, || host.texture_slot_flip(list, index, handle, upload_key));
+                shown(2, || {
+                    if let Some(batch) = pub_batch.as_mut() {
+                        batch.flip(index, handle, upload_key);
+                    } else {
+                        host.texture_slot_flip(list, index, handle, upload_key);
+                    }
+                });
             }
             if late && let Some(handle) = heap.handle(index) {
-                shown(1, || host.texture_slot_show_after(list, index, handle, upload_key));
+                shown(1, || {
+                    if let Some(batch) = pub_batch.as_mut() {
+                        batch.show_after(index, handle, upload_key);
+                    } else {
+                        host.texture_slot_show_after(list, index, handle, upload_key);
+                    }
+                });
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -4519,7 +4784,14 @@ impl State {
                 crate::host::log_removal_context();
                 return false;
             }
-            let (bytes, whole) = rest(5, || crate::texture::staged(resource, there.is_none())).unwrap_or((0, true));
+            let ahead_detached = ahead_more && ahead.is_some();
+            let (bytes, whole) = rest(5, || {
+                if let Some(taken) = ahead.as_ref().filter(|_| ahead_detached) {
+                    taken.staged_info(resource, there.is_none())
+                } else {
+                    crate::texture::staged(resource, there.is_none()).unwrap_or((0, true))
+                }
+            });
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
@@ -4548,10 +4820,20 @@ impl State {
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let staged_fingerprint = rest(2, || {
-                let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
+                let memory = if again.is_none() && heap_recheck() {
+                    if let Some(taken) = ahead.as_ref().filter(|_| ahead_detached) {
+                        Some(taken.memory())
+                    } else {
+                        crate::texture::staged_memory(resource)
+                    }
+                } else {
+                    None
+                };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
             });
-            rest(6, || crate::texture::unstage(resource));
+            if !ahead_detached {
+                rest(6, || crate::texture::unstage(resource));
+            }
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
             if first_upload || ((room || pressure_upload) && since_asked >= 32 << 20) {
@@ -4575,11 +4857,1372 @@ impl State {
                 None => Told::Done(again),
             });
         }
+        // Flush any batched neutral writes, deferred flips, and queue updates
+        // before returning or closing the command list.
+        if let Some(batch) = pub_batch.as_mut() {
+            let started = std::time::Instant::now();
+            batch.flush_neutrals();
+            let ns = started.elapsed().as_nanos() as u64;
+            HEAP_TEXTURE_REST[4].fetch_add(ns, Ordering::Relaxed);
+            HEAP_TEXTURE_SHOWN[1].fetch_add(ns, Ordering::Relaxed);
+
+            let started = std::time::Instant::now();
+            batch.flush_flips();
+            let ns = started.elapsed().as_nanos() as u64;
+            HEAP_TEXTURE_REST[4].fetch_add(ns, Ordering::Relaxed);
+            HEAP_TEXTURE_SHOWN[2].fetch_add(ns, Ordering::Relaxed);
+
+            rest(0, || batch.flush_queue());
+        }
         // Told before anything after the loop looks at the queue.
         tells.flush();
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
+        let took = began.elapsed().as_nanos() as u64;
+        HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
+        HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
+        if frame_pass && texspk_pass_ms().is_some() {
+            PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
+        }
+        served
+    }
+
+    /// Parallel wave execution of [`State::heap_textures`] (`VICTORY_TEXPAR`).
+    ///
+    /// Runs independent per-slot checks, `mapped_bytes`, `unchanged`,
+    /// `fingerprint`, and detached `Staging` construction across
+    /// `land::each_texpar` workers in bounded 64-slot waves, while keeping
+    /// VRAM admission, command-list recording, descriptor publishing, and
+    /// `TextureQueue` updates strictly ordered and single-threaded.
+    #[allow(clippy::too_many_arguments)]
+    fn heap_textures_par(
+        &self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        due: &[(u32, u64)],
+        known: &[Option<(u64, u64, u64, u8, u64)>],
+        frame: u64,
+        most: u64,
+        mut memory: Option<[u64; 4]>,
+        mut room: bool,
+        small_enabled: bool,
+        required: bool,
+        frame_pass: bool,
+        span: std::time::Duration,
+        bytes_at_most: u64,
+        began: std::time::Instant,
+        kind: usize,
+        sampled: &UsedResource,
+        spent: &AtomicU64,
+    ) -> bool {
+        use crate::descriptor::host::Told;
+        use crate::texture::par::{self, PreOutcome, PreShader, StageJob};
+
+        struct UploadEntry {
+            index: u32,
+            write: u64,
+            again_in: u64,
+            recheck_changed: Option<(u64, u64, u8, u64)>,
+            is_placed: bool,
+            held: Option<crate::descriptor::HeldView>,
+            upload_key: Option<u64>,
+            resource: This,
+            copy: std::sync::Arc<crate::resource::HostTexture>,
+            first: u32,
+            effective_first: u32,
+            there: Option<u64>,
+            partly: Option<u64>,
+            shows_other: bool,
+            late: bool,
+            first_upload: bool,
+            pressure_upload: bool,
+            pre_print: Option<(u64, u64, u64)>,
+            already_counted_taken: bool,
+            pre_show_later: Option<bool>,
+        }
+
+        enum PendingSlot {
+            Deferred(usize),
+            Upload(Box<UploadEntry>, usize),
+        }
+
+        let threads = par::threads();
+        let mt = par::mt_on();
+        let q_batch = queue_batch();
+        let sized = first_upload_sized() || crate::resource::keep_free_bytes() > 0;
+        let recheck_on = heap_recheck();
+        let mut since_asked = 0u64;
+        let mut refused = 0usize;
+        let mut small_made = 0u32;
+        let mut served = true;
+        let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
+        let mut seen_resources: Vec<usize> = Vec::with_capacity(par::CHUNK);
+        let mut deferred_mirrors: Vec<(u32, u64, u8)> = if mt { Vec::with_capacity(par::CHUNK) } else { Vec::new() };
+
+        let flush_mirrors = |mirrors: &mut Vec<(u32, u64, u8)>| {
+            if mirrors.is_empty() {
+                return;
+            }
+            let mut pairs: Vec<(u32, u64)> = Vec::with_capacity(mirrors.len());
+            let mut at_once_n = 0u64;
+            let mut flip_n = 0u64;
+            for &(idx, handle, kind_tag) in mirrors.iter() {
+                pairs.push((idx, handle));
+                if kind_tag == 2 {
+                    flip_n += 1;
+                } else {
+                    at_once_n += 1;
+                }
+            }
+            let ns = par::parallel_mirror_batch(host, &pairs, threads);
+            HEAP_TEXTURE_REST[4].fetch_add(ns, Ordering::Relaxed);
+            let total = at_once_n + flip_n;
+            if total > 0 {
+                let ns_at_once = ((u128::from(ns) * u128::from(at_once_n)) / u128::from(total)) as u64;
+                HEAP_TEXTURE_SHOWN[0].fetch_add(ns_at_once, Ordering::Relaxed);
+                HEAP_TEXTURE_SHOWN[2].fetch_add(ns.saturating_sub(ns_at_once), Ordering::Relaxed);
+                HEAP_TEXTURE_SHOWN[3].fetch_add(at_once_n, Ordering::Relaxed);
+                HEAP_TEXTURE_SHOWN[5].fetch_add(flip_n, Ordering::Relaxed);
+            }
+            mirrors.clear();
+        };
+
+        let emit_recheck_changed = |index: u32, at: u64, len: u64, looks: u8, uploaded: u64| {
+            let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+            if n < 200 || n.is_multiple_of(1000) {
+                let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
+                let first = heap.handle(index).and_then(crate::descriptor::view).map_or(0, |view| match view {
+                    View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
+                    _ => 0,
+                });
+                tracing::warn!(
+                    first_level = first,
+                    blocks_shown_elsewhere = elsewhere.len(),
+                    slot = index,
+                    address = format_args!("{at:#x}"),
+                    bytes = len,
+                    frames_after_upload = frame.saturating_sub(uploaded),
+                    looks,
+                    changed = n + 1,
+                    "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
+                );
+            }
+        };
+
+        let mut pos = 0usize;
+        'waves: while pos < due.len() {
+            let at_time = began.elapsed() > span;
+            if at_time || spent.load(Ordering::Relaxed) >= bytes_at_most {
+                HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                served = false;
+                break;
+            }
+            let end = (pos + par::CHUNK).min(due.len());
+            let wave_due = &due[pos..end];
+            let wave_known = &known[pos..end];
+            let mut wave_handles = [None; par::CHUNK];
+            for (dst, &(index, _)) in wave_handles.iter_mut().zip(wave_due) {
+                *dst = heap.handle(index);
+            }
+            let (mut pre_wave, timings) = par::prepare_wave(
+                wave_due,
+                wave_known,
+                &wave_handles[..wave_due.len()],
+                host,
+                q_batch,
+                sized,
+                recheck_on,
+                mt,
+                threads,
+            );
+            HEAP_TEXTURE_NANOS[0].fetch_add(timings.look, Ordering::Relaxed);
+            HEAP_TEXTURE_REST[1].fetch_add(timings.view, Ordering::Relaxed);
+            HEAP_TEXTURE_NANOS[1].fetch_add(timings.map, Ordering::Relaxed);
+            HEAP_TEXTURE_NANOS[2].fetch_add(timings.same, Ordering::Relaxed);
+            HEAP_TEXTURE_REST[2].fetch_add(timings.prt, Ordering::Relaxed);
+
+            seen_resources.clear();
+            let mut i = 0usize;
+            while i < pre_wave.len() {
+                let at_time = began.elapsed() > span;
+                if at_time || spent.load(Ordering::Relaxed) >= bytes_at_most {
+                    HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                    served = false;
+                    break 'waves;
+                }
+
+                // Helper closure-equivalent: commit one non-batched slot at `slot_i` in exact serial order.
+                // Returns `Ok(Some(UploadEntry))` if this slot is eligible for parallel staging batching,
+                // `Ok(None)` if fully committed, `Err(true)` to break pass cleanly, `Err(false)` on device removed.
+                let commit_slot = |slot_i: usize,
+                                   pre_slot: par::PreSlot,
+                                   allow_batch: bool,
+                                   memory: &mut Option<[u64; 4]>,
+                                   room: &mut bool,
+                                   since_asked: &mut u64,
+                                   refused: &mut usize,
+                                   small_made: &mut u32,
+                                   tells: &mut Tells<'_>,
+                                   seen_resources: &mut Vec<usize>,
+                                   deferred_mirrors: &mut Vec<(u32, u64, u8)>,
+                                   served: &mut bool|
+                 -> Result<Option<UploadEntry>, bool> {
+                    let (index, write) = wave_due[slot_i];
+                    let mut again_in = RECHECK_FRAMES[0];
+                    let mut partly = None;
+                    let mut there = None;
+                    let mut placed_len = 1u64;
+                    let mut is_texture = !sized;
+                    let mut first_upload = false;
+                    let mut pressure_upload = false;
+                    let mut pre_same = None;
+                    let mut pre_print = None;
+                    let mut pre_shows_other = None;
+                    let mut pre_made_from = None;
+                    let mut existing_res = None;
+                    let mut existing_copy = None;
+                    let mut pre_tabled = None;
+                    let mut pre_host_wrote = None;
+                    let mut pre_aliased = None;
+                    let held;
+                    let held_key;
+
+                    match pre_slot.outcome {
+                        PreOutcome::Skip => return Ok(None),
+                        PreOutcome::Unchanged { at, len, print, looks, uploaded } => {
+                            outcome(slot_outcome::TAKEN);
+                            HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                            outcome(slot_outcome::UNCHANGED);
+                            tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                                Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                                None => Told::Done(None),
+                            });
+                            return Ok(None);
+                        }
+                        PreOutcome::Away { recheck_changed } => {
+                            outcome(slot_outcome::TAKEN);
+                            if let Some((at, len, looks, uploaded)) = recheck_changed {
+                                emit_recheck_changed(index, at, len, looks, uploaded);
+                            }
+                            HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                            outcome(slot_outcome::AWAY);
+                            rest(0, || host.texture_slot_gone(index));
+                            tells.tell(index, write, Told::Later(frame, most));
+                            return Ok(None);
+                        }
+                        PreOutcome::NeedSerial => {
+                            let mark = if q_batch { host.texture_slot_write(index) } else { None };
+                            if mark == Some(0) {
+                                return Ok(None);
+                            }
+                            outcome(slot_outcome::TAKEN);
+                            let checked = match mark {
+                                Some(cur) if cur == write => wave_known[slot_i],
+                                Some(0) => None,
+                                _ => rest(0, || host.texture_slot_checked(index)),
+                            };
+                            if let Some((at, len, print, looks, uploaded)) = checked {
+                                let looked = timed(0, || crate::texture::fingerprint(at, len));
+                                if looked == print {
+                                    HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                                    outcome(slot_outcome::UNCHANGED);
+                                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                                        None => Told::Done(None),
+                                    });
+                                    return Ok(None);
+                                }
+                                if recheck_soon() {
+                                    again_in = 1;
+                                }
+                                emit_recheck_changed(index, at, len, looks, uploaded);
+                            }
+                            let pair = rest(1, || {
+                                heap.handle(index)
+                                    .and_then(|handle| host.deferred_texture_source(index, handle))
+                                    .map_or((None, None), |(view, key)| (Some(view), key))
+                            });
+                            held = pair.0;
+                            held_key = pair.1;
+                            if let Some((View::Placed(false, resource, desc), _)) = &held
+                                && (!sized || resource[0] != 1)
+                            {
+                                is_texture = true;
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                let first = crate::resource::first_mip(desc);
+                                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
+                                placed_len = len;
+                                let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
+                                if mapped == 0 {
+                                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                                    outcome(slot_outcome::AWAY);
+                                    rest(0, || host.texture_slot_gone(index));
+                                    tells.tell(index, write, Told::Later(frame, most));
+                                    return Ok(None);
+                                }
+                                rest(0, || host.texture_slot_here(index));
+                                there = Some(mapped);
+                                if mapped < len {
+                                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                                        outcome(slot_outcome::NO_MORE);
+                                        tells.tell(index, write, Told::Later(frame, most));
+                                        return Ok(None);
+                                    }
+                                    if !crate::texture::committed(address as *const u8, 1) {
+                                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    partly = Some(mapped);
+                                }
+                            }
+                            if sized
+                                && let Some((view @ View::Shader(..), _)) = &held
+                            {
+                                match heap.handle(index).and_then(|handle| crate::descriptor::shader_view_snapshot(handle, view)) {
+                                    None => {
+                                        outcome(slot_outcome::NOTHING);
+                                        tells.tell(index, write, Told::Later(frame, most));
+                                        return Ok(None);
+                                    }
+                                    Some(crate::resource::ShaderViewLooks::Buffer) => {}
+                                    Some(crate::resource::ShaderViewLooks::HostFilled) => {
+                                        outcome(slot_outcome::NOTHING);
+                                        HEAP_TEXTURE_NOTHING[0].fetch_add(1, Ordering::Relaxed);
+                                        tells.tell(index, write, Told::Done(None));
+                                        return Ok(None);
+                                    }
+                                    Some(crate::resource::ShaderViewLooks::Texture(bytes)) => {
+                                        is_texture = true;
+                                        placed_len = bytes.unwrap_or(1);
+                                    }
+                                }
+                            } else if let Some((View::Shader(object, _), _)) = held
+                                && crate::resource::buffer_bytes(object as This).is_none()
+                                && !crate::resource::title_fills(object as This)
+                            {
+                                outcome(slot_outcome::NOTHING);
+                                HEAP_TEXTURE_NOTHING[0].fetch_add(1, Ordering::Relaxed);
+                                tells.tell(index, write, Told::Done(None));
+                                return Ok(None);
+                            }
+                        }
+                        PreOutcome::Ready(ready) => {
+                            outcome(slot_outcome::TAKEN);
+                            if let Some((at, len, looks, uploaded)) = ready.recheck_changed {
+                                if recheck_soon() {
+                                    again_in = 1;
+                                }
+                                emit_recheck_changed(index, at, len, looks, uploaded);
+                            }
+                            held = ready.held;
+                            held_key = ready.held_key;
+                            pre_same = ready.pre_same;
+                            pre_print = ready.pre_print;
+                            pre_shows_other = ready.pre_shows_other;
+                            pre_made_from = ready.pre_made_from;
+                            existing_res = ready.existing_res;
+                            existing_copy = ready.existing_copy;
+                            pre_tabled = ready.pre_tabled;
+                            pre_host_wrote = ready.pre_host_wrote;
+                            pre_aliased = ready.pre_aliased;
+                            if let Some(p) = ready.placed {
+                                is_texture = true;
+                                placed_len = p.placed_len;
+                                rest(0, || host.texture_slot_here(index));
+                                there = Some(p.mapped);
+                                if p.mapped < p.placed_len {
+                                    if p.mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                                        outcome(slot_outcome::NO_MORE);
+                                        tells.tell(index, write, Told::Later(frame, most));
+                                        return Ok(None);
+                                    }
+                                    if !crate::texture::committed(p.address as *const u8, 1) {
+                                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    partly = Some(p.mapped);
+                                }
+                            }
+                            if let Some(sh) = ready.shader {
+                                match sh {
+                                    PreShader::SizedMissing => {
+                                        outcome(slot_outcome::NOTHING);
+                                        tells.tell(index, write, Told::Later(frame, most));
+                                        return Ok(None);
+                                    }
+                                    PreShader::SizedBuffer | PreShader::UnsizedOther => {}
+                                    PreShader::SizedHostFilled | PreShader::UnsizedHostFilled => {
+                                        outcome(slot_outcome::NOTHING);
+                                        HEAP_TEXTURE_NOTHING[0].fetch_add(1, Ordering::Relaxed);
+                                        tells.tell(index, write, Told::Done(None));
+                                        return Ok(None);
+                                    }
+                                    PreShader::SizedTexture(bytes) => {
+                                        is_texture = true;
+                                        placed_len = bytes;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if is_texture && crate::resource::reserve_refuses(*memory, placed_len, || {
+                        pre_made_from.unwrap_or_else(|| {
+                            heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle))
+                        })
+                    }) {
+                        *refused += 1;
+                        outcome(slot_outcome::HELD);
+                        tells.tell(index, write, Told::Later(frame, most));
+                        if *refused > 256 {
+                            return Err(true);
+                        }
+                        return Ok(None);
+                    }
+                    if !*room && is_texture {
+                        let made = pre_made_from.unwrap_or_else(|| {
+                            rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)))
+                        });
+                        let has_its_texture = reupload_when_full() && made;
+                        if !has_its_texture {
+                            let reserve = placed_len;
+                            let ask_pool = match (&held, *memory) {
+                                (Some((View::Placed(false, resource, desc), _)), Some([budget, used, ..]))
+                                    if crate::pool::small_apart_active() =>
+                                {
+                                    Some(move |check_margin: bool| {
+                                        let first = crate::resource::first_mip(desc);
+                                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                        crate::resource::first_upload_pool_answer(resource, address, first, reserve, budget, used, check_margin)
+                                    })
+                                }
+                                _ => None,
+                            };
+                            let (allowed, fit) = rest(6, || crate::resource::room_for_first_upload(*memory, reserve, ask_pool));
+                            first_upload = allowed && first_upload_reserve(reserve, *memory, reserve, fit);
+                            let small = !first_upload
+                                && small_enabled
+                                && *small_made < SMALL_PER_PASS
+                                && crate::resource::small_room(*memory)
+                                && rest(1, || match &held {
+                                    Some((View::Shader(object, _), _)) => crate::resource::make_small(*object as This),
+                                    Some((View::Placed(false, resource, desc), _)) if resource[0] != 1 => {
+                                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                        crate::resource::texture_at(address, resource).is_some_and(crate::resource::make_small)
+                                    }
+                                    _ => false,
+                                });
+                            if small {
+                                pressure_upload = true;
+                                *small_made += 1;
+                            } else if !first_upload {
+                                *refused += 1;
+                                outcome(slot_outcome::HELD);
+                                if full_card_pass() {
+                                    tells.tell(index, write, Told::Held(frame + most));
+                                    if *refused > 1024 {
+                                        return Err(true);
+                                    }
+                                } else if *refused > 256 {
+                                    return Err(true);
+                                }
+                                return Ok(None);
+                            }
+                            let n = if first_upload { HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+                            if n == 1 || n > 0 && n.is_multiple_of(250) {
+                                tracing::info!(
+                                    so_far = n,
+                                    slot = index,
+                                    bytes = reserve,
+                                    "a first host texture was admitted just over the room line (black face fix)"
+                                );
+                            }
+                        } else {
+                            let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n.is_multiple_of(500) {
+                                tracing::info!(
+                                    so_far = n,
+                                    slot = index,
+                                    "a texture already on the card is brought up to date although the card has no room for new ones"
+                                );
+                            }
+                        }
+                    }
+
+                    if !rest(6, || crate::residency::admit_texture_pass(required)) {
+                        *served = false;
+                        return Err(true);
+                    }
+                    let shows_other = pre_shows_other.unwrap_or_else(|| {
+                        crate::resource::held_only()
+                            && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)))
+                    });
+                    let late = !shows_other
+                        && crate::descriptor::host::show_after()
+                        && !pre_made_from.unwrap_or_else(|| {
+                            rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)))
+                        });
+                    let (held_view, upload_key) = timed(6, || {
+                        if shows_other || late {
+                            (held, held_key)
+                        } else {
+                            (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
+                        }
+                    });
+                    let view = held_view.as_ref().map(|(view, _)| view);
+                    let at_once = |nothing: bool, mirrors: &mut Vec<(u32, u64, u8)>| {
+                        if late && let Some(handle) = heap.handle(index) {
+                            HEAP_TEXTURE_NOTHING[3].fetch_add(u64::from(nothing), Ordering::Relaxed);
+                            if mt {
+                                mirrors.push((index, handle, u8::from(nothing)));
+                            } else {
+                                shown(0, || {
+                                    let _ = host.mirror(index, handle, true);
+                                });
+                            }
+                        }
+                    };
+                    let (resource, first) = if mt
+                        && (shows_other || late)
+                        && let Some(res_addr) = existing_res
+                    {
+                        let first = match view {
+                            Some(View::Placed(false, _, desc)) => {
+                                let mip = crate::resource::first_mip(desc);
+                                crate::resource::want_level(res_addr as This, mip);
+                                mip
+                            }
+                            _ => 0,
+                        };
+                        (res_addr as This, first)
+                    } else {
+                        let placed = timed(6, || view.and_then(crate::descriptor::host::placed_texture));
+                        if crate::residency::upload_refused() {
+                            *served = false;
+                            return Err(true);
+                        }
+                        let resource = match placed.as_ref().or(view) {
+                            Some(&View::Shader(resource, _)) => resource as This,
+                            _ => {
+                                at_once(true, deferred_mirrors);
+                                outcome(slot_outcome::NOTHING);
+                                HEAP_TEXTURE_NOTHING[1].fetch_add(1, Ordering::Relaxed);
+                                tells.tell(index, write, Told::Done(None));
+                                return Ok(None);
+                            }
+                        };
+                        let first = match (&placed, view) {
+                            (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
+                            _ => 0,
+                        };
+                        (resource, first)
+                    };
+                    let (texture, title_fills) = if let Some(ref copy) = existing_copy {
+                        (Some(&copy.texture), copy.flags() & 0x7 == 0)
+                    } else {
+                        let Ok(texture) = timed(5, || crate::resource::host_resource_for_upload(resource)) else {
+                            *served = false;
+                            return Err(true);
+                        };
+                        if crate::residency::upload_refused() {
+                            *served = false;
+                            return Err(true);
+                        }
+                        let tf = rest(6, || texture.is_some_and(crate::texture::title_written));
+                        (texture, tf)
+                    };
+                    if !title_fills {
+                        at_once(true, deferred_mirrors);
+                        outcome(slot_outcome::NOTHING);
+                        HEAP_TEXTURE_NOTHING[2].fetch_add(1, Ordering::Relaxed);
+                        tells.tell(index, write, Told::Done(None));
+                        return Ok(None);
+                    }
+                    let seen_dup = seen_resources.contains(&(resource as usize));
+                    seen_resources.push(resource as usize);
+                    let tabled = if let Some(t) = pre_tabled
+                        && !seen_dup
+                    {
+                        t
+                    } else {
+                        rest(6, || crate::texture::is_staged(resource))
+                    };
+                    let same = if tabled {
+                        false
+                    } else if let Some((pre_serial, pre_is_same)) = pre_same
+                        && !seen_dup
+                        && existing_copy
+                            .as_ref()
+                            .map_or_else(|| crate::resource::made_copy(resource).is_some_and(|c| c.serial == pre_serial), |c| c.serial == pre_serial)
+                    {
+                        pre_is_same
+                    } else {
+                        timed(2, || crate::texture::unchanged(resource, first))
+                    };
+                    if same {
+                        HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                        outcome(slot_outcome::SAME);
+                        if shows_other && let Some(handle) = heap.handle(index) {
+                            if mt {
+                                deferred_mirrors.push((index, handle, 2));
+                            } else {
+                                shown(2, || {
+                                    let _ = host.mirror(index, handle, true);
+                                });
+                            }
+                        }
+                        if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                            if let Some(handle) = heap.handle(index) {
+                                shown(1, || host.texture_slot_show_after(list, index, handle, upload_key));
+                            }
+                        } else {
+                            at_once(false, deferred_mirrors);
+                        }
+                        let again = partly.map(|mapped| (frame + 1, mapped));
+                        let mem_print = if again.is_none() && recheck_on {
+                            if let Some((at, len, print)) = pre_print
+                                && !seen_dup
+                                && crate::texture::title_span(resource, first) == Some((at, len))
+                            {
+                                Some((at, len, print))
+                            } else {
+                                rest(2, || {
+                                    crate::texture::title_span(resource, first)
+                                        .map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                                })
+                            }
+                        } else {
+                            None
+                        };
+                        tells.tell(index, write, match mem_print {
+                            Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                            None => Told::Done(again),
+                        });
+                        return Ok(None);
+                    }
+
+                    // If eligible for parallel staging batching, return an `UploadEntry` to batch with
+                    // subsequent uploads in this wave; otherwise finish uploading serially right now.
+                    let host_wrote_now = pre_host_wrote.unwrap_or_else(|| crate::texture::host_wrote(resource as usize));
+                    let aliased_now = pre_aliased.unwrap_or_else(|| crate::resource::is_aliased(resource));
+                    if allow_batch
+                        && !tabled
+                        && *room
+                        && !first_upload
+                        && !pressure_upload
+                        && !host_wrote_now
+                        && !aliased_now
+                        && let Some(copy) = existing_copy.clone().or_else(|| crate::resource::made_copy(resource))
+                    {
+                        let will_try_ahead = late && crate::pool::fresh(&copy.texture);
+                        let effective_first = if will_try_ahead || crate::resource::held_only() { first } else { 0 };
+                        return Ok(Some(UploadEntry {
+                            index,
+                            write,
+                            again_in,
+                            recheck_changed: None,
+                            is_placed: false,
+                            held: held_view,
+                            upload_key,
+                            resource,
+                            copy,
+                            first,
+                            effective_first,
+                            there,
+                            partly,
+                            shows_other,
+                            late,
+                            first_upload,
+                            pressure_upload,
+                            pre_print: if seen_dup { None } else { pre_print },
+                            already_counted_taken: true,
+                            pre_show_later: None,
+                        }));
+                    }
+
+                    // Flush any deferred `Nothing`/`Same` mirrors before recording an upload.
+                    flush_mirrors(deferred_mirrors);
+
+                    // Direct single-slot upload path (identical to serial loop).
+                    let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+                        rest(3, || {
+                            crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(ahead) = &ahead {
+                        use crate::texture::ahead::Taken;
+                        let (Taken::New(job) | Taken::Known(job)) = ahead;
+                        rest(3, || {
+                            if let Some(handle) = heap.handle(index) {
+                                host.texture_slot_show_ahead(job, index, handle, upload_key);
+                            }
+                            if let Taken::New(job) = ahead {
+                                crate::texture::ahead::send(job);
+                            }
+                        });
+                    }
+                    if ahead.is_none() && crate::residency::upload_refused() {
+                        *served = false;
+                        return Err(true);
+                    }
+                    let late = late && ahead.is_none();
+                    let _ = crate::residency::take_staging_deferred();
+                    if let Some(view) = view
+                        && ahead.is_none()
+                    {
+                        crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                        timed(3, || readable(list, sampled.kind, view));
+                        crate::texture::PICKING.set(None);
+                    }
+                    if ahead.is_none()
+                        && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
+                    {
+                        *served = false;
+                        return Err(true);
+                    }
+                    if shows_other && let Some(handle) = heap.handle(index) {
+                        shown(2, || host.texture_slot_flip(list, index, handle, upload_key));
+                    }
+                    if late && let Some(handle) = heap.handle(index) {
+                        shown(1, || host.texture_slot_show_after(list, index, handle, upload_key));
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if crate::book::on()
+                        && let Some(texture) = texture.filter(|t| crate::pool::fresh(t))
+                    {
+                        use windows::core::Interface;
+                        let raw = texture.as_raw() as usize;
+                        let asked = crate::host::submissions();
+                        list.defer_host(move || {
+                            let (started, finished) = crate::host::submissions();
+                            crate::book::note(raw, || {
+                                format!(
+                                    "; upload for slot {index} recorded at submissions {asked:?}, sent as submission {started} (finished {finished}) at {:.3} s",
+                                    crate::host::now_ms() as f64 / 1e3
+                                )
+                            });
+                        });
+                    }
+                    static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !GONE.load(Ordering::Relaxed)
+                        && let Some(why) = rest(6, crate::descriptor::host::device_removed)
+                    {
+                        GONE.store(true, Ordering::Relaxed);
+                        let text: String = format!("{view:?}").chars().take(300).collect();
+                        tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
+                        crate::host::log_removal_context();
+                        return Err(false);
+                    }
+                    let (bytes, whole) = rest(5, || crate::texture::staged(resource, there.is_none())).unwrap_or((0, true));
+                    let again = match partly {
+                        Some(mapped) => Some((frame + 1, mapped)),
+                        None => (!whole).then_some((frame + 120, 0)),
+                    };
+                    if again.is_some() {
+                        HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if tabled {
+                        HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
+                        outcome(slot_outcome::TABLED);
+                        tells.tell(index, write, Told::Done(again));
+                        return Ok(None);
+                    }
+                    outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
+                    let staged_fingerprint = if again.is_none() && recheck_on {
+                        let mem = crate::texture::staged_memory(resource);
+                        if let Some((at, len, print)) = pre_print
+                            && !seen_dup
+                            && mem == Some((at, len))
+                        {
+                            Some((at, len, print))
+                        } else {
+                            rest(2, || mem.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len))))
+                        }
+                    } else {
+                        None
+                    };
+                    rest(6, || crate::texture::unstage(resource));
+                    spent.fetch_add(bytes, Ordering::Relaxed);
+                    *since_asked += bytes;
+                    if first_upload || ((*room || pressure_upload) && *since_asked >= 32 << 20) {
+                        *since_asked = 0;
+                        if pressure_upload || first_upload_fresh() {
+                            (*memory, *room) = rest(6, || {
+                                let current = crate::host::host().and_then(|h| h.video_memory());
+                                (current, crate::resource::room(current))
+                            });
+                        } else {
+                            *room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                        }
+                    }
+                    HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                    HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+                    tells.tell(index, write, match staged_fingerprint {
+                        Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                        None => Told::Done(again),
+                    });
+                    Ok(None)
+                };
+
+                // Look ahead to decide whether a parallel staging sub-batch is worthwhile for slot `i`.
+                let more_likely = room
+                    && pre_wave[i].likely_upload()
+                    && pre_wave[i + 1..].iter().any(par::PreSlot::likely_upload);
+
+                let slot_i = std::mem::replace(&mut pre_wave[i], par::PreSlot { outcome: PreOutcome::Skip });
+                let first_entry = match commit_slot(
+                    i,
+                    slot_i,
+                    more_likely,
+                    &mut memory,
+                    &mut room,
+                    &mut since_asked,
+                    &mut refused,
+                    &mut small_made,
+                    &mut tells,
+                    &mut seen_resources,
+                    &mut deferred_mirrors,
+                    &mut served,
+                ) {
+                    Ok(None) => {
+                        i += 1;
+                        continue;
+                    }
+                    Ok(Some(entry)) => entry,
+                    Err(true) => break 'waves,
+                    Err(false) => {
+                        flush_mirrors(&mut deferred_mirrors);
+                        tells.flush();
+                        return false;
+                    }
+                };
+                // Flush any deferred `Nothing`/`Same` mirrors before entering the upload batch.
+                flush_mirrors(&mut deferred_mirrors);
+
+                // Collect a sub-batch of upload slots in `i..stop` so Phase 2b builds their
+                // detached `Staging` buffers in parallel while keeping Phase 3 strictly ordered.
+                let mut pending: Vec<PendingSlot> = Vec::with_capacity(par::UPLOAD_BATCH);
+                let mut jobs: Vec<StageJob> = Vec::with_capacity(par::UPLOAD_BATCH);
+                let mut batch_resources: Vec<usize> = Vec::with_capacity(par::UPLOAD_BATCH);
+                let mut est_bytes = crate::resource::texture_memory(first_entry.resource)
+                    .and_then(|(_, d)| crate::resource::texture_layout(&d))
+                    .map_or(0, |t| t.planes[0].layout.bytes_from(first_entry.effective_first));
+                batch_resources.push(first_entry.resource as usize);
+                jobs.push(StageJob {
+                    resource: first_entry.resource as usize,
+                    copy: first_entry.copy.clone(),
+                    first: first_entry.effective_first,
+                    picking: Some(first_entry.there.filter(|_| first_entry.partly.is_none()).unwrap_or(u64::MAX)),
+                    baking: false,
+                });
+                pending.push(PendingSlot::Upload(Box::new(first_entry), 0));
+
+                let mut j = i + 1;
+                while j < pre_wave.len() && jobs.len() < par::UPLOAD_BATCH {
+                    if spent.load(Ordering::Relaxed).saturating_add(est_bytes) >= bytes_at_most
+                        || since_asked.saturating_add(est_bytes) >= 32 << 20
+                    {
+                        break;
+                    }
+                    if !pre_wave[j].likely_upload() {
+                        pending.push(PendingSlot::Deferred(j));
+                        j += 1;
+                        continue;
+                    }
+                    // Inspect `pre_wave[j]` without mutating it until accepted into the batch.
+                    let candidate = {
+                        let PreOutcome::Ready(ready) = &pre_wave[j].outcome else {
+                            break;
+                        };
+                        let (index, write) = wave_due[j];
+                        let (is_placed, placed_len, there) = match &ready.placed {
+                            Some(p) if p.mapped < p.placed_len => break, // partly mapped -> handle serially
+                            Some(p) => (true, p.placed_len, Some(p.mapped)),
+                            None => {
+                                let len = match ready.shader {
+                                    Some(PreShader::SizedTexture(b)) => b,
+                                    _ => 1,
+                                };
+                                (false, len, None)
+                            }
+                        };
+                        let is_tex = is_placed
+                            || !sized
+                            || matches!(ready.shader, Some(PreShader::SizedTexture(_)));
+                        if is_tex
+                            && crate::resource::reserve_refuses(memory, placed_len, || {
+                                ready.pre_made_from.unwrap_or_else(|| {
+                                    heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle))
+                                })
+                            })
+                        {
+                            break;
+                        }
+                        if !rest(6, || crate::residency::admit_texture_pass(required)) {
+                            break;
+                        }
+                        let shows_other = ready.pre_shows_other.unwrap_or_else(|| {
+                            crate::resource::held_only()
+                                && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)))
+                        });
+                        let late = !shows_other
+                            && crate::descriptor::host::show_after()
+                            && !ready.pre_made_from.unwrap_or_else(|| {
+                                rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)))
+                            });
+                        if !shows_other && !late {
+                            // Avoid calling `host.mirror` before earlier batch slots finish.
+                            break;
+                        }
+                        let view = ready.held.as_ref().map(|(v, _)| v);
+                        let (resource, first) = if mt
+                            && let Some(res_addr) = ready.existing_res
+                        {
+                            let first = match view {
+                                Some(View::Placed(false, _, desc)) => {
+                                    let mip = crate::resource::first_mip(desc);
+                                    crate::resource::want_level(res_addr as This, mip);
+                                    mip
+                                }
+                                _ => 0,
+                            };
+                            (res_addr as This, first)
+                        } else {
+                            let placed = timed(6, || view.and_then(crate::descriptor::host::placed_texture));
+                            if crate::residency::upload_refused() {
+                                break;
+                            }
+                            let resource = match placed.as_ref().or(view) {
+                                Some(&View::Shader(res, _)) => res as This,
+                                _ => break,
+                            };
+                            let first = match (&placed, view) {
+                                (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
+                                _ => 0,
+                            };
+                            (resource, first)
+                        };
+                        let host_wrote_j =
+                            ready.pre_host_wrote.unwrap_or_else(|| crate::texture::host_wrote(resource as usize));
+                        let aliased_j = ready.pre_aliased.unwrap_or_else(|| crate::resource::is_aliased(resource));
+                        if batch_resources.contains(&(resource as usize)) || host_wrote_j || aliased_j {
+                            break;
+                        }
+                        let copy = if let Some(ref existing) = ready.existing_copy {
+                            if existing.flags() & 0x7 != 0 {
+                                break;
+                            }
+                            existing.clone()
+                        } else {
+                            let Ok(texture) = timed(5, || crate::resource::host_resource_for_upload(resource)) else {
+                                break;
+                            };
+                            if crate::residency::upload_refused() {
+                                break;
+                            }
+                            if !rest(6, || texture.is_some_and(crate::texture::title_written)) {
+                                break;
+                            }
+                            let Some(copy) = crate::resource::made_copy(resource) else {
+                                break;
+                            };
+                            copy
+                        };
+                        let seen_dup = seen_resources.contains(&(resource as usize));
+                        let staged_j = if let Some(t) = ready.pre_tabled
+                            && !seen_dup
+                        {
+                            t
+                        } else {
+                            rest(6, || crate::texture::is_staged(resource))
+                        };
+                        if staged_j {
+                            break;
+                        }
+                        let same = if let Some((pre_serial, pre_is_same)) = ready.pre_same
+                            && !seen_dup
+                            && copy.serial == pre_serial
+                        {
+                            pre_is_same
+                        } else {
+                            timed(2, || crate::texture::unchanged(resource, first))
+                        };
+                        if same {
+                            break;
+                        }
+                        let will_try_ahead = late && crate::pool::fresh(&copy.texture);
+                        let effective_first = if will_try_ahead || crate::resource::held_only() { first } else { 0 };
+                        let add_bytes = crate::resource::texture_memory(resource)
+                            .and_then(|(_, d)| crate::resource::texture_layout(&d))
+                            .map_or(placed_len, |t| t.planes[0].layout.bytes_from(effective_first));
+                        (
+                            index,
+                            write,
+                            is_placed,
+                            resource,
+                            copy,
+                            first,
+                            effective_first,
+                            there,
+                            shows_other,
+                            late,
+                            seen_dup,
+                            add_bytes,
+                        )
+                    };
+                    let (
+                        index,
+                        write,
+                        is_placed,
+                        resource,
+                        copy,
+                        first,
+                        effective_first,
+                        there,
+                        shows_other,
+                        late,
+                        seen_dup,
+                        add_bytes,
+                    ) = candidate;
+                    let PreOutcome::Ready(ready) =
+                        std::mem::replace(&mut pre_wave[j], par::PreSlot { outcome: PreOutcome::Skip }).outcome
+                    else {
+                        unreachable!();
+                    };
+                    let again_in = if ready.recheck_changed.is_some() && recheck_soon() {
+                        1
+                    } else {
+                        RECHECK_FRAMES[0]
+                    };
+                    seen_resources.push(resource as usize);
+                    batch_resources.push(resource as usize);
+                    est_bytes = est_bytes.saturating_add(add_bytes);
+                    let job_idx = jobs.len();
+                    jobs.push(StageJob {
+                        resource: resource as usize,
+                        copy: copy.clone(),
+                        first: effective_first,
+                        picking: Some(there.unwrap_or(u64::MAX)),
+                        baking: false,
+                    });
+                    pending.push(PendingSlot::Upload(
+                        Box::new(UploadEntry {
+                            index,
+                            write,
+                            again_in,
+                            recheck_changed: ready.recheck_changed,
+                            is_placed,
+                            held: ready.held,
+                            upload_key: ready.held_key,
+                            resource,
+                            copy,
+                            first,
+                            effective_first,
+                            there,
+                            partly: None,
+                            shows_other,
+                            late,
+                            first_upload: false,
+                            pressure_upload: false,
+                            pre_print: if seen_dup { None } else { ready.pre_print },
+                            already_counted_taken: false,
+                            pre_show_later: None,
+                        }),
+                        job_idx,
+                    ));
+                    j += 1;
+                }
+
+                // Phase 2b: build detached `Staging` buffers for `jobs` in parallel.
+                let (mut stage_outs, stg_wall_ns) = par::prepare_staging_batch(&jobs, threads);
+                HEAP_TEXTURE_NANOS[3].fetch_add(stg_wall_ns, Ordering::Relaxed);
+
+                // Phase 2c (`VICTORY_TEXPAR_MT`): prepare neutral `show_later` descriptors
+                // in parallel for the verified non-deferred `late` prefix while safely
+                // inside `span` (at least 1 ms headroom so no slot past `at_time` is touched).
+                if mt
+                    && jobs.len() >= 2
+                    && span.saturating_sub(began.elapsed()) >= std::time::Duration::from_millis(1)
+                {
+                    let mut late_positions: Vec<usize> = Vec::with_capacity(jobs.len());
+                    let mut late_items: Vec<(u32, u64, Option<u64>)> = Vec::with_capacity(jobs.len());
+                    for (p_idx, item) in pending.iter().enumerate() {
+                        if let PendingSlot::Upload(entry, job_idx) = item {
+                            if stage_outs[*job_idx].deferred || stage_outs[*job_idx].staging.is_none() {
+                                break;
+                            }
+                            if entry.late
+                                && let Some(handle) = heap.handle(entry.index)
+                            {
+                                late_positions.push(p_idx);
+                                late_items.push((entry.index, handle, entry.upload_key));
+                            }
+                        }
+                    }
+                    if late_items.len() >= 2 {
+                        let (flags, sl_ns) = par::parallel_show_later_batch(host, &late_items, threads);
+                        HEAP_TEXTURE_REST[4].fetch_add(sl_ns, Ordering::Relaxed);
+                        HEAP_TEXTURE_SHOWN[1].fetch_add(sl_ns, Ordering::Relaxed);
+                        for (p_idx, shown_ok) in late_positions.into_iter().zip(flags) {
+                            if let PendingSlot::Upload(entry, _) = &mut pending[p_idx] {
+                                entry.pre_show_later = Some(shown_ok);
+                            }
+                        }
+                    }
+                }
+
+                // Phase 3: strictly ordered serial publish of `pending` (slots `i..j`).
+                for item in pending {
+                    match item {
+                        PendingSlot::Deferred(slot_idx) => {
+                            let at_time = began.elapsed() > span;
+                            if at_time || spent.load(Ordering::Relaxed) >= bytes_at_most {
+                                HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                                served = false;
+                                break 'waves;
+                            }
+                            let pre_s = std::mem::replace(
+                                &mut pre_wave[slot_idx],
+                                par::PreSlot { outcome: PreOutcome::Skip },
+                            );
+                            match commit_slot(
+                                slot_idx,
+                                pre_s,
+                                false,
+                                &mut memory,
+                                &mut room,
+                                &mut since_asked,
+                                &mut refused,
+                                &mut small_made,
+                                &mut tells,
+                                &mut seen_resources,
+                                &mut deferred_mirrors,
+                                &mut served,
+                            ) {
+                                Ok(None) => {}
+                                Ok(Some(_)) => unreachable!("allow_batch is false"),
+                                Err(true) => break 'waves,
+                                Err(false) => {
+                                    flush_mirrors(&mut deferred_mirrors);
+                                    tells.flush();
+                                    return false;
+                                }
+                            }
+                        }
+                        PendingSlot::Upload(entry, job_idx) => {
+                            flush_mirrors(&mut deferred_mirrors);
+                            if !entry.already_counted_taken {
+                                let at_time = began.elapsed() > span;
+                                if at_time || spent.load(Ordering::Relaxed) >= bytes_at_most {
+                                    HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                                    served = false;
+                                    break 'waves;
+                                }
+                                outcome(slot_outcome::TAKEN);
+                                if let Some((at, len, looks, uploaded)) = entry.recheck_changed {
+                                    emit_recheck_changed(entry.index, at, len, looks, uploaded);
+                                }
+                                if entry.is_placed {
+                                    rest(0, || host.texture_slot_here(entry.index));
+                                }
+                            }
+                            let stage_out = std::mem::replace(
+                                &mut stage_outs[job_idx],
+                                par::StageOut { staging: None, deferred: false },
+                            );
+                            let mut installed = false;
+                            let mut raced_tabled = false;
+                            if !stage_out.deferred
+                                && let Some(stg) = stage_out.staging
+                            {
+                                installed = crate::texture::install_prepared_staging(
+                                    entry.resource,
+                                    &entry.copy,
+                                    entry.effective_first,
+                                    stg,
+                                );
+                                if !installed {
+                                    raced_tabled = true;
+                                }
+                            }
+                            let view = entry.held.as_ref().map(|(v, _)| v);
+                            let texture = Some(&entry.copy.texture);
+                            let ahead = if entry.late && !raced_tabled && crate::pool::fresh(&entry.copy.texture) {
+                                rest(3, || {
+                                    crate::texture::ahead::take(
+                                        entry.resource,
+                                        entry.first,
+                                        entry.there.filter(|_| entry.partly.is_none()).unwrap_or(u64::MAX),
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(ahead) = &ahead {
+                                use crate::texture::ahead::Taken;
+                                let (Taken::New(job) | Taken::Known(job)) = ahead;
+                                rest(3, || {
+                                    if let Some(handle) = heap.handle(entry.index) {
+                                        match entry.pre_show_later {
+                                            Some(true) => host.texture_slot_show_ahead_after_later(
+                                                job,
+                                                entry.index,
+                                                handle,
+                                                entry.upload_key,
+                                            ),
+                                            Some(false) => {}
+                                            None => host.texture_slot_show_ahead(
+                                                job,
+                                                entry.index,
+                                                handle,
+                                                entry.upload_key,
+                                            ),
+                                        }
+                                    }
+                                    if let Taken::New(job) = ahead {
+                                        crate::texture::ahead::send(job);
+                                    }
+                                });
+                            }
+                            if ahead.is_none() && crate::residency::upload_refused() {
+                                if installed {
+                                    crate::texture::unstage(entry.resource);
+                                }
+                                served = false;
+                                break 'waves;
+                            }
+                            let late = entry.late && ahead.is_none();
+                            let _ = crate::residency::take_staging_deferred();
+                            if ahead.is_none() && stage_out.deferred {
+                                crate::residency::note_staging_deferred();
+                            } else if let Some(view) = view
+                                && ahead.is_none()
+                            {
+                                crate::texture::UPLOAD_STAGED.set(false);
+                                crate::texture::PICKING.set(Some(
+                                    entry.there.filter(|_| entry.partly.is_none()).unwrap_or(u64::MAX),
+                                ));
+                                timed(3, || readable(list, sampled.kind, view));
+                                crate::texture::PICKING.set(None);
+                                if installed && !crate::texture::UPLOAD_STAGED.get() {
+                                    crate::texture::unstage(entry.resource);
+                                }
+                            }
+                            if ahead.is_none()
+                                && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
+                            {
+                                if installed {
+                                    crate::texture::unstage(entry.resource);
+                                }
+                                served = false;
+                                break 'waves;
+                            }
+                            if entry.shows_other && let Some(handle) = heap.handle(entry.index) {
+                                shown(2, || host.texture_slot_flip(list, entry.index, handle, entry.upload_key));
+                            }
+                            if late && let Some(handle) = heap.handle(entry.index) {
+                                match entry.pre_show_later {
+                                    Some(true) => shown(1, || {
+                                        host.texture_slot_flip_after_later(list, entry.index, handle, entry.upload_key);
+                                    }),
+                                    Some(false) => {}
+                                    None => shown(1, || {
+                                        host.texture_slot_show_after(list, entry.index, handle, entry.upload_key);
+                                    }),
+                                }
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if crate::book::on()
+                                && let Some(texture) = texture.filter(|t| crate::pool::fresh(t))
+                            {
+                                use windows::core::Interface;
+                                let raw = texture.as_raw() as usize;
+                                let asked = crate::host::submissions();
+                                let slot_index = entry.index;
+                                list.defer_host(move || {
+                                    let (started, finished) = crate::host::submissions();
+                                    crate::book::note(raw, || {
+                                        format!(
+                                            "; upload for slot {slot_index} recorded at submissions {asked:?}, sent as submission {started} (finished {finished}) at {:.3} s",
+                                            crate::host::now_ms() as f64 / 1e3
+                                        )
+                                    });
+                                });
+                            }
+                            let _ = texture;
+                            static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !GONE.load(Ordering::Relaxed)
+                                && let Some(why) = rest(6, crate::descriptor::host::device_removed)
+                            {
+                                GONE.store(true, Ordering::Relaxed);
+                                let text: String = format!("{view:?}").chars().take(300).collect();
+                                tracing::error!(why, slot = entry.index, "the host device went while textures picked by index were made ready; last: {text}");
+                                crate::host::log_removal_context();
+                                tells.flush();
+                                return false;
+                            }
+                            let (bytes, whole) =
+                                rest(5, || crate::texture::staged(entry.resource, entry.there.is_none())).unwrap_or((0, true));
+                            let again = match entry.partly {
+                                Some(mapped) => Some((frame + 1, mapped)),
+                                None => (!whole).then_some((frame + 120, 0)),
+                            };
+                            if again.is_some() {
+                                HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
+                            }
+                            if raced_tabled {
+                                HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
+                                outcome(slot_outcome::TABLED);
+                                tells.tell(entry.index, entry.write, Told::Done(again));
+                                continue;
+                            }
+                            outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
+                            let staged_fingerprint = if again.is_none() && recheck_on {
+                                let mem = crate::texture::staged_memory(entry.resource);
+                                if let Some((at, len, print)) = entry.pre_print
+                                    && mem == Some((at, len))
+                                {
+                                    Some((at, len, print))
+                                } else {
+                                    rest(2, || mem.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len))))
+                                }
+                            } else {
+                                None
+                            };
+                            rest(6, || crate::texture::unstage(entry.resource));
+                            spent.fetch_add(bytes, Ordering::Relaxed);
+                            since_asked += bytes;
+                            if entry.first_upload || ((room || entry.pressure_upload) && since_asked >= 32 << 20) {
+                                since_asked = 0;
+                                if entry.pressure_upload || first_upload_fresh() {
+                                    (memory, room) = rest(6, || {
+                                        let current = crate::host::host().and_then(|h| h.video_memory());
+                                        (current, crate::resource::room(current))
+                                    });
+                                } else {
+                                    room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                                }
+                            }
+                            HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                            HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+                            tells.tell(entry.index, entry.write, match staged_fingerprint {
+                                Some((at, len, print)) => Told::Recheck(frame + entry.again_in, (at, len), print, 0, frame),
+                                None => Told::Done(again),
+                            });
+                        }
+                    }
+                }
+                i = j;
+            }
+            flush_mirrors(&mut deferred_mirrors);
+            pos = end;
+        }
+        flush_mirrors(&mut deferred_mirrors);
+        tells.flush();
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
@@ -4771,7 +6414,10 @@ impl State {
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        static ALPHA_TOO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let alpha_too = *ALPHA_TOO.get_or_init(|| {
+            !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0")
+        });
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {
@@ -5480,7 +7126,13 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        compute: bool,
+        flusher: &mut Option<crate::descriptor::host::QueueFlusher<'static>>,
+    ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -5515,13 +7167,23 @@ impl State {
         if key.is_some() {
             TESTED_DEPTH.set((depth_before.0, false));
         }
-        if let Some((view, _refs)) = host.mirror(index, handle, true) {
+        let mirrored = if crate::descriptor::host::queue_snapshot() {
+            if !flusher.as_ref().is_some_and(|f| f.same_host(host)) {
+                *flusher = Some(crate::descriptor::host::QueueFlusher::new(host));
+            }
+            flusher.as_mut().expect("flusher initialized").mirror_tabled(index, handle)
+        } else {
+            host.mirror(index, handle, true).map(|held| (held, false))
+        };
+        if let Some(((view, _refs), already_tabled)) = mirrored {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
+            if !already_tabled {
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                } else {
+                    host.slot_tabled(index);
+                }
             }
             if let Some(key) = key {
                 let depth = TESTED_DEPTH.get().1;
@@ -5568,10 +7230,13 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+        {
+            let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
+            for &(g, e) in &plan.direct {
+                let group = &plan.groups[g];
+                if !selected_slot(&fresh, group.slot) {
+                    self.table_entry(list, &group.entries[e], compute, &mut flusher);
+                }
             }
         }
         let mut made = Few::default();
@@ -5728,6 +7393,7 @@ impl State {
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
+                    let mut staging_deferred = false;
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
                         if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
@@ -5740,18 +7406,20 @@ impl State {
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+                            staging_deferred = crate::residency::take_staging_deferred();
+                            if kind == ResourceType::Srv && !staging_deferred {
                                 listed.ready = (list.epoch(), tested.0, depth);
                             }
                         }
                     }
                     // (Told once per record and recording; with
-                    // `VICTORY_TABLED_REREAD=1` also of a slot the queue
-                    // holds again since: written after its first read.)
+                    // `VICTORY_TABLED_REREAD=1` or `VICTORY_TEX_SKIP=1` also of
+                    // a slot the queue holds again since: written after its first read.)
                     if let Some(title) = title_first
                         && listed.texture
                         && (listed.tabled != Some((title + k, kind.is_some()))
-                            || (crate::descriptor::host::tabled_reread()
+                            || ((crate::descriptor::host::tabled_reread()
+                                || (crate::descriptor::host::tex_skip() && !staging_deferred))
                                 && kind.is_some()
                                 && host.texture_slot_queued(title + k)))
                     {
@@ -6186,6 +7854,18 @@ impl State {
         (arguments, len): (u64, u64),
         kind: u32,
     ) -> Option<(ID3D12Resource, u64, u32, bool)> {
+        self.batched_with(list, args, (arguments, len), kind, batches(), batch_break())
+    }
+
+    fn batched_with(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        (arguments, len): (u64, u64),
+        kind: u32,
+        batch_mode: u8,
+        break_on_write: bool,
+    ) -> Option<(ID3D12Resource, u64, u32, bool)> {
         const SLOT: u32 = crate::indirect::batch::SLOT;
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -6203,6 +7883,12 @@ impl State {
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
             self.synced();
+        }
+        // Port of Darner 4938c39 (kisekinopureya): end the batch before an
+        // indirect execution whose argument range shaders since the batch
+        // opened were declared to write, even without a title barrier.
+        if break_on_write && batch_mode >= 2 && self.batch.is_some() && list.batch_written(arguments, len) {
+            self.batch = None;
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
@@ -6234,6 +7920,9 @@ impl State {
             wait: false,
         }));
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, keep });
+        if break_on_write && batch_mode >= 2 {
+            list.batch_opened();
+        }
         Some((scratch, at, SLOT, true))
     }
 
@@ -6373,6 +8062,7 @@ impl State {
         let offset = args.offset(arguments);
         let windowed = windows()
             && kind != DISPATCH
+            && !(kind == MESH && crate::indirect::mesh_x11() == crate::indirect::MeshX11::Strict)
             && max == 1
             && count.is_none()
             && !p.stages.iter().any(|stage| stage.translated().stores);
@@ -8028,5 +9718,135 @@ mod droot_tests {
         assert_eq!(same_entry_lookup(102, &(0x8000, 0x2000, ResourceType::Srv, [0, 0, 0, 0], 0)), Some(true));
         assert_eq!(same_entry_lookup(102, &(0x8000 + 255 * 32, 0x2000, ResourceType::Srv, [255, 0, 0, 0], 0)), Some(false));
         assert_eq!(same_entry_lookup(102, &(0x8000 + 256 * 32, 0x2000, ResourceType::Srv, [256, 0, 0, 0], 0)), None);
+    }
+
+    #[test]
+    fn batch_break_env_modes() {
+        assert!(!parse_batch_break(None));
+        assert!(!parse_batch_break(Some("")));
+        assert!(!parse_batch_break(Some("0")));
+        assert!(!parse_batch_break(Some(" 0 ")));
+        assert!(parse_batch_break(Some("1")));
+        assert!(parse_batch_break(Some(" 1 ")));
+    }
+
+    /// Ported Darner 4938c39 (`VICTORY_INDIRECT_BATCH_BREAK`): under mode 2,
+    /// an indirect dispatch whose argument range a shader since the batch
+    /// opened was declared to write ends the open batch even without a title
+    /// barrier, while disjoint dispatches stay batched. Re-declaring the same
+    /// range after a new batch opens still breaks the new batch despite
+    /// `gpu_written` deduplication, and `break_on_write = false` keeps the
+    /// legacy behaviour.
+    #[test]
+    fn batch_break_on_declared_argument_write() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const DISPATCH: u32 = 2;
+        const LEN: usize = 64 << 10;
+        const WRITE_WATCH: u32 = 0x20_0000;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        // SAFETY: memory of our own, never freed (shadow registry keeps its copy).
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | WRITE_WATCH, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        crate::shadow::register(0x5a5a_4938, base, LEN as u64);
+        let Some(args) = crate::shadow::find_any(base, 256) else {
+            list.close();
+            return;
+        };
+
+        let a = base;
+        let b = base + 32;
+        let c = base + 64;
+
+        // 1. With break_on_write = true (default):
+        let mut state = State::default();
+        // Dispatch #1 opens batch #1 (`clamped = true`) and starts a fresh WriteLog.
+        let (_, _, _, opened1) = state.batched_with(&list, &args, (a, 12), DISPATCH, 2, true).expect("batch 1");
+        assert!(opened1, "first dispatch opens batch 1");
+        assert!(!list.batch_written(a, 12));
+        assert!(!list.batch_written(c, 12));
+
+        // Preceding compute shader declares a UAV write covering `c` (e.g. CS_BatchCullMeshlets).
+        args.shader_writes(&list, c, 32);
+        assert!(!list.batch_written(b, 12), "disjoint record b is not written");
+        assert!(list.batch_written(c, 12), "record c overlaps declared write");
+
+        // Dispatch #2 reads disjoint `b`: stays in batch #1 (`opened = false`).
+        let (_, _, _, opened2) = state.batched_with(&list, &args, (b, 12), DISPATCH, 2, true).expect("batch 1 reuse");
+        assert!(!opened2, "disjoint dispatch stays in open batch");
+
+        // Dispatch #3 reads `c` with NO title barrier: MUST break batch #1 and open batch #2!
+        let (_, _, _, opened3) = state.batched_with(&list, &args, (c, 12), DISPATCH, 2, true).expect("batch 2");
+        assert!(opened3, "dispatch reading shader-written arguments must open a new batch");
+        assert!(!list.batch_written(c, 12), "new batch clears prior writes");
+
+        // Dispatch #4 reads `c` again with no new writes: stays in batch #2.
+        let (_, _, _, opened4) = state.batched_with(&list, &args, (c, 12), DISPATCH, 2, true).expect("batch 2 reuse");
+        assert!(!opened4, "unwritten record stays in batch 2");
+
+        // Re-declaring the exact SAME `(args, c, 32)` write (already in `gpu_written` dedup set!)
+        // must STILL mark `batch_writes` so Dispatch #5 breaks batch #2!
+        args.shader_writes(&list, c, 32);
+        assert!(list.batch_written(c, 12), "repeated shader write after new batch must be noted");
+        let (_, _, _, opened5) = state.batched_with(&list, &args, (c, 12), DISPATCH, 2, true).expect("batch 3");
+        assert!(opened5, "repeated declared write must break batch 2");
+
+        // `note_batch_write` (in-place / write-combined path) also breaks the batch.
+        list.note_batch_write(b, 16);
+        assert!(list.batch_written(b, 12));
+        let (_, _, _, opened6) = state.batched_with(&list, &args, (b, 12), DISPATCH, 2, true).expect("batch 4");
+        assert!(opened6, "note_batch_write must break open batch");
+
+        list.close();
+        list.reset();
+        // After reset, batch_writes is cleared to None (`batch_written` defaults to conservative true).
+        assert!(list.batch_written(a, 12));
+
+        // 2. With break_on_write = false (`VICTORY_INDIRECT_BATCH_BREAK=0`):
+        let mut legacy = State::default();
+        let (_, _, _, leg1) = legacy.batched_with(&list, &args, (a, 12), DISPATCH, 2, false).expect("legacy 1");
+        assert!(leg1);
+        args.shader_writes(&list, c, 32);
+        let (_, _, _, leg2) = legacy.batched_with(&list, &args, (c, 12), DISPATCH, 2, false).expect("legacy 2");
+        assert!(!leg2, "with break disabled, mode 2 keeps the open batch");
+
+        list.close();
+        list.reset();
+    }
+
+    /// Regression for cpu-review HIGH finding on 48d7c6aa3: an unaliased
+    /// uploaded texture must NOT be retired at `looks == 0` (+4 frames),
+    /// because late (>4-frame) non-aliased CPU/DirectStorage fills rely on the
+    /// full `RECHECK_FRAMES` ladder `[4, 12, 40, 120, 400]`.
+    #[test]
+    fn tex_skip_keeps_all_late_rechecks_for_unaliased_textures() {
+        use crate::descriptor::host::Told;
+        let at = 0x7fea_0000_0000u64;
+        let len = 65_536u64;
+        let print = 0x1234_5678_9abc_def0u64;
+        assert!(
+            crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize).is_empty(),
+            "test address must be unaliased"
+        );
+        let mut frame = 100u64 + RECHECK_FRAMES[0];
+        for looks in 0u8..4 {
+            let next = next_recheck_told(frame, at, len, print, looks, 100);
+            match next {
+                Told::Recheck(due, span, got_print, got_looks, uploaded) => {
+                    assert_eq!(due, frame + RECHECK_FRAMES[usize::from(looks) + 1]);
+                    assert_eq!(span, (at, len));
+                    assert_eq!(got_print, print);
+                    assert_eq!(got_looks, looks + 1);
+                    assert_eq!(uploaded, 100);
+                    frame = due;
+                }
+                other => panic!("unaliased recheck must stay active at looks={looks}, got {other:?}"),
+            }
+        }
+        assert!(matches!(next_recheck_told(frame, at, len, print, 4, 100), Told::Done(None)));
     }
 }

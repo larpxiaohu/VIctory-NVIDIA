@@ -41,6 +41,7 @@ mod external;
 pub mod fence;
 pub mod frame;
 pub mod foxhound;
+pub mod mapper;
 /// The window in front and its program, named for lines (`VICTORY_FOCUS_REAL`).
 #[cfg(windows)]
 pub mod front;
@@ -134,6 +135,10 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Drops spare D3D12 upload scratch buffers to reclaim Windows committed memory.
+/// Returns the bytes freed; call before retrying a failed `VirtualAlloc(MEM_COMMIT)`.
+#[cfg(windows)]
+pub use host::trim_spare_chunks_all as trim_spare_chunks;
 #[cfg(windows)]
 pub use host::stall::watcher as card_stall_watcher;
 /// Registers what the streaming module says of its requests in flight, for
@@ -167,10 +172,19 @@ pub fn place_process() {
 }
 
 /// For a thread of another crate below the frame's in priority (DirectStorage's): on the
-/// half the process was not placed on ([`place_process`]); nothing where it was not.
+/// half the process was not placed on ([`place_process`]) or on Intel E-cores
+/// (`VICTORY_SLOW_CORES_BG=1`); nothing where neither applies.
 #[cfg(windows)]
 pub fn keep_off_the_frames_cores(what: &str) {
     cores::keep_off_the_frames_cores(what);
+}
+
+/// For a frame-critical thread of another crate (e.g. `xmem` mapping workers): softly
+/// prefers performance cores on Intel hybrid CPUs under `VICTORY_FAST_CORES_CRIT=1`;
+/// no-op when unset.
+#[cfg(windows)]
+pub fn keep_critical_on_fast_cores(what: &str) {
+    cores::keep_critical_on_fast_cores(what);
 }
 
 /// The logical processors [`keep_off_the_frames_cores`] leaves a thread on.
@@ -203,7 +217,10 @@ pub use gpu_ro::{noting as gpu_ro_noting, title_memory_gpu_readonly, title_memor
 pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
-    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
-    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
+    SoftViews, kernel_writing, soft_view_guards, stream_written as stream_memory_written,
+    title_memory_allocated, title_memory_freed, title_memory_made_real,
+    title_memory_notes_gathered, title_memory_reading, title_memory_remapped, title_memory_remapping,
+    title_memory_splitting, title_memory_unmapping, title_memory_written, title_placeholder_reserved,
+    use_lazy_views, use_soft_views,
+    writing as kernel_will_write,
 };

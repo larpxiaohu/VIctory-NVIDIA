@@ -114,6 +114,9 @@ fn fill() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         // SAFETY: this thread's own priority.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        if crate::cores::slow_cores_bg() || crate::cores::ccd1_offload() {
+            crate::cores::keep_off_the_frames_cores("victory-ahead");
+        }
     }
     // (The first buffer may be asked for while the host is still being set up.)
     let mut waited = 0;

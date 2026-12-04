@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod par;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{HostList, host};
 use crate::object::This;
+use windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -101,6 +103,9 @@ pub(crate) struct Staging {
     /// (and the levels' mask and the pattern tables after them), and this
     /// what the card detiles them into and the list copies from.
     gpu: Option<Gpu>,
+    /// Reused pooled upload memory whose zero-fill was deferred to a
+    /// background `UPLOAD_AHEAD` worker (`VICTORY_UPLOAD_AHEAD_MORE=1`).
+    needs_zero: std::sync::atomic::AtomicBool,
 }
 
 /// A texture's detiling on the card ([`Staging::gpu`]).
@@ -396,7 +401,7 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+static STAGING: Mutex<Option<crate::host::ByCopy<Arc<Staging>>>> = Mutex::new(None);
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -568,7 +573,7 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+static THROUGH: Mutex<Option<crate::host::ByCopy<Arc<Through>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -595,7 +600,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
+        let map = map.get_or_insert_with(Default::default);
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
@@ -1066,7 +1071,7 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+static HOST_WRITTEN: Mutex<Option<crate::host::FastSet<usize>>> = Mutex::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
@@ -1290,11 +1295,66 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Faster texture-pass change detection (`VICTORY_TEX_HASH_FAST=1`, off by default):
+/// - 4-lane AES-NI 128-bit digest (`digest_aes`, scalar fallback when AES-NI absent),
+/// - direct in-place hashing under `title_memory_reading_now()` for mapped physical views
+///   (skipping `fill(0)`, `safecopy`, and `shown_runs` allocations),
+/// - live unguarded `GetWriteWatch` dirty-page skip (`writes_since_live`) for large `MEM_WRITE_WATCH` textures,
+/// - reusing `unchanged`'s verified fingerprint to eliminate the duplicate post-`same` `fingerprint()` call.
+/// Unset or `0`: exact `rel/v2.1-rc2` code path.
+pub(crate) fn tex_hash_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TEX_HASH_FAST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_TEX_HASH_FAST=1: fast texture change detection (in-place AES-NI digest, live write-watch skip, fingerprint reuse)"
+            );
+        }
+        on
+    })
+}
+
+/// Optional fast-path metadata kept alongside a host copy's held digest
+/// (populated only when `VICTORY_TEX_HASH_FAST=1`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HeldFast {
+    /// Cached `(at, len, print)` fingerprint matching `HeldCopy::hash`.
+    pub(crate) print: Option<(u64, u64, u64)>,
+    /// Live write-watch asking number (`writes_since_live`) recorded BEFORE the
+    /// bytes matching `HeldCopy::hash` were read (`0` = not write-watched / unknown).
+    pub(crate) watch_asked: u64,
+    /// `crate::watch::alloc_epoch()` when `watch_asked` was recorded.
+    pub(crate) alloc_epoch: u64,
+}
+
+/// What a host copy was filled with last: the first mip level, the digest of
+/// the title memory it was read from, and optional fast-path metadata.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldCopy {
+    pub(crate) from: u32,
+    pub(crate) hash: Digest,
+    pub(crate) fast: HeldFast,
+}
+
+impl HeldCopy {
+    pub(crate) fn new(from: u32, hash: Digest) -> Self {
+        Self { from, hash, fast: HeldFast::default() }
+    }
+}
+
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// lanes of folded multiplications over 64 bytes at a time (or 4-lane AES-NI
+/// when `VICTORY_TEX_HASH_FAST=1`).
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    if tex_hash_fast() {
+        return digest_fast(bytes);
+    }
+    digest_scalar(bytes)
+}
+
+/// Baseline scalar 128-bit digest (`rel/v2.1-rc2`).
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -1336,6 +1396,130 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
     let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
     Digest(u128::from(low) << 64 | u128::from(high))
+}
+
+/// Fast hardware-accelerated 128-bit digest (4-lane AES-NI when supported,
+/// scalar fallback otherwise).
+fn digest_fast(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_AES.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse4.1")
+        }) {
+            // SAFETY: runtime feature check above verified AES-NI and SSE4.1.
+            return unsafe { digest_aes(bytes) };
+        }
+    }
+    digest_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse4.1")]
+unsafe fn digest_aes(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+
+    let k0 = _mm_set_epi64x(0xa076_1d64_78bd_642f_u64 as i64, 0xe703_7ed1_a0b4_28db_u64 as i64);
+    let k1 = _mm_set_epi64x(0x8ebc_6af0_9c88_c6e3_u64 as i64, 0x5899_65cc_7537_4cc3_u64 as i64);
+    let k2 = _mm_set_epi64x(0x1d8e_4e27_c47d_124f_u64 as i64, 0xeb44_acca_b455_d165_u64 as i64);
+    let k3 = _mm_set_epi64x(0x9e37_79b9_7f4a_7c15_u64 as i64, 0xc2b2_ae3d_27d4_eb4f_u64 as i64);
+
+    let len = bytes.len();
+    let len_vec = _mm_set_epi64x(len as i64, (len as u64).rotate_left(32) as i64);
+    let mut v0 = _mm_xor_si128(k0, len_vec);
+    let mut v1 = _mm_xor_si128(k1, len_vec);
+    let mut v2 = _mm_xor_si128(k2, len_vec);
+    let mut v3 = _mm_xor_si128(k3, len_vec);
+
+    let mut ptr = bytes.as_ptr();
+    let mut rem = len;
+
+    while rem >= 128 {
+        // SAFETY: `rem >= 128` guarantees 128 readable bytes starting at `ptr`.
+        unsafe {
+            let b0 = _mm_loadu_si128(ptr.cast());
+            let b1 = _mm_loadu_si128(ptr.add(16).cast());
+            let b2 = _mm_loadu_si128(ptr.add(32).cast());
+            let b3 = _mm_loadu_si128(ptr.add(48).cast());
+            v0 = _mm_aesenc_si128(v0, b0);
+            v1 = _mm_aesenc_si128(v1, b1);
+            v2 = _mm_aesenc_si128(v2, b2);
+            v3 = _mm_aesenc_si128(v3, b3);
+
+            let b4 = _mm_loadu_si128(ptr.add(64).cast());
+            let b5 = _mm_loadu_si128(ptr.add(80).cast());
+            let b6 = _mm_loadu_si128(ptr.add(96).cast());
+            let b7 = _mm_loadu_si128(ptr.add(112).cast());
+            v0 = _mm_aesenc_si128(v0, b4);
+            v1 = _mm_aesenc_si128(v1, b5);
+            v2 = _mm_aesenc_si128(v2, b6);
+            v3 = _mm_aesenc_si128(v3, b7);
+
+            ptr = ptr.add(128);
+        }
+        rem -= 128;
+    }
+
+    while rem >= 64 {
+        // SAFETY: `rem >= 64` guarantees 64 readable bytes starting at `ptr`.
+        unsafe {
+            let b0 = _mm_loadu_si128(ptr.cast());
+            let b1 = _mm_loadu_si128(ptr.add(16).cast());
+            let b2 = _mm_loadu_si128(ptr.add(32).cast());
+            let b3 = _mm_loadu_si128(ptr.add(48).cast());
+            v0 = _mm_aesenc_si128(v0, b0);
+            v1 = _mm_aesenc_si128(v1, b1);
+            v2 = _mm_aesenc_si128(v2, b2);
+            v3 = _mm_aesenc_si128(v3, b3);
+            ptr = ptr.add(64);
+        }
+        rem -= 64;
+    }
+
+    if rem >= 16 {
+        // SAFETY: `rem >= 16` guarantees 16 readable bytes at `ptr`.
+        unsafe {
+            v0 = _mm_aesenc_si128(v0, _mm_loadu_si128(ptr.cast()));
+            ptr = ptr.add(16);
+        }
+        rem -= 16;
+    }
+    if rem >= 16 {
+        // SAFETY: `rem >= 16` guarantees 16 readable bytes at `ptr`.
+        unsafe {
+            v1 = _mm_aesenc_si128(v1, _mm_loadu_si128(ptr.cast()));
+            ptr = ptr.add(16);
+        }
+        rem -= 16;
+    }
+    if rem >= 16 {
+        // SAFETY: `rem >= 16` guarantees 16 readable bytes at `ptr`.
+        unsafe {
+            v2 = _mm_aesenc_si128(v2, _mm_loadu_si128(ptr.cast()));
+            ptr = ptr.add(16);
+        }
+        rem -= 16;
+    }
+    if rem > 0 {
+        let mut tail = [0u8; 16];
+        // SAFETY: `rem < 16` and `ptr` has `rem` readable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), rem);
+            v3 = _mm_aesenc_si128(v3, _mm_loadu_si128(tail.as_ptr().cast()));
+        }
+    }
+
+    let a = _mm_aesenc_si128(v0, _mm_aesenc_si128(v1, k0));
+    let b = _mm_aesenc_si128(v2, _mm_aesenc_si128(v3, k1));
+    let mut h = _mm_aesenc_si128(a, b);
+    h = _mm_aesenc_si128(h, len_vec);
+    h = _mm_aesenc_si128(h, k2);
+    h = _mm_aesenc_si128(h, k3);
+
+    let mut out = [0u8; 16];
+    // SAFETY: `out` is 16 writable bytes.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), h) };
+    Digest(u128::from_le_bytes(out))
 }
 
 /// See [`digest`].
@@ -2064,7 +2248,17 @@ impl Staging {
     /// ([`unchanged`]).
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| HeldCopy::new(self.first, hash));
+    }
+
+    /// Zeroes deferred reused upload memory before detiling on a background
+    /// `UPLOAD_AHEAD` worker. No-op if already zeroed on allocation.
+    pub(crate) fn zero_if_needed(&self) {
+        if self.needs_zero.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            // SAFETY: detached ahead staging belongs solely to its worker
+            // until the copy runs; `self.bytes` fits within the mapped piece.
+            unsafe { std::ptr::write_bytes(self.data, 0, self.bytes as usize) };
+        }
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2636,6 +2830,14 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
+    if tex_hash_fast() {
+        return fingerprint_fast_classified(at, len).0;
+    }
+    fingerprint_baseline(at, len)
+}
+
+/// Baseline fingerprint (`rel/v2.1-rc2`, used verbatim when `VICTORY_TEX_HASH_FAST` is unset).
+fn fingerprint_baseline(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2648,7 +2850,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
-            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
+            print = print.rotate_left(37) ^ digest_scalar(&read[..bytes]).0;
         };
         if len <= 3 * WINDOW {
             take(0, len);
@@ -2660,6 +2862,131 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
     u64::from_le_bytes(first) | 1
+}
+
+/// Fingerprint of an already-readable slice, bit-for-bit identical to
+/// [`fingerprint_fast_classified`] over the same bytes.
+fn fingerprint_from_slice(slice: &[u8]) -> u64 {
+    const WINDOW: usize = 16 << 10;
+    let len = slice.len();
+    let mut print = 0u128;
+    let mut take = |from: usize, bytes: usize| {
+        print = print.rotate_left(37) ^ digest_fast(&slice[from..from + bytes]).0;
+    };
+    if len <= 3 * WINDOW {
+        take(0, len);
+    } else {
+        take(0, WINDOW);
+        take((len / 2) & !0xfff, WINDOW);
+        take(len - WINDOW, WINDOW);
+    }
+    (print as u64 ^ (print >> 64) as u64) | 1
+}
+
+#[inline]
+fn can_read_in_place() -> bool {
+    !through_copy() && !crate::watch::has_virtual_views()
+}
+
+fn zero_window_digest(bytes: usize) -> Digest {
+    const WINDOW: usize = 16 << 10;
+    static FULL_ZERO: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+    static ZEROS: [u8; 3 * WINDOW] = [0u8; 3 * WINDOW];
+    if bytes == WINDOW {
+        *FULL_ZERO.get_or_init(|| digest_fast(&ZEROS[..WINDOW]))
+    } else {
+        digest_fast(&ZEROS[..bytes])
+    }
+}
+
+/// Fast fingerprint (`VICTORY_TEX_HASH_FAST=1`): hashes mapped physical views
+/// directly in place under `title_memory_reading_now()` (no `fill(0)`, no
+/// `copy_mapped`), avoids `fill(0)` on readable non-view memory, and uses
+/// `zero_window_digest` for unmapped view windows.
+/// Returns `(fingerprint, is_physical_view)`.
+fn fingerprint_fast_classified(at: u64, len: u64) -> (u64, bool) {
+    const WINDOW: usize = 16 << 10;
+    let len_usize = len as usize;
+    let start = at as usize;
+    let windows_buf: [(usize, usize); 3];
+    let windows: &[(usize, usize)] = if len_usize <= 3 * WINDOW {
+        windows_buf = [(0, len_usize), (0, 0), (0, 0)];
+        &windows_buf[..1]
+    } else {
+        windows_buf = [
+            (0, WINDOW),
+            ((len_usize / 2) & !0xfff, WINDOW),
+            (len_usize - WINDOW, WINDOW),
+        ];
+        &windows_buf[..3]
+    };
+
+    if can_read_in_place()
+        && let Some(_pin) = crate::watch::title_memory_reading_now()
+        && let Some(there) = crate::inplace::shown_bytes(start, len_usize)
+    {
+        let mut print = 0u128;
+        if there >= len {
+            for &(from, bytes) in windows {
+                // SAFETY: `_pin` prevents unmapping/remapping of physical views,
+                // `can_read_in_place()` guarantees views are mapped in host memory,
+                // and `shown_bytes(start, len_usize) >= len` covers `[start + from, +bytes)`.
+                let slice = unsafe { std::slice::from_raw_parts((start + from) as *const u8, bytes) };
+                print = print.rotate_left(37) ^ digest_fast(slice).0;
+            }
+            return (((print as u64 ^ (print >> 64) as u64) | 1), true);
+        }
+        // Partially mapped view: hash mapped windows in place, zero-digest empty ones,
+        // fall back to `read_window_fast` only for a straddling window.
+        let mixed = mixed_gaps();
+        for &(from, bytes) in windows {
+            let win_at = start + from;
+            let d = match crate::inplace::shown_bytes(win_at, bytes) {
+                Some(w) if w >= bytes as u64 => {
+                    // SAFETY: `_pin` is held and `shown_bytes` covers the whole window.
+                    let slice = unsafe { std::slice::from_raw_parts(win_at as *const u8, bytes) };
+                    digest_fast(slice)
+                }
+                None if !mixed => zero_window_digest(bytes),
+                _ => read_window_digest_fast(win_at as *const u8, bytes),
+            };
+            print = print.rotate_left(37) ^ d.0;
+        }
+        return (((print as u64 ^ (print >> 64) as u64) | 1), true);
+    }
+
+    // Fallback: ordinary `VirtualAlloc` memory, soft/lazy views, or remapping in flight.
+    let mut print = 0u128;
+    for &(from, bytes) in windows {
+        let d = read_window_digest_fast((start + from) as *const u8, bytes);
+        print = print.rotate_left(37) ^ d.0;
+    }
+    (((print as u64 ^ (print >> 64) as u64) | 1), false)
+}
+
+fn read_window_digest_fast(src: *const u8, bytes: usize) -> Digest {
+    const WINDOW: usize = 16 << 10;
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if bytes == 0 {
+        return digest_fast(&[]);
+    }
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        if read.len() < 3 * WINDOW {
+            read.resize(3 * WINDOW, 0);
+        }
+        let buf = &mut read[..bytes];
+        // Fast path: try `read_into` without zeroing `buf` first (saves 48 KiB of
+        // wasted zero-writes whenever all pages of the window are readable).
+        if crate::host::read_into(src, buf) {
+            return digest_fast(buf);
+        }
+        buf.fill(0);
+        crate::host::copy_mapped(buf.as_mut_ptr(), src, bytes, false);
+        digest_fast(buf)
+    })
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -2683,22 +3010,30 @@ fn staged_from(resource: This) -> u32 {
         .map_or(u32::MAX, |s| s.first)
 }
 
+fn texture_same_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0"))
+}
+
 /// Whether the levels from `first` on of `resource`'s host copy were filled
 /// from the bytes title memory holds now: an upload would bring nothing new.
 /// (Of 787 repeated uploads of a frame that streams 398 were equal in every
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
 /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
+    if tex_hash_fast() {
+        return unchanged_fast(resource, first, false, false).0;
+    }
+    if !texture_same_enabled() {
         return false;
     }
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+    let Some(held) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
+    let (from, held) = (held.from, held.hash);
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
         return false;
     };
@@ -2714,8 +3049,230 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
-        digest(read) == held
+        digest_scalar(read) == held
     })
+}
+
+/// Fast `unchanged` check (`VICTORY_TEX_HASH_FAST=1`): returns `(same, cached_print)`
+/// where `cached_print` (when `need_print` is true) is `Some((at, span_len, print))`
+/// ready for `Told::Recheck`, eliminating the duplicate post-`same` `fingerprint()` call.
+pub(crate) fn unchanged_fast(
+    resource: This,
+    first: u32,
+    need_print: bool,
+    recheck_changed: bool,
+) -> (bool, Option<(u64, u64, u64)>) {
+    if !texture_same_enabled() {
+        return (false, None);
+    }
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return (false, None);
+    };
+    let Some(held_copy) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return (false, None);
+    };
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return (false, None);
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return (false, None);
+    };
+    let layout = &layout.planes[0].layout;
+    let view_from = crate::resource::read_from(layout, first);
+    if held_copy.from > view_from.max(copy.base) {
+        return (false, None);
+    }
+    let size = layout.bytes_from(held_copy.from) as usize;
+    let span_len = layout.bytes_from(view_from);
+    let mut fast = held_copy.fast;
+    let (same, print, updated) = check_memory_unchanged(
+        memory,
+        size,
+        span_len,
+        held_copy.hash,
+        &mut fast,
+        need_print,
+        recheck_changed,
+    );
+    if same && updated {
+        let mut guard = copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = guard.as_mut()
+            && cur.from == held_copy.from
+            && cur.hash == held_copy.hash
+        {
+            cur.fast = fast;
+        }
+    }
+    (same, print)
+}
+
+/// Core memory-verification engine for [`unchanged_fast`], factored out so unit
+/// tests and microbenchmarks can exercise every path (in-place physical views,
+/// live `MEM_WRITE_WATCH` dirty-page skip, partial mappings, and live writes)
+/// without requiring a D3D12 device.
+fn check_memory_unchanged(
+    memory: *const u8,
+    size: usize,
+    span_len: u64,
+    held: Digest,
+    fast: &mut HeldFast,
+    need_print: bool,
+    recheck_changed: bool,
+) -> (bool, Option<(u64, u64, u64)>, bool) {
+    const WATCH_MIN_BYTES: usize = 64 << 10;
+    let at = memory as u64;
+    let start = memory as usize;
+    let end = start.saturating_add(size);
+
+    let matching_print = |p: Option<(u64, u64, u64)>| -> Option<(u64, u64, u64)> {
+        if !need_print {
+            return None;
+        }
+        p.filter(|&(pa, pl, _)| pa == at && pl == span_len)
+    };
+
+    // 1. Live write-watch dirty-page skip for large `MEM_WRITE_WATCH` textures:
+    //    `writes_since_live` always polls `GetWriteWatch` directly (bypassing any
+    //    standing `j.ahead` snapshot whose `j.ahead_asked` can advance on unrelated
+    //    `wrote()` / `ask_rest()` calls) and notes dirty pages into `Journal`.
+    if !recheck_changed
+        && size >= WATCH_MIN_BYTES
+        && fast.watch_asked != 0
+        && fast.alloc_epoch == crate::watch::alloc_epoch()
+        && let Some((now, changed)) = crate::watch::writes_since_live(start, end, fast.watch_asked)
+        && !changed
+        && now > fast.watch_asked
+    {
+        let mut updated = false;
+        let print = if need_print {
+            match matching_print(fast.print) {
+                Some(p) => Some(p),
+                None => {
+                    let p = (at, span_len, fingerprint_fast_classified(at, span_len).0);
+                    fast.print = Some(p);
+                    updated = true;
+                    Some(p)
+                }
+            }
+        } else {
+            None
+        };
+        return (true, print, updated);
+    }
+
+    // 2. Direct in-place hash for mapped physical views under `title_memory_reading_now()`:
+    //    eliminates `fill(0)`, `safecopy`, and `shown_runs` Vec allocation (4x -> 1x traffic).
+    //    Physical views are always hashed live (plain CPU writes do not bump runtime epochs).
+    if can_read_in_place()
+        && let Some(_pin) = crate::watch::title_memory_reading_now()
+        && let Some(there) = crate::inplace::shown_bytes(start, size)
+    {
+        if there >= size as u64 {
+            // SAFETY: `_pin` prevents view unmapping/remapping while held,
+            // `can_read_in_place()` guarantees host-mapped views, and
+            // `shown_bytes(start, size) >= size` covers `[memory, memory + size)`.
+            let slice = unsafe { std::slice::from_raw_parts(memory, size) };
+            if digest_fast(slice) != held {
+                return (false, None, false);
+            }
+            let mut updated = false;
+            let print = if need_print {
+                match matching_print(fast.print) {
+                    Some(p) => Some(p),
+                    None if span_len as usize <= size => {
+                        let p = (at, span_len, fingerprint_from_slice(&slice[..span_len as usize]));
+                        fast.print = Some(p);
+                        updated = true;
+                        Some(p)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            return (true, print, updated);
+        }
+        // Partially mapped physical view: fall back to `read_there` (still using `digest_fast`
+        // and computing `fingerprint_from_slice` from the buffer we already filled).
+        drop(_pin);
+        let (ok, computed_print) = with_read(size, |read| {
+            if crate::host::read_there(memory, read) == 0 {
+                return (false, None);
+            }
+            if digest_fast(read) != held {
+                return (false, None);
+            }
+            let p = if need_print && span_len as usize <= size {
+                Some((at, span_len, fingerprint_from_slice(&read[..span_len as usize])))
+            } else {
+                None
+            };
+            (true, p)
+        });
+        if !ok {
+            return (false, None, false);
+        }
+        let mut updated = false;
+        let print = if let Some(p) = computed_print {
+            if fast.print != Some(p) {
+                fast.print = Some(p);
+                updated = true;
+            }
+            Some(p)
+        } else {
+            matching_print(fast.print)
+        };
+        return (true, print, updated);
+    }
+
+    // 3. Non-view memory (e.g. `MEM_WRITE_WATCH` `VirtualAlloc`), virtual views,
+    //    or remapping in flight: record a live write-watch token BEFORE reading,
+    //    and try `read_into` directly before falling back to `read_there` (avoids `fill(0)`).
+    let alloc_epoch = crate::watch::alloc_epoch();
+    let before_watch = if size >= WATCH_MIN_BYTES && !crate::watch::has_virtual_views() {
+        crate::watch::writes_since_live(start, end, 0).map(|(now, _)| now)
+    } else {
+        None
+    };
+
+    let (ok, computed_print) = with_read(size, |read| {
+        if !crate::host::read_into(memory, read) && crate::host::read_there(memory, read) == 0 {
+            return (false, None);
+        }
+        if digest_fast(read) != held {
+            return (false, None);
+        }
+        let p = if need_print {
+            match matching_print(fast.print) {
+                Some(p) => Some(p),
+                None if span_len as usize <= size => {
+                    Some((at, span_len, fingerprint_from_slice(&read[..span_len as usize])))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        (true, p)
+    });
+    if !ok {
+        return (false, None, false);
+    }
+    let mut updated = false;
+    if let Some(asked) = before_watch
+        && (fast.watch_asked != asked || fast.alloc_epoch != alloc_epoch)
+    {
+        fast.watch_asked = asked;
+        fast.alloc_epoch = alloc_epoch;
+        updated = true;
+    }
+    if let Some(p) = computed_print
+        && fast.print != Some(p)
+    {
+        fast.print = Some(p);
+        updated = true;
+    }
+    (true, computed_print.or_else(|| matching_print(fast.print)), updated)
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -2748,18 +3305,21 @@ pub(crate) fn is_staged(resource: This) -> bool {
 /// look, under a microsecond), as they do for placed textures
 /// ([`mapped_bytes`]). `VICTORY_STAGED_ASK_ALL=1`: Windows is asked of every
 /// texture, as before.
-pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
+pub(crate) fn is_whole(resource: This, memory: *const u8, read: usize) -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var_os("VICTORY_STAGED_ASK_ALL").is_some_and(|v| v == "1")) {
+        committed(memory, read)
+    } else {
+        !crate::resource::at_title_address(resource) || all_there(memory, read)
+    }
+}
+
+pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     let s = {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    let whole = !ask
-        || if *ALL.get_or_init(|| std::env::var_os("VICTORY_STAGED_ASK_ALL").is_some_and(|v| v == "1")) {
-            committed(s.memory, s.read)
-        } else {
-            !crate::resource::at_title_address(resource) || all_there(s.memory, s.read)
-        };
+    let whole = !ask || is_whole(resource, s.memory, s.read);
     Some((s.read as u64, whole))
 }
 
@@ -2846,6 +3406,39 @@ fn by_query() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COMMITTED_QUERY").is_some_and(|v| v == "1"))
 }
 
+const KERNEL_PAGE: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    static MAPPED_BATCH_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `mapped_bytes` batches 64 KiB block working-set probes into one
+/// `K32QueryWorkingSetEx` call per 256 blocks (`VICTORY_MAPPED_BATCH=1`; off
+/// when unset = baseline per-block `readable(lo, 1, true)` loop; port of
+/// upstream `6a0cbe685` by Matheus and `421804a43` by ghptc).
+fn mapped_batch() -> bool {
+    #[cfg(test)]
+    if let Some(v) = MAPPED_BATCH_IN_TEST.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BATCH").is_some_and(|v| v == "1"))
+}
+
+fn query_working_set(info: &mut [PSAPI_WORKING_SET_EX_INFORMATION]) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a valid nonempty slice of the structures the query fills, in our own process.
+    unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), size_of_val(info) as u32) != 0 }
+}
+
+fn working_set_page_readable(entry: &PSAPI_WORKING_SET_EX_INFORMATION, asked: bool) -> bool {
+    // SAFETY: bit 0 of the flags says whether the query found the page resident.
+    let resident = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+    resident || crate::host::read_into(entry.VirtualAddress.cast(), &mut [0])
+}
+
 /// Of the kernel's pages that hold `[at, at + len)` (`len > 0`): how many
 /// can be read, and how many there are; with `all`, it stops at the first
 /// that cannot. One question to the kernel for up to 256 pages at once
@@ -2855,9 +3448,6 @@ fn by_query() -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
-    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    const KERNEL_PAGE: usize = 4096;
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
     let of = last - first + 1;
     let mut there = 0;
@@ -2869,20 +3459,9 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         for (i, entry) in info[..n].iter_mut().enumerate() {
             entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
         }
-        // SAFETY: `n` entries of the size given; our own process.
-        let asked = unsafe {
-            K32QueryWorkingSetEx(
-                GetCurrentProcess(),
-                info.as_mut_ptr().cast(),
-                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
-            )
-        } != 0;
-        for (i, entry) in info[..n].iter().enumerate() {
-            // Bit 0 of the answer: the page is in the working set.
-            // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
-            let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+        let asked = query_working_set(&mut info[..n]);
+        for entry in &info[..n] {
+            if working_set_page_readable(entry, asked) {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -2891,6 +3470,39 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         page += n;
     }
     (there, of)
+}
+
+/// A texture poll samples one kernel page per 64 KiB block. Batch the
+/// same sparse addresses, and clip the first and last blocks to the span.
+fn mapped_blocks(start: usize, end: usize) -> u64 {
+    const BLOCK: usize = 64 << 10;
+    let (mut block, mut there) = (start & !(BLOCK - 1), 0);
+    // SAFETY: plain input/output data for the query.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    while block < end {
+        let count = (1 + (end - 1 - block) / BLOCK).min(info.len());
+        let entries = &mut info[..count];
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let lo = (block + i * BLOCK).max(start);
+            entry.VirtualAddress = (lo & !(KERNEL_PAGE - 1)) as *mut _;
+        }
+        let asked = query_working_set(entries);
+        for entry in entries {
+            let lo = block.max(start);
+            let hi = block.saturating_add(BLOCK).min(end);
+            // A failed batch may still be answerable one page at a time.
+            let mapped = if asked || count == 1 {
+                working_set_page_readable(entry, asked)
+            } else {
+                readable(lo, 1, true).0 == 1
+            };
+            if mapped {
+                there += (hi - lo) as u64;
+            }
+            block = block.saturating_add(BLOCK);
+        }
+    }
+    there
 }
 
 fn committed_by_query(at: *const u8, len: usize) -> bool {
@@ -2950,6 +3562,9 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         // for each of its missing pages, every frame it stayed due: 1,663
         // textures "uploaded in part" kept the pass over the heap's views at
         // 90-160 ms a frame (run 81). `VICTORY_MAPPED_BY_PAGE=1`: by page.
+        if mapped_batch() {
+            return mapped_blocks(start, end);
+        }
         const BLOCK: usize = 64 << 10;
         let mut there = 0u64;
         let mut block = start & !(BLOCK - 1);
@@ -2982,18 +3597,43 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
-    let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let map = map.get_or_insert_with(Default::default);
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
     {
         return Some(s.clone());
     }
+    let s = make_staging(resource, copy, first, on_demand, true)?;
+    let memory = s.memory as usize;
+    map.insert(resource as usize, s.clone());
+    live_add(resource as usize, memory);
+    Some(s)
+}
+
+/// Detached staging state for a one-shot `UPLOAD_AHEAD` job
+/// (`VICTORY_UPLOAD_AHEAD_MORE=1`): bypasses the global `STAGING` map and
+/// `LIVE` index, and defers reused upload-memory zeroing to the background
+/// copy-queue worker ([`Staging::zero_if_needed`]).
+pub(crate) fn staging_detached(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+    if crate::resource::host_tiled(resource).is_some() {
+        return None;
+    }
+    make_staging(resource, copy, first, false, false)
+}
+
+fn make_staging(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    on_demand: bool,
+    zero_now: bool,
+) -> Option<Arc<Staging>> {
+    let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -3057,9 +3697,15 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         None
     };
     let upload_bytes = gpu.as_ref().map_or(total, |g| g.raw.bytes);
-    let pooled_piece = if gpu.is_some() { None } else { crate::pool::staging(host, upload_bytes) };
-    let (piece, buffer, base, data) = match pooled_piece {
-        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+    let pooled_piece = if gpu.is_some() {
+        None
+    } else if zero_now {
+        crate::pool::staging(host, upload_bytes).map(|(p, b, s, d)| (p, b, s, d, false))
+    } else {
+        crate::pool::staging_raw(host, upload_bytes)
+    };
+    let (piece, buffer, base, data, needs_zero) = match pooled_piece {
+        Some((piece, buffer, base, data, needs_zero)) => (Some(piece), buffer, base, data, needs_zero),
         None => {
             let speculative = PICKING.get().is_some() && !BAKING.get();
             if crate::residency::upload_refused()
@@ -3075,7 +3721,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                     d.Width, d.Height, d.DepthOrArraySize, d.Format.0
                 )
             });
-            (None, buffer, 0, data)
+            (None, buffer, 0, data, false)
         }
     };
     if let Some(gpu) = &gpu {
@@ -3087,7 +3733,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
-    let s = Arc::new(Staging {
+    Some(Arc::new(Staging {
         buffer,
         base,
         _piece: piece,
@@ -3117,15 +3763,353 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         gpu,
-    });
-    map.insert(resource as usize, s.clone());
-    live_add(resource as usize, memory as usize);
-    Some(s)
+        needs_zero: std::sync::atomic::AtomicBool::new(needs_zero),
+    }))
+}
+
+/// Read-only pre-check matching [`unchanged`] for parallel texture-pass workers
+/// (`VICTORY_TEXPAR`): returns `Some((copy_serial, is_unchanged))` only when
+/// `resource` already has a host copy covering `first` (so `want_level` +
+/// `host_resource_for_upload` will not grow it to a finer mip). Returns `None`
+/// when the check must run serially after `host_resource_for_upload`.
+pub(crate) fn unchanged_precheck(resource: This, first: u32) -> Option<(u64, bool)> {
+    let copy = crate::resource::made_copy(resource)?;
+    let (_, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let need = crate::resource::read_from(&layout.planes[0].layout, first);
+    if copy.base > need {
+        return None;
+    }
+    let serial = copy.serial;
+    Some((serial, unchanged(resource, first)))
+}
+
+/// Builds a detached [`Staging`] buffer (layout, `GetCopyableFootprints`,
+/// optional GPU detile tables, and pooled/committed upload memory allocation +
+/// zeroing) without holding the global `STAGING` mutex. Intended for parallel
+/// worker preparation in `VICTORY_TEXPAR`; returns `(staging, deferred)`.
+pub(crate) fn build_staging_detached(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    picking: Option<u64>,
+    baking: bool,
+) -> (Option<Arc<Staging>>, bool) {
+    struct ThreadState {
+        picking: Option<u64>,
+        baking: bool,
+    }
+    impl Drop for ThreadState {
+        fn drop(&mut self) {
+            PICKING.set(self.picking);
+            BAKING.set(self.baking);
+        }
+    }
+    let _guard = ThreadState { picking: PICKING.replace(picking), baking: BAKING.replace(baking) };
+    let _ = crate::residency::take_staging_deferred();
+    let made = build_staging_detached_inner(resource, copy, first);
+    let deferred = crate::residency::take_staging_deferred();
+    (made, deferred)
+}
+
+fn build_staging_detached_inner(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+) -> Option<Arc<Staging>> {
+    let texture = &copy.texture;
+    let on_demand = crate::resource::host_tiled(resource).is_some();
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone()) else {
+        once!(?desc, "texture contents without a console layout not uploaded");
+        return None;
+    };
+    if layout.desc.swizzle.xor() {
+        once!(?desc, "texture contents in an XOR mode not uploaded");
+        return None;
+    }
+    let host = host()?;
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let level0 = copy.base;
+    let mips = level0 + u32::from(d.MipLevels);
+    let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    let read = layout.bytes_from(first) as usize;
+    let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        mips - first
+    } else {
+        (mips - first) * u32::from(d.DepthOrArraySize)
+    };
+    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+    let mut rows = vec![0u32; count as usize];
+    let mut total = 0;
+    // SAFETY: outputs for `count` subresources; `GetCopyableFootprints` is free-threaded.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            &d,
+            first - level0,
+            count,
+            0,
+            Some(footprints.as_mut_ptr()),
+            Some(rows.as_mut_ptr()),
+            None,
+            Some(&mut total),
+        );
+    }
+    let gpu = if first == 0 && level0 == 0 && crate::gpudetile::on() && crate::gpudetile::detiler().is_some() {
+        let raw = crate::gpudetile::raw_layout(&layout);
+        let jobs = crate::gpudetile::jobs(&layout, &footprints, &rows, mips, &raw);
+        let linear = jobs.as_ref().and_then(|_| linear_buffer(host, total));
+        match (jobs, linear) {
+            (Some(jobs), Some((linear, pooled))) => {
+                crate::gpudetile::STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(Gpu { linear, pooled, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0) })
+            }
+            _ => {
+                crate::gpudetile::STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let upload_bytes = gpu.as_ref().map_or(total, |g| g.raw.bytes);
+    let pooled_piece = if gpu.is_some() { None } else { crate::pool::staging(host, upload_bytes) };
+    let (piece, buffer, base, data) = match pooled_piece {
+        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+        None => {
+            let speculative = PICKING.get().is_some() && !BAKING.get();
+            if crate::residency::upload_refused()
+                || (speculative && !crate::residency::allow_staging_growth(false))
+            {
+                crate::residency::note_staging_deferred();
+                return None;
+            }
+            let (buffer, data) = host.upload_buffer(upload_bytes)?;
+            crate::host::name(&buffer, || {
+                format!("staging of {resource:?} {}x{}x{} f{}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0)
+            });
+            (None, buffer, 0, data)
+        }
+    };
+    if let Some(gpu) = &gpu {
+        // SAFETY: a fresh staging buffer owned exclusively by this detached `Staging`.
+        unsafe { crate::gpudetile::write_tables(&layout, &gpu.raw, data) };
+    }
+    tracing::debug!(?desc, total, "texture contents staged in parallel from title memory");
+    STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
+    Some(Arc::new(Staging {
+        buffer,
+        base,
+        _piece: piece,
+        #[cfg(feature = "diagnostics")]
+        size: upload_bytes,
+        data,
+        footprints,
+        rows,
+        layout,
+        mips,
+        first,
+        level0,
+        read,
+        serial: copy.serial,
+        holds: copy.holds.clone(),
+        once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
+        bytes: upload_bytes,
+        memory,
+        last: Mutex::default(),
+        dirty: std::sync::atomic::AtomicBool::new(true),
+        uploaded: std::sync::atomic::AtomicBool::new(false),
+        used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+        expected: std::sync::atomic::AtomicU64::new(0),
+        on_demand,
+        detiled: std::sync::atomic::AtomicU32::new(0),
+        judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+        waiting: std::sync::atomic::AtomicU64::new(0),
+        exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        gpu,
+        needs_zero: std::sync::atomic::AtomicBool::new(false),
+    }))
+}
+
+/// Installs a worker-prepared [`Staging`] into `STAGING` if `resource` is not
+/// already staged for `first`/`copy.serial`. Returns `true` if installed (and
+/// `false` if another path already staged it, in which case `prepared` drops).
+pub(crate) fn install_prepared_staging(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    prepared: Arc<Staging>,
+) -> bool {
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    if let Some(s) = map.get(&(resource as usize))
+        && s.first <= first.max(copy.base)
+        && s.serial == copy.serial
+    {
+        return false;
+    }
+    let mem = prepared.memory as usize;
+    map.insert(resource as usize, prepared);
+    live_add(resource as usize, mem);
+    true
 }
 
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    struct BatchGuard(Option<bool>);
+
+    impl BatchGuard {
+        fn set(on: bool) -> Self {
+            Self(super::MAPPED_BATCH_IN_TEST.replace(Some(on)))
+        }
+    }
+
+    impl Drop for BatchGuard {
+        fn drop(&mut self) {
+            super::MAPPED_BATCH_IN_TEST.set(self.0);
+        }
+    }
+
+    #[test]
+    fn mapped_blocks_matches_individual_reads_across_batches() {
+        use super::{KERNEL_PAGE, mapped_blocks, readable};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+        const BLOCK: usize = 64 << 10;
+        const SIZE: usize = 258 * BLOCK;
+        // SAFETY: this reservation belongs to the test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        assert!(base.is_multiple_of(BLOCK));
+        let start = base + KERNEL_PAGE + 17;
+        let end = base + SIZE - BLOCK + 23;
+        let pages = [base + KERNEL_PAGE, base + 4 * BLOCK, base + 256 * BLOCK, base + 257 * BLOCK];
+        for page in pages {
+            // SAFETY: each page lies inside our reservation.
+            assert_eq!(unsafe { VirtualAlloc(page as *const _, KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, page);
+        }
+        let reference = || {
+            (base..end).step_by(BLOCK).map(|block| {
+                let lo = block.max(start);
+                if readable(lo, 1, true).0 == 1 {
+                    (block + BLOCK).min(end) - lo
+                } else {
+                    0
+                }
+            }).sum::<usize>() as u64
+        };
+        let expected = (3 * BLOCK - KERNEL_PAGE - 17 + 23) as u64;
+        assert_eq!(mapped_blocks(start, end), expected);
+        assert_eq!(mapped_blocks(start, end), reference());
+        // Verify `mapped_bytes` with switch OFF vs ON returns identical byte counts.
+        {
+            let _off = BatchGuard::set(false);
+            let off_val = super::mapped_bytes(start as *const u8, end - start);
+            drop(_off);
+            let _on = BatchGuard::set(true);
+            let on_val = super::mapped_bytes(start as *const u8, end - start);
+            assert_eq!(off_val, expected);
+            assert_eq!(on_val, off_val);
+        }
+        // SAFETY: the page and the entire reservation are still ours.
+        unsafe {
+            assert_ne!(VirtualFree(pages[2] as *mut _, KERNEL_PAGE, MEM_DECOMMIT), 0);
+            assert_eq!(mapped_blocks(start, end), expected - BLOCK as u64);
+            assert_eq!(mapped_blocks(start, end), reference());
+            assert_ne!(VirtualFree(base as *mut _, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn mapped_bytes_counts_sparse_blocks_across_batches() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        const BLOCKS: usize = 270;
+        let _on = BatchGuard::set(true);
+        // SAFETY: our own reservation; committed blocks are freed below.
+        unsafe {
+            let base =
+                VirtualAlloc(std::ptr::null(), BLOCKS * BLOCK, MEM_RESERVE, PAGE_NOACCESS)
+                    .cast::<u8>();
+            assert!(!base.is_null());
+            assert_eq!(super::mapped_bytes(base, BLOCKS * BLOCK), 0);
+
+            for idx in [0, 130, 265] {
+                let ptr = base.add(idx * BLOCK);
+                assert_eq!(
+                    VirtualAlloc(ptr.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE),
+                    ptr.cast()
+                );
+                if idx == 130 {
+                    ptr.write(1);
+                }
+            }
+            let skip = 123usize;
+            let cut = 500usize;
+            assert_eq!(
+                super::mapped_bytes(base.add(skip), BLOCKS * BLOCK - skip - cut),
+                (3 * BLOCK - skip) as u64
+            );
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// CPU microbenchmark: batched `mapped_blocks` vs baseline per-64 KiB
+    /// `readable(lo, 1, true)` loop on a 16 MiB (256-block) committed texture.
+    #[test]
+    #[ignore]
+    fn bench_mapped_blocks_vs_individual() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        const BLOCKS: usize = 256; // 16 MiB texture
+        const ITERS: usize = 1_000;
+        // SAFETY: our own allocation, freed at the end.
+        let base = unsafe {
+            let p = VirtualAlloc(std::ptr::null(), BLOCKS * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!p.is_null());
+            for b in 0..BLOCKS {
+                p.add(b * BLOCK).write(b as u8);
+            }
+            p
+        };
+        let len = BLOCKS * BLOCK;
+        let t_off = {
+            let _g = BatchGuard::set(false);
+            let t0 = std::time::Instant::now();
+            let mut sum = 0u64;
+            for _ in 0..ITERS {
+                sum += super::mapped_bytes(base, len);
+            }
+            assert_eq!(sum, (ITERS as u64) * (len as u64));
+            t0.elapsed()
+        };
+        let t_on = {
+            let _g = BatchGuard::set(true);
+            let t0 = std::time::Instant::now();
+            let mut sum = 0u64;
+            for _ in 0..ITERS {
+                sum += super::mapped_bytes(base, len);
+            }
+            assert_eq!(sum, (ITERS as u64) * (len as u64));
+            t0.elapsed()
+        };
+        eprintln!(
+            "bench_mapped_blocks_vs_individual (16 MiB / 256 blocks, {ITERS} iters):\n  OFF (per-block): {:.2} ms ({:.2} us/call)\n  ON  (batched):   {:.2} ms ({:.2} us/call)\n  speedup: {:.2}x",
+            t_off.as_secs_f64() * 1e3,
+            t_off.as_secs_f64() * 1e6 / ITERS as f64,
+            t_on.as_secs_f64() * 1e3,
+            t_on.as_secs_f64() * 1e6 / ITERS as f64,
+            t_off.as_secs_f64() / t_on.as_secs_f64().max(1e-9),
+        );
+        // SAFETY: our allocation.
+        unsafe { assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0) };
+    }
 
     /// Whether memory is all there is answered by the runtime's views of
     /// physical pages where they lie, and by Windows where none does.
@@ -4015,5 +4999,489 @@ mod live_tests {
         remove_live(&mut set, &mut starts, 3);
         assert!(set.is_empty());
         assert!(starts.as_ref().is_some_and(HashMap::is_empty));
+    }
+}
+
+#[cfg(test)]
+mod tex_hash_fast_tests {
+    use super::*;
+
+    /// When `VICTORY_TEX_HASH_FAST` is unset, `tex_hash_fast()` is false and
+    /// `digest` / `fingerprint` run the exact `rel/v2.1-rc2` baseline functions.
+    #[test]
+    fn unset_switch_uses_exact_baseline_path() {
+        if std::env::var_os("VICTORY_TEX_HASH_FAST").is_some_and(|v| v == "1") {
+            return;
+        }
+        assert!(!tex_hash_fast());
+        for len in [0usize, 17, 16 << 10, 48 << 10, (48 << 10) + 1, 256 << 10] {
+            let buf: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(2654435761) >> 17) as u8).collect();
+            assert_eq!(digest(&buf), digest_scalar(&buf), "digest mismatch at len={len}");
+            assert_eq!(
+                fingerprint(buf.as_ptr() as u64, len as u64),
+                fingerprint_baseline(buf.as_ptr() as u64, len as u64),
+                "fingerprint mismatch at len={len}"
+            );
+        }
+    }
+
+    /// `digest_fast` distinguishes every length (including all-zero prefixes),
+    /// every single-byte change across short and large buffers, and every
+    /// adjacent byte swap.
+    #[test]
+    fn fast_digest_tells_every_length_and_byte_apart() {
+        let zeros = [0u8; 400];
+        let mut seen: Vec<Digest> = (0..400).map(|n| digest_fast(&zeros[..n])).collect();
+        for at in 0..400 {
+            for value in [1u8, 0x80, 0xff] {
+                let mut bytes = zeros;
+                bytes[at] = value;
+                seen.push(digest_fast(&bytes));
+            }
+        }
+        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
+        for at in 0..399 {
+            let mut bytes = text.clone();
+            bytes.swap(at, at + 1);
+            if bytes != text {
+                seen.push(digest_fast(&bytes));
+            }
+        }
+        seen.push(digest_fast(&text));
+        let n = seen.len();
+        seen.sort_unstable_by_key(|d| d.0);
+        seen.dedup();
+        assert_eq!(seen.len(), n);
+        assert_eq!(digest_fast(&text), digest_fast(&text.clone()));
+
+        // Large buffer (256 KiB + unaligned tail): single-bit flips at start,
+        // 128-byte loop boundaries, middle, and final tail bytes.
+        let mut big: Vec<u8> = (0usize..(256 << 10) + 77)
+            .map(|i| (i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) as u8)
+            .collect();
+        let base = digest_fast(&big);
+        for &pos in &[0usize, 15, 16, 63, 64, 127, 128, 129, 128 << 10, (256 << 10) - 1, 256 << 10, big.len() - 1] {
+            big[pos] ^= 1;
+            assert_ne!(digest_fast(&big), base, "missed single-bit flip at pos={pos}");
+            big[pos] ^= 1;
+        }
+        assert_eq!(digest_fast(&big), base);
+    }
+
+    /// `fingerprint_fast_classified` matches `fingerprint_from_slice` bit-for-bit
+    /// on both ordinary memory and mapped physical views, treats unmapped holes
+    /// as zeros, and detects single-byte mutations in every window.
+    #[test]
+    fn fast_fingerprint_matches_slice_and_catches_writes() {
+        crate::watch::without_virtual_views_in_test(|| {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        const SIZE: usize = 4 * BLOCK;
+        // SAFETY: private allocation owned by this test.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            let slice = std::slice::from_raw_parts_mut(base, SIZE);
+            for (i, b) in slice.iter_mut().enumerate() {
+                *b = ((i * 131 + i / 257) ^ 0x5a) as u8;
+            }
+
+            // Ordinary memory (non-view): matches `fingerprint_from_slice` for all lengths.
+            for len in [0usize, 1, 4096, 48 << 10, (48 << 10) + 1, SIZE] {
+                let (fp, is_view) = fingerprint_fast_classified(base as u64, len as u64);
+                assert!(!is_view);
+                assert_ne!(fp, 0);
+                assert_eq!(fp, fingerprint_from_slice(&slice[..len]), "non-view len={len}");
+            }
+
+            // Registered physical views (4 x 64 KiB blocks, matching XMem): in-place path
+            // matches `fingerprint_from_slice` bit-for-bit and catches a single-byte write
+            // in start, middle, and end windows.
+            for b in 0..4 {
+                crate::inplace::title_memory_view(
+                    base as usize + b * BLOCK,
+                    BLOCK,
+                    base as usize,
+                    (b * BLOCK) as u64,
+                );
+            }
+            let (orig_fp, is_view) = fingerprint_fast_classified(base as u64, SIZE as u64);
+            assert!(is_view);
+            assert_eq!(orig_fp, fingerprint_from_slice(slice));
+
+            let mid = (SIZE / 2) & !0xfff;
+            for &pos in &[0usize, 4095, mid + 7, SIZE - 1] {
+                slice[pos] ^= 0x80;
+                let (changed_fp, _) = fingerprint_fast_classified(base as u64, SIZE as u64);
+                assert_ne!(changed_fp, orig_fp, "view fingerprint missed write at pos={pos}");
+                slice[pos] ^= 0x80;
+            }
+            assert_eq!(fingerprint_fast_classified(base as u64, SIZE as u64).0, orig_fp);
+
+            // Partial view (middle 64 KiB unmapped): missing window reads as zeros.
+            crate::inplace::views_gone(base as usize + 2 * BLOCK, BLOCK);
+            let mut expected = slice.to_vec();
+            expected[2 * BLOCK..3 * BLOCK].fill(0);
+            let (partial_fp, is_view_partial) = fingerprint_fast_classified(base as u64, SIZE as u64);
+            assert!(is_view_partial);
+            assert_eq!(partial_fp, fingerprint_from_slice(&expected));
+
+            crate::inplace::views_gone(base as usize, SIZE);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+        });
+    }
+
+    /// `MEM_WRITE_WATCH` dirty-page skip avoids re-hashing unwritten textures
+    /// and catches every single-byte write immediately (start, middle, end),
+    /// as well as `alloc_epoch` invalidation and `recheck_changed` overrides.
+    #[test]
+    fn write_watch_skip_catches_every_written_byte() {
+        crate::watch::without_virtual_views_in_test(|| {
+        use windows_sys::Win32::System::Memory::*;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const SIZE: usize = 256 << 10;
+        // SAFETY: private write-watched allocation owned by this test.
+        unsafe {
+            let base = VirtualAlloc(
+                std::ptr::null(),
+                SIZE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!base.is_null());
+            let slice = std::slice::from_raw_parts_mut(base, SIZE);
+            for (i, b) in slice.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(73) >> 3) as u8;
+            }
+            let held = digest_fast(slice);
+            let expected_fp = fingerprint_from_slice(slice);
+            let mut fast = HeldFast::default();
+
+            // 1. First check: hashes, verifies unchanged, records `watch_asked` and `print`.
+            let (same, print, updated) =
+                check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, false);
+            assert!(same);
+            assert!(updated);
+            assert_eq!(print, Some((base as u64, SIZE as u64, expected_fp)));
+            assert_ne!(fast.watch_asked, 0, "write-watch token must be recorded");
+            let saved_asked = fast.watch_asked;
+
+            // 2. Second check with no writes: hits the live GetWriteWatch clean-skip path.
+            let (same, print, updated) =
+                check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, false);
+            assert!(same);
+            assert!(!updated);
+            assert_eq!(print, Some((base as u64, SIZE as u64, expected_fp)));
+            assert_eq!(fast.watch_asked, saved_asked);
+
+            // 3. Single-byte writes at start, middle, and last byte MUST all be caught immediately.
+            for &pos in &[0usize, 4096, SIZE / 2 + 13, SIZE - 1] {
+                slice[pos] ^= 0x01;
+                let (same, print, _) =
+                    check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, false);
+                assert!(!same, "write-watch skip missed 1-byte write at pos={pos}");
+                assert!(print.is_none());
+
+                // Revert byte: dirty page forces live re-hash, matches again, refreshes `watch_asked`.
+                slice[pos] ^= 0x01;
+                let (same, print, updated) =
+                    check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, false);
+                assert!(same);
+                assert!(updated, "re-hash after dirty page should refresh watch_asked");
+                assert_eq!(print, Some((base as u64, SIZE as u64, expected_fp)));
+                assert!(fast.watch_asked > saved_asked);
+            }
+
+            // 4. `title_memory_freed` bumps `alloc_epoch` -> invalidates `watch_asked` -> re-hashes.
+            let old_epoch = fast.alloc_epoch;
+            crate::watch::title_memory_freed(base as usize, SIZE);
+            assert_ne!(crate::watch::alloc_epoch(), old_epoch);
+            let (same, _, updated) =
+                check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, false);
+            assert!(same);
+            assert!(updated);
+            assert_eq!(fast.alloc_epoch, crate::watch::alloc_epoch());
+
+            // 5. `recheck_changed = true` bypasses write-watch skip and catches writes.
+            slice[12345] ^= 0x40;
+            let (same, _, _) =
+                check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, true);
+            assert!(!same);
+
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+        });
+    }
+
+    /// Regression test for review HIGH #1 (`e1c3154ff`): when a submission has a
+    /// standing `watch::ask_once` covering a `>= 64 KiB` `MEM_WRITE_WATCH` texture
+    /// and an unrelated `watch::wrote(other)` bumps `j.ahead_asked` without
+    /// re-polling `GetWriteWatch`, a live CPU write to the texture MUST STILL be
+    /// caught (fails on old `watch::writes_since` path that trusted `j.ahead`).
+    #[test]
+    fn write_watch_skip_catches_write_under_standing_ask_once_and_wrote() {
+        crate::watch::without_virtual_views_in_test(|| {
+        use windows_sys::Win32::System::Memory::*;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const SIZE: usize = 256 << 10;
+        const OTHER_SIZE: usize = 64 << 10;
+        struct AskOnceGuard;
+        impl Drop for AskOnceGuard {
+            fn drop(&mut self) {
+                crate::watch::ask_once_end();
+            }
+        }
+        // SAFETY: private write-watched allocations owned by this test.
+        unsafe {
+            let base = VirtualAlloc(
+                std::ptr::null(),
+                SIZE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            let other = VirtualAlloc(
+                std::ptr::null(),
+                OTHER_SIZE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!base.is_null() && !other.is_null());
+            let slice = std::slice::from_raw_parts_mut(base, SIZE);
+            for (i, b) in slice.iter_mut().enumerate() {
+                *b = ((i * 53 + 11) & 0xff) as u8;
+            }
+            let held = digest_fast(slice);
+            let mut fast = HeldFast::default();
+
+            // Establish a standing `j.ahead` covering `[base, base + SIZE)`.
+            let _guard = AskOnceGuard;
+            crate::watch::ask_once(&[(base as usize, base as usize + SIZE)]);
+
+            // Record `watch_asked` while `j.ahead` is standing.
+            let (same, _, updated) =
+                check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, false);
+            assert!(same && updated && fast.watch_asked != 0);
+
+            // Title CPU writes a byte to the texture while `j.ahead` is standing,
+            // and an unrelated buffer copy bumps `j.ahead_asked` via `watch::wrote`.
+            slice[8192] ^= 0x01;
+            crate::watch::wrote(other as usize, OTHER_SIZE);
+
+            // Live `GetWriteWatch` (`writes_since_live`) must bypass `j.ahead` and catch the write!
+            let (same, print, _) =
+                check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, false);
+            assert!(
+                !same,
+                "missed 1-byte write under standing watch::ask_once + unrelated watch::wrote"
+            );
+            assert!(print.is_none());
+
+            drop(_guard);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(other.cast(), 0, MEM_RELEASE), 0);
+        }
+        });
+    }
+
+    /// Regression test for review HIGH #2 (`e1c3154ff`): plain title CPU writes
+    /// into mapped physical views bump neither `watch::changes()` nor any runtime
+    /// write epoch. A write outside the 3x16 KiB `fingerprint` windows MUST still
+    /// be caught immediately on the next `check_memory_unchanged` call (with
+    /// `recheck_changed = false`), and a write inside a window MUST be caught
+    /// immediately on the next `fingerprint_fast_classified` call.
+    #[test]
+    fn physical_view_catches_plain_cpu_write_without_epoch_bump() {
+        use windows_sys::Win32::System::Memory::*;
+        const SIZE: usize = 256 << 10;
+        // SAFETY: private allocation registered as a physical view for this test.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            let slice = std::slice::from_raw_parts_mut(base, SIZE);
+            for (i, b) in slice.iter_mut().enumerate() {
+                *b = ((i * 29 + 7) & 0xff) as u8;
+            }
+            crate::inplace::title_memory_view(base as usize, SIZE, base as usize, 0);
+
+            let held = digest_fast(slice);
+            let expected_fp = fingerprint_from_slice(slice);
+            let mut fast = HeldFast::default();
+
+            // Slot A: in-place hash, verifies unchanged and populates `fast.print`.
+            let (same, print, updated) =
+                check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, false);
+            assert!(same && updated);
+            assert_eq!(print, Some((base as u64, SIZE as u64, expected_fp)));
+
+            // Plain CPU write OUTSIDE all three 16 KiB fingerprint windows
+            // (windows are [0..16 KiB), [128 KiB..144 KiB), [240 KiB..256 KiB)):
+            // NO `kernel_writing`, NO `title_memory_remapped`, NO `recheck_changed`.
+            let outside_pos = (64 << 10) + 17;
+            slice[outside_pos] ^= 0xff;
+            let (same, print, _) =
+                check_memory_unchanged(base, SIZE, SIZE as u64, held, &mut fast, true, false);
+            assert!(
+                !same,
+                "missed plain CPU write at offset {outside_pos} outside fingerprint windows"
+            );
+            assert!(print.is_none());
+
+            // Restore and verify `fingerprint_fast_classified` also catches a plain
+            // CPU write immediately without any epoch bump.
+            slice[outside_pos] ^= 0xff;
+            assert_eq!(fingerprint_fast_classified(base as u64, SIZE as u64).0, expected_fp);
+            slice[1024] ^= 0x55;
+            assert_ne!(
+                fingerprint_fast_classified(base as u64, SIZE as u64).0,
+                expected_fp,
+                "missed plain CPU write in fingerprint window"
+            );
+
+            crate::inplace::views_gone(base as usize, SIZE);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// CPU microbenchmark comparing baseline vs `VICTORY_TEX_HASH_FAST=1` across
+    /// `digest`, `fingerprint` (`looks` + `prints`), and `unchanged` + post-`same` `fingerprint`.
+    /// Run with: `cargo test -p victory-gpu --release --lib texhash_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn texhash_bench() {
+        use windows_sys::Win32::System::Memory::*;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        println!("=== 1. Digest throughput (scalar vs AES-NI vs blake3) ===");
+        for &size in &[16usize << 10, 48 << 10, 256 << 10, 1 << 20, 4 << 20] {
+            let buf: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            let iters: u32 = ((64 << 20) / size).clamp(32, 4000) as u32;
+            let run = |f: &mut dyn FnMut()| -> (f64, f64) {
+                f();
+                let t = std::time::Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                let secs = t.elapsed().as_secs_f64();
+                let us = secs * 1e6 / f64::from(iters);
+                let gbs = (size as f64 * f64::from(iters)) / (secs * 1e9);
+                (us, gbs)
+            };
+            let (s_us, s_gbs) = run(&mut || { std::hint::black_box(digest_scalar(&buf)); });
+            let (f_us, f_gbs) = run(&mut || { std::hint::black_box(digest_fast(&buf)); });
+            let (b_us, b_gbs) = run(&mut || { std::hint::black_box(blake3::hash(&buf)); });
+            println!(
+                "  {:>4} KiB: scalar {:6.2} us ({:5.1} GB/s) | aes {:6.2} us ({:5.1} GB/s, {:.2}x) | blake3 {:6.2} us ({:5.1} GB/s)",
+                size >> 10, s_us, s_gbs, f_us, f_gbs, s_us / f_us, b_us, b_gbs
+            );
+        }
+
+        println!("=== 2. Fingerprint (`looks` + `prints`) on physical view vs baseline ===");
+        for &size in &[48 << 10, 256 << 10, 1 << 20, 4 << 20] {
+            // SAFETY: private allocation registered as a physical view for this bench.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+                assert!(!base.is_null());
+                let slice = std::slice::from_raw_parts_mut(base, size);
+                for (i, b) in slice.iter_mut().enumerate() {
+                    *b = (i.wrapping_mul(1103515245) >> 16) as u8;
+                }
+                crate::inplace::title_memory_view(base as usize, size, base as usize, 0);
+                const N: u32 = 2000;
+                std::hint::black_box(fingerprint_baseline(base as u64, size as u64));
+                let t0 = std::time::Instant::now();
+                for _ in 0..N {
+                    std::hint::black_box(fingerprint_baseline(base as u64, size as u64));
+                }
+                let base_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(N);
+
+                std::hint::black_box(fingerprint_fast_classified(base as u64, size as u64));
+                let t1 = std::time::Instant::now();
+                for _ in 0..N {
+                    std::hint::black_box(fingerprint_fast_classified(base as u64, size as u64));
+                }
+                let fast_us = t1.elapsed().as_secs_f64() * 1e6 / f64::from(N);
+
+                println!(
+                    "  {:>4} KiB: baseline {:6.2} us | in-place aes {:6.2} us ({:.2}x)",
+                    size >> 10, base_us, fast_us, base_us / fast_us
+                );
+                crate::inplace::views_gone(base as usize, size);
+                assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+            }
+        }
+
+        println!("=== 3. `same` + post-`same` `fingerprint` (baseline vs view in-place vs live write-watch skip) ===");
+        for &size in &[256 << 10, 1 << 20, 4 << 20] {
+            let iters: u32 = ((64 << 20) / size).clamp(32, 500) as u32;
+            // SAFETY: private view + write-watch allocations owned by this bench.
+            unsafe {
+                // Physical-view allocation
+                let vbase = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+                assert!(!vbase.is_null());
+                let vslice = std::slice::from_raw_parts_mut(vbase, size);
+                for (i, b) in vslice.iter_mut().enumerate() {
+                    *b = (i.wrapping_mul(2654435761) >> 15) as u8;
+                }
+                crate::inplace::title_memory_view(vbase as usize, size, vbase as usize, 0);
+                let held_scalar = digest_scalar(vslice);
+                let held_fast = digest_fast(vslice);
+
+                // Baseline: `with_read(read_there + digest_scalar)` + post-`same` `fingerprint_baseline`
+                let mut baseline_once = || {
+                    let same = with_read(size, |read| {
+                        crate::host::read_there(vbase, read) != 0 && digest_scalar(read) == held_scalar
+                    });
+                    assert!(same);
+                    std::hint::black_box(fingerprint_baseline(vbase as u64, size as u64));
+                };
+                baseline_once();
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    baseline_once();
+                }
+                let base_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+                // Fast view in-place + reused fingerprint (always hashed live)
+                let mut fast = HeldFast::default();
+                let (ok, fp, _) = check_memory_unchanged(vbase, size, size as u64, held_fast, &mut fast, true, false);
+                assert!(ok && fp.is_some());
+                let t1 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let (ok, fp, _) = check_memory_unchanged(vbase, size, size as u64, held_fast, &mut fast, true, false);
+                    std::hint::black_box((ok, fp));
+                }
+                let view_us = t1.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+                crate::inplace::views_gone(vbase as usize, size);
+                assert_ne!(VirtualFree(vbase.cast(), 0, MEM_RELEASE), 0);
+
+                // Write-watched allocation (live `GetWriteWatch` clean skip)
+                let wbase = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE).cast::<u8>();
+                assert!(!wbase.is_null());
+                let wslice = std::slice::from_raw_parts_mut(wbase, size);
+                for (i, b) in wslice.iter_mut().enumerate() {
+                    *b = (i.wrapping_mul(2654435761) >> 15) as u8;
+                }
+                let mut wfast = HeldFast::default();
+                let (ok, fp, _) = check_memory_unchanged(wbase, size, size as u64, held_fast, &mut wfast, true, false);
+                assert!(ok && fp.is_some() && wfast.watch_asked != 0);
+                let t3 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let (ok, fp, _) = check_memory_unchanged(wbase, size, size as u64, held_fast, &mut wfast, true, false);
+                    std::hint::black_box((ok, fp));
+                }
+                let watch_us = t3.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+                assert_ne!(VirtualFree(wbase.cast(), 0, MEM_RELEASE), 0);
+
+                println!(
+                    "  {:>4} KiB: base {:7.2} us | view-inplace {:6.2} us ({:5.2}x) | live-watch-skip {:6.2} us ({:6.1}x)",
+                    size >> 10, base_us, view_us, base_us / view_us, watch_us, base_us / watch_us
+                );
+            }
+        }
     }
 }

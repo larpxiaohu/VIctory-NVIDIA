@@ -1303,10 +1303,10 @@ pub(crate) struct HostTexture {
     flags: u32,
 }
 
-/// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// What a host copy was filled with last: the first level of it, the hash of
+/// the title memory it was read from, and optional fast-path metadata.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = std::sync::Mutex<Option<crate::texture::HeldCopy>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1782,6 +1782,11 @@ fn textures_now() -> Option<std::sync::MutexGuard<'static, std::collections::BTr
 #[cfg(windows)]
 pub(crate) struct Held(This);
 
+// SAFETY: `Held` owns an atomic COM refcount (`object::add_ref_alive` /
+// `object::release_boxed::<Resource>`) and may be sent across threads.
+#[cfg(windows)]
+unsafe impl Send for Held {}
+
 #[cfg(windows)]
 impl Held {
     /// Acquire a reference while the caller's registry lock excludes freeing the box.
@@ -2075,7 +2080,12 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
-    hosted_with(this, make, try_host_texture).ok().flatten()
+    hosted_with(this, make, |d, s, c, res| {
+        let full = d.mip_levels == resource(this).desc.mip_levels && fully_written_for(this);
+        try_host_texture_with(d, s, c, res, full)
+    })
+    .ok()
+    .flatten()
 }
 
 /// The allocation is still eligible after the renderer's memory cooldown.
@@ -3778,6 +3788,9 @@ fn slot_look_aside(job: SlotJob) {
             }
         }
         let _done = Done;
+        if crate::cores::slow_cores_bg() || crate::cores::ccd1_offload() {
+            crate::cores::keep_off_the_frames_cores("victory-slot-look");
+        }
         let began = std::time::Instant::now();
         let mut look = SlotLook::default();
         let mut from = 0usize;
@@ -4412,7 +4425,10 @@ pub(crate) fn host_resource_for_upload<'a>(
     if this.is_null() {
         return Ok(None);
     }
-    let Some((host, _)) = hosted_with(this, true, try_host_texture)? else {
+    let Some((host, _)) = hosted_with(this, true, |d, s, c, res| {
+        let full = d.mip_levels == resource(this).desc.mip_levels && fully_written_for(this);
+        try_host_texture_with(d, s, c, res, full)
+    })? else {
         return Ok(None);
     };
     // SAFETY: the resource holds the host copy until the title releases it
@@ -4590,8 +4606,64 @@ fn host_texture_as(
 #[cfg(windows)]
 type TextureAllocation = windows::core::Result<Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>>;
 
+/// `VICTORY_NOT_ZEROED` level for a committed host texture:
+/// - `1` ONLY for title-filled (`fills(desc)`) textures guaranteed to be fully
+///   written before any shader can read them (`fully_written && show_after`).
+///   Partially mapped/streamed textures (`!fully_written`) and pre-upload
+///   sampling (`!show_after`, i.e. `VICTORY_SHOW_AFTER=0`) stay zeroed (`0`)
+///   so un-uploaded texels never expose uninitialized VRAM garbage.
+/// - `2` for non-title-filled render targets / depth buffers (`UNORDERED == 0`).
+/// - `0` (always zeroed) for unordered-access textures and all other cases.
+#[cfg(any(windows, test))]
+fn not_zeroed_level(desc: &ResourceDesc, fully_written: bool, show_after: bool) -> u8 {
+    const UNORDERED: u32 = 4;
+    if fills(desc) {
+        if fully_written && show_after { 1 } else { 0 }
+    } else if desc.flags & UNORDERED == 0 {
+        2
+    } else {
+        0
+    }
+}
+
+/// Whether title texture `this` has 100% of its console bytes currently
+/// committed, no overlapping next texture, and no `first_mip > 0` view, and
+/// slots wait for upload completion (`VICTORY_SHOW_AFTER=1`), so a committed
+/// host texture will be fully overwritten before any GPU shader can read it.
+#[cfg(windows)]
+fn fully_written_for(this: This) -> bool {
+    if !crate::host::not_zeroed_enabled() || !crate::descriptor::host::show_after() {
+        return false;
+    }
+    let r = resource(this);
+    if !fills(&r.desc) || r.data().is_null() {
+        return false;
+    }
+    let Some(f) = footprint(&r.desc) else {
+        return false;
+    };
+    if f.size == 0 {
+        return false;
+    }
+    let start = r.data() as u64;
+    crate::texture::committed(r.data().cast_const(), f.size as usize)
+        && crate::descriptor::host::next_start(start, start.saturating_add(f.size)).is_none()
+        && !crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0)
+}
+
 #[cfg(windows)]
 fn try_host_texture(desc: &ResourceDesc, state: u32, clear: *const c_void, reserved: bool) -> TextureAllocation {
+    try_host_texture_with(desc, state, clear, reserved, false)
+}
+
+#[cfg(windows)]
+fn try_host_texture_with(
+    desc: &ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    reserved: bool,
+    fully_written: bool,
+) -> TextureAllocation {
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
         return Ok(None);
@@ -4654,12 +4726,15 @@ fn try_host_texture(desc: &ResourceDesc, state: u32, clear: *const c_void, reser
             )
         }
     } else {
+        // Only skip zero-init for title-filled textures guaranteed fully written
+        // before sampling (`fully_written && show_after`); never for UAVs.
+        let level = not_zeroed_level(desc, fully_written, crate::descriptor::host::show_after());
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
         unsafe {
             host.device.CreateCommittedResource(
                 &heap,
-                crate::host::not_resident(),
+                crate::host::fresh(level),
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(
                     crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
@@ -5224,11 +5299,25 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(*found as This)
 }
 
+/// Read-only lookup of an existing placed texture resource matching
+/// [`texture_at`]'s key rule, without creating or mutating anything.
+#[cfg(windows)]
+pub(crate) fn texture_at_existing(address: u64, desc: &[u32; 14]) -> Option<This> {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mut key = *desc;
+    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+        key[1] = 0;
+        key[13] = 0;
+    }
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&(address, key)).map(|&found| found as This)
+}
+
 /// From which level on the title texture's host copy was filled, and from
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner()).map(|h| (h.from, h.hash))
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -8117,5 +8206,29 @@ float4 lit() : SV_Target { return 1.0; }
         resource_release(newer);
         resource_release(older);
         assert!(TARGET_TEXTURES[1].load(Relaxed) >= released + 2);
+    }
+
+    /// Regression test (fails on pre-fix `VICTORY_NOT_ZEROED` which returned
+    /// level 1 for every `fills(desc)` texture): partially mapped / streamed
+    /// textures (`fully_written=false`) and pre-upload sampling (`show_after=false`)
+    /// MUST stay zeroed (level 0) so un-uploaded texels never expose VRAM garbage.
+    #[test]
+    fn not_zeroed_level_rejects_partial_and_unshown_textures() {
+        let title_filled = texture(256, 256, 28, 4);
+        assert!(fills(&title_filled));
+        assert_eq!(not_zeroed_level(&title_filled, false, true), 0, "partially filled texture must be zeroed");
+        assert_eq!(not_zeroed_level(&title_filled, true, false), 0, "show_after=false texture must be zeroed");
+        assert_eq!(not_zeroed_level(&title_filled, false, false), 0);
+        assert_eq!(not_zeroed_level(&title_filled, true, true), 1, "fully written + show_after=true qualifies for level 1");
+
+        let render_target = ResourceDesc { flags: 1, ..texture(256, 256, 28, 1) };
+        assert!(!fills(&render_target));
+        assert_eq!(not_zeroed_level(&render_target, false, false), 2);
+
+        let depth = ResourceDesc { flags: 2, ..texture(256, 256, 40, 1) };
+        assert_eq!(not_zeroed_level(&depth, false, false), 2);
+
+        let uav = ResourceDesc { flags: 4, ..texture(256, 256, 28, 1) };
+        assert_eq!(not_zeroed_level(&uav, true, true), 0, "UAV must never be not-zeroed");
     }
 }

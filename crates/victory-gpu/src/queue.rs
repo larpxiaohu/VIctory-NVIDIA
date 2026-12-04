@@ -10,7 +10,7 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 mod behind;
 #[cfg(windows)]
-pub(crate) use behind::{NEXT_BUSY, NEXT_EMPTY, NEXT_FORCED, NEXT_NOT_A_RUN, NEXT_NOT_OURS, going, next_run};
+pub(crate) use behind::{NEXT_BUSY, NEXT_EMPTY, NEXT_FORCED, NEXT_NOT_A_RUN, NEXT_NOT_OURS, going, next_run, ready_runs_prefix};
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(

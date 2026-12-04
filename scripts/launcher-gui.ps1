@@ -77,7 +77,7 @@ $IniName = 'launcher.ini'
 $F1Vars = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 foreach ($v in @('VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_SPECULAR', 'VICTORY_DLSS_PRESET', 'VICTORY_EARLY_DEPTH',
         'VICTORY_FPS_LINE', 'VICTORY_FULLSCREEN', 'VICTORY_IME_ENGLISH', 'VICTORY_KBM_AUTO_MODE', 'VICTORY_KBM_MODES', 'VICTORY_LEAVE_OUT',
-        'VICTORY_MNK', 'VICTORY_MOUSE_CAPTURE', 'VICTORY_PANEL', 'VICTORY_REFLEX_FPS', 'VICTORY_WATER_LIGHT', 'VICTORY_MFG_UNLOCKER')) { [void]$F1Vars.Add($v) }
+        'VICTORY_MNK', 'VICTORY_MOUSE_CAPTURE', 'VICTORY_PANEL', 'VICTORY_REFLEX_FPS', 'VICTORY_VFG_QUALITY', 'VICTORY_WATER_LIGHT', 'VICTORY_MFG_UNLOCKER')) { [void]$F1Vars.Add($v) }
 try {
     $menuRs = Join-Path $repo 'crates\victory-gpu\src\host\menu.rs'
     if (Test-Path -LiteralPath $menuRs) {
@@ -325,7 +325,10 @@ $ReadPc = {
     if (-not $o.GpuName) {
         try { $o.GpuName = [string](Get-CimInstance Win32_VideoController -OperationTimeoutSec 3 -ErrorAction Stop | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name } catch { }
     }
-    if ($o.Checks -and $o.GpuName) { $o.NoDlss = [bool](Test-CardWithoutDlss $o.GpuName) }
+    if ($o.Checks -and $o.GpuName) {
+        $o.NoDlss = [bool](Test-CardWithoutDlss $o.GpuName)
+        $o.VfgAuto = [bool](Test-VfgAutoCard $o.GpuName)
+    }
 
     # The game folder, as play-gta6-framegen.ps1 finds it: game_dir.txt, then near this folder, then two levels of
     # every drive.
@@ -393,6 +396,7 @@ $ReadPc = {
 
     $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path $Repo 'nvidia-sdk\Streamline\bin\x64' }
     $o.Dlss = Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')
+    if ($o.Checks) { try { $o.Vfg = [bool](Test-VfgFiles (Get-VfgDir $Repo)) } catch { } }
     if ($o.Checks -and $o.NoDlss) { try { $o.Fsr = [bool](Test-FsrFiles (Get-FsrDir $Repo)) } catch { } }
     $exePath = Join-Path $Repo 'target\release\victory.exe'
     if (Test-Path -LiteralPath $exePath) { $o.Built = (Get-Item -LiteralPath $exePath).LastWriteTime.ToString('d MMM yyyy, HH:mm', [Globalization.CultureInfo]::InvariantCulture) }
@@ -525,6 +529,8 @@ function New-SysRowXaml($r) {
     $extra = ''
     if ($r.Id -eq 'Game') {
         $extra = '<WrapPanel Margin="0,8,0,0"><Button x:Name="GameBrowse" Content="Browse..." Padding="12,5" ToolTip="Pick game_scarlett_master.exe in your game folder; saved in game_dir.txt"/><Button x:Name="GameOpen" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="10,5" Margin="6,0,0,0" IsEnabled="False"/></WrapPanel>'
+    } elseif ($r.Id -eq 'Dlss') {
+        $extra = '<WrapPanel x:Name="VfgActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="VfgGet" Content="Get NVIDIA VFG" Padding="12,5" ToolTip="Run Get-NVIDIA-VFG.cmd to fetch official NVIDIA VFG files (about 210 MB, once) - recommended frame generation on RTX 20/30"/></WrapPanel>'
     }
     @"
 <Grid Margin="0,0,0,14">
@@ -1227,8 +1233,13 @@ function Show-Readings($r, $err) {
         if ($r.TomlGame) { $sub += " victory.toml names $($r.TomlGame), but PLAY_FRAMEGEN.cmd reads game_dir.txt: Browse there to save it." }
         Set-Row 'Game' 'warn' 'Not set' $sub
     }
-    # DLSS
+    # DLSS (and NVIDIA VFG status on RTX 20/30, where VFG is recommended under Auto)
+    $ui.VfgActions.Visibility = if ($r.VfgAuto -and -not $r.Vfg) { 'Visible' } else { 'Collapsed' }
     if ($r.NoDlss) { Set-Row 'Dlss' 'none' 'Not used on this card' $(if ($r.Fsr) { "AMD's FSR 3 files are present." } else { "AMD's FSR 3 files are fetched at the first start (about 30 MB)." }) }
+    elseif ($r.Dlss -and $r.VfgAuto) {
+        $vfgNote = if ($r.Vfg) { 'NVIDIA VFG files present (recommended frame gen on RTX 20/30 under Auto).' } else { 'NVIDIA VFG recommended for frame gen on RTX 20/30: click Get NVIDIA VFG (Get-NVIDIA-VFG.cmd, ~210 MB, once); else Auto falls back to FSR 3.' }
+        Set-Row 'Dlss' 'ok' 'Present' "nvidia-sdk\Streamline present. $vfgNote"
+    }
     elseif ($r.Dlss) { Set-Row 'Dlss' 'ok' 'Present' 'nvidia-sdk\Streamline (NVIDIA''s files, fetched once)' }
     else { Set-Row 'Dlss' 'warn' 'Not yet' 'Fetched from NVIDIA at the first start (about 70 MB), or now with Get-NVIDIA-DLSS.cmd.' }
     # victory.exe
@@ -1253,6 +1264,10 @@ function Show-Readings($r, $err) {
         $why += 'The recommended start: faster, a little softer. Mode 1 is sharper and slower.'
     }
     if ($r.NoDlss) { $why += 'This card has no DLSS: every mode runs as Series S with the game''s own upscaling.' }
+    if ($r.VfgAuto) {
+        if ($r.Vfg) { $why += 'RTX 20/30 frame generation: NVIDIA VFG (Medium, 2x) is installed and used automatically under Auto.' }
+        else { $why += 'RTX 20/30 frame generation: NVIDIA VFG (Medium, 2x) is recommended over FSR 3. Run Get-NVIDIA-VFG.cmd (~210 MB, once) to enable it under Auto.' }
+    }
     if ($r.Hags -eq 'off') { $why += 'Turn GPU scheduling on first, or frame generation stays off.' }
     $ui.RecTitle.Text = $title; $ui.RecWhy.Text = ($why -join ' ')
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
@@ -1461,6 +1476,13 @@ $ui.GameBrowse.Add_Click({
         }
     })
 $ui.GameOpen.Add_Click({ if ($script:Readings -and $script:Readings.GameDir) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($script:Readings.GameDir)`"" | Out-Null } })
+$ui.VfgGet.Add_Click({
+        $cmd = Join-Path $repo 'Get-NVIDIA-VFG.cmd'
+        if (Test-Path -LiteralPath $cmd) {
+            Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"`"$cmd`"`"" -WorkingDirectory $repo | Out-Null
+            Set-Status 'Started Get-NVIDIA-VFG.cmd in a console window. Press F5 when it finishes.'
+        } else { Set-Status 'Get-NVIDIA-VFG.cmd is not in this folder.' }
+    })
 
 $ui.SetOpenFolder.Add_Click({
         $p = Get-SettingsPath

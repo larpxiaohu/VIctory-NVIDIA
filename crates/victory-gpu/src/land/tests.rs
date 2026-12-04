@@ -512,3 +512,84 @@ fn title_wins_kept_bytes_go_to_held_with_take() {
     // SAFETY: our allocation.
     unsafe { VirtualFree(at as _, 0, MEM_RELEASE) };
 }
+
+#[test]
+fn copies_mt_pool_sizing_scales_with_cores() {
+    // Land pool (floor 4) and under pool (floor 6) across 4..=64 hw threads:
+    // never > hw/2 for hw >= 12, never below today's 6c/12t values, monotonically non-decreasing.
+    let cases = [(4, 4, 4), (8, 4, 6), (12, 6, 6), (16, 8, 8), (24, 12, 12), (32, 12, 12), (64, 12, 12)];
+    let mut prev_land = 0;
+    let mut prev_under = 0;
+    for (hw, want_land, want_under) in cases {
+        let l = mt_pool_threads(hw, 4);
+        let u = mt_pool_threads(hw, 6);
+        assert_eq!(l, want_land, "land pool threads for hw={hw}");
+        assert_eq!(u, want_under, "under pool threads for hw={hw}");
+        if hw >= 12 {
+            assert!(l <= hw / 2 && u <= hw / 2, "pool exceeded half hw threads at hw={hw}");
+        }
+        assert!(l >= prev_land && u >= prev_under);
+        prev_land = l;
+        prev_under = u;
+    }
+}
+
+#[test]
+fn copies_mt_pool_atomic_matches_serial() {
+    use std::sync::atomic::AtomicUsize;
+    for mt in [false, true] {
+        let _guard = if mt {
+            crate::safecopy::TestCopiesMt::on()
+        } else {
+            crate::safecopy::TestCopiesMt::off()
+        };
+        for workers in [1usize, 2, 4, 8] {
+            for count in [0usize, 1, 2, 7, 64, 300] {
+                let hits: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+                test_pool_each(workers, count, &|i| {
+                    hits[i].fetch_add(1, Ordering::Relaxed);
+                });
+                for (i, h) in hits.iter().enumerate() {
+                    assert_eq!(h.load(Ordering::Relaxed), 1, "mt={mt} workers={workers} count={count} item={i}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn copies_mt_land_jobs_preserve_block_order() {
+    // 24 pieces spanning 12 x 64 KiB blocks (some blocks have 2–3 pieces): total ~1.5 MB.
+    let mut cut = Vec::new();
+    for b in 0..12usize {
+        let base = 0x100_0000 + b * BLOCK;
+        if b % 3 == 0 {
+            cut.push((base, 16 << 10));
+            cut.push((base + (16 << 10), 24 << 10));
+            cut.push((base + (40 << 10), 24 << 10));
+        } else {
+            cut.push((base, BLOCK));
+        }
+    }
+    let coarse = jobs(&cut);
+    for w in [1usize, 2, 4, 8] {
+        let fine = jobs_mt(&cut, w);
+        // Contiguous full coverage with zero gaps/overlaps.
+        let mut cur = 0usize;
+        for r in &fine {
+            assert_eq!(r.start, cur);
+            assert!(r.start < r.end);
+            cur = r.end;
+        }
+        assert_eq!(cur, cut.len());
+        // No 64 KiB block is ever split across two jobs.
+        for pair in fine.windows(2) {
+            let last_blk = cut[pair[0].end - 1].0 / BLOCK;
+            let next_blk = cut[pair[1].start].0 / BLOCK;
+            assert_ne!(last_blk, next_blk, "block {last_blk} split across jobs at w={w}");
+        }
+        if w >= 4 {
+            assert!(fine.len() >= coarse.len(), "expected finer jobs at w={w}");
+        }
+    }
+}

@@ -1066,9 +1066,12 @@ mod tests {
             let same = cpu_side(&written)[SAME.0..SAME.1].to_vec();
             assert_eq!(written.card_merge(SAME.0, &same, &mut Vec::new()), 0);
         };
-        let of_ours = |all: &[(Arc<Shadow>, Vec<(usize, usize)>)], copy: &Arc<Shadow>| {
-            all.iter().find(|(c, _)| Arc::ptr_eq(c, copy)).map(|(_, ranges)| ranges.clone())
-        };
+        fn of_ours<R: std::ops::Deref<Target = [(usize, usize)]>>(
+            all: &[(Arc<Shadow>, R)],
+            copy: &Arc<Shadow>,
+        ) -> Option<Vec<(usize, usize)>> {
+            all.iter().find(|(c, _)| Arc::ptr_eq(c, copy)).map(|(_, ranges)| ranges.to_vec())
+        }
         // Once before, so that the copies have the buffers of their hashes
         // (the first submission that declares a copy hashes it whole).
         bring(1);

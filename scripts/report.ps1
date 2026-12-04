@@ -312,7 +312,7 @@ function Read-RunLog([string]$Path) {
         if ($details) {
             if ($target -eq 'victory_gpu::pipeline::library' -and $msg -match '^(?:no host pipeline library|host pipeline library (?:loaded|rejected))') {
                 $r.Library = $msg
-            } elseif ($level -eq 'WARN' -and $target -like 'victory_gpu::*' -and $msg -match '^(no host pipeline:|host pipeline refused|a pipeline creation method that is not implemented|shader does not translate)') {
+            } elseif ($level -eq 'WARN' -and $target -like 'victory_gpu::*' -and $msg -match '^(no host pipeline:|host (?:mesh )?pipeline refused|a pipeline creation method that is not implemented|shader does not translate)') {
                 $r.PipelineWarnings[$Matches[1]] = $msg
             } elseif ($target -eq 'victory_gpu::host' -and $msg -match '^dropped [\d.]+/frame without a host pipeline:') {
                 $r.PipelineDiag = @(($r.PipelineDiag + $msg) | Select-Object -Last 3)

@@ -29,16 +29,18 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+mod pool;
 
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
+/// Words after which a stream is handed to the translating threads (default).
+const CHUNK: usize = pool::LEGACY_CHUNK;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -228,7 +230,7 @@ impl Front {
         self.words.extend_from_slice(args);
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= pool::chunk_words() {
             self.hand_over();
         }
     }
@@ -253,7 +255,7 @@ impl Front {
         self.words[at] = op | len << 16;
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= pool::chunk_words() {
             self.hand_over();
         }
     }
@@ -263,7 +265,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(pool::chunk_words() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -273,8 +275,13 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
-            WORK.notify_one();
+            if let Some(pool) = POOL.get() {
+                let pref = recording.last_worker.load(Acquire);
+                pool.push(recording.clone(), pref);
+            } else {
+                held(&READY).push_back(recording.clone());
+                WORK.notify_one();
+            }
         }
     }
 
@@ -294,6 +301,8 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// Work-stealing pool when `VICTORY_THIN_POOL=1`.
+static POOL: OnceLock<pool::ThinPool<Arc<Recording>>> = OnceLock::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
@@ -318,6 +327,9 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Last worker index that translated a chunk of this recording (for
+    /// `VICTORY_THIN_POOL=1` `LIST_VIEWS`/cache affinity).
+    last_worker: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -348,6 +360,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            last_worker: AtomicUsize::new(pool::NO_WORKER),
         }
     }
 
@@ -376,9 +389,18 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self, worker: usize) {
+        let pooled = POOL.get().is_some();
+        if pooled {
+            self.last_worker.store(worker, Release);
+        }
+        // Under `VICTORY_THIN_POOL=1`, hold one `KeepRefScope` across
+        // back-to-back queued chunks of the same recording and flush before
+        // `translated()` whenever the recording closes or its chunk queue
+        // empties (amortizing shard locks across finer 256-word chunks).
+        let _keep_ref = pooled.then(crate::descriptor::host::KeepRefScope::enter);
         let measured = crate::cpu_counts::enabled();
         loop {
-            let (chunk, back, start) = {
+            let (chunk, back, start, more_queued) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
@@ -388,7 +410,8 @@ impl Recording {
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This, start)
+                let more_queued = !inner.chunks.is_empty();
+                (chunk, inner.back as This, start, more_queued)
             };
             let (closed, draws) = if measured {
                 let before = crate::cpu_counts::wall::cycles();
@@ -400,6 +423,9 @@ impl Recording {
             } else {
                 self.translate_on::<false>(back, &chunk)
             };
+            if pooled && (closed || !more_queued) {
+                crate::descriptor::host::flush_local_scope();
+            }
             self.translated(chunk, closed, true, start.map(|t| (t, worker, draws)));
         }
     }
@@ -431,6 +457,7 @@ impl Recording {
 
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on<const COUNT: bool>(&self, back: This, stream: &[u64]) -> (bool, u64) {
+        let _keep_ref = crate::descriptor::host::KeepRefScope::enter();
         let began = std::time::Instant::now();
         #[cfg(not(test))]
         let (calls, closed, draws) = translate::<COUNT>(back, stream, || self.abandoned.load(Acquire));
@@ -547,15 +574,31 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let use_pool = pool::thin_pool_on();
+    let (threads, effective_lps) = if use_pool {
+        pool::worker_count()
+    } else {
+        let t = std::env::var("VICTORY_THIN_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(8usize)
+            .clamp(1, 32);
+        (t, 0)
+    };
+    if use_pool {
+        let _ = POOL.set(pool::ThinPool::new(threads));
+    }
     for i in 0..threads {
         let worker = move || {
             if crate::cpu_counts::enabled() { crate::cpu_counts::WORKERS.add(1); }
             crate::host::long_frames::list_worker();
-            crate::cores::keep_many_on_fast_cores("victory-list");
+            crate::cores::keep_list_worker_on_fast_cores("victory-list", i);
             crate::queue::no_drain_here();
             loop {
-                let recording = {
+                let recording = if let Some(pool) = POOL.get() {
+                    let Some(r) = pool.pop_or_wait(i) else { break };
+                    r
+                } else {
                     let mut ready = held(&READY);
                     loop {
                         match ready.pop_front() {
@@ -573,7 +616,16 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    if use_pool {
+        tracing::info!(
+            threads,
+            effective_lps,
+            chunk_words = pool::chunk_words(),
+            "list calls are written down and translated by work-stealing threads (VICTORY_THIN=1, VICTORY_THIN_POOL=1)"
+        );
+    } else {
+        tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    }
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left

@@ -355,6 +355,11 @@ enum Command {
     /// (about 70 MB) to where `play` looks for them.
     #[cfg(windows)]
     GetDlss,
+    /// Fetch official NVIDIA Video Effects (VFG) runtime files (`nvidia-vfx`
+    /// 0.2.0.0, about 210 MB) to where `play` looks for optional NVIDIA VFG
+    /// frame generation.
+    #[cfg(windows)]
+    GetVfg,
     /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
     /// 30 MB) to where `play` looks for them: frame generation on cards
     /// without DLSS frame generation.
@@ -555,6 +560,8 @@ fn main() -> Result<()> {
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]
         Command::GetDlss => play::get_dlss(),
+        #[cfg(windows)]
+        Command::GetVfg => play::get_vfg(),
         #[cfg(windows)]
         Command::GetFsr => play::get_fsr(),
         #[cfg(windows)]

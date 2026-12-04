@@ -80,6 +80,13 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
     refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
 }
 
+/// Whether `this` still has a live reference (`refs > 0`), without mutating
+/// its count. Caller must hold a registry lock preventing `this` from being freed.
+pub(crate) fn is_alive(this: This) -> bool {
+    // SAFETY: `this` is one of our objects, prevented from being freed by the caller's lock.
+    unsafe { &*this }.refs.load(Ordering::Acquire) > 0
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

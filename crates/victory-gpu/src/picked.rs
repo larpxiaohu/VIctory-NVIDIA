@@ -121,6 +121,9 @@ fn ask(shader: Arc<crate::pipeline::Shader>) {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
             // SAFETY: this thread's own.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            if crate::cores::slow_cores_bg() || crate::cores::ccd1_offload() {
+                crate::cores::keep_off_the_frames_cores("victory-picked");
+            }
             for shader in asks {
                 let yes = shader.programs().is_none_or(|all| all.iter().any(stores_picked));
                 if yes {

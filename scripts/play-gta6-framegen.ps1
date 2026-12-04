@@ -105,10 +105,12 @@ $victory = Join-Path $repo 'target\release\victory.exe'
 $checks = $false
 try { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); $checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) } catch { }
 $adapter = $env:VICTORY_ADAPTER
+$savedFgType = ''
 $menuFile = Join-Path $repo 'victory-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue) {
         if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
+        elseif ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $savedFgType = $Matches[1].Trim() }
     }
 }
 $gpuName = if ($checks) { Get-CardOwnMB $adapter -NameOnly }
@@ -207,12 +209,23 @@ if ($FaceMeshFix) {
 }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
-# GTA6_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x.
+# GTA6_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x. NVIDIA VFG defaults to 2x unless explicitly picked.
+$menuFgType = ''
+if (Test-Path -LiteralPath $menuFile) {
+    foreach ($line in Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue) {
+        if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $menuFgType = $Matches[1].Trim() }
+    }
+}
 if ($opts.FrameGen -and -not $noDlss) {
-    if ($env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GTA6_FRAMEGEN_X }
-    elseif ($gpuName -match 'RTX\s*50\d\d') { $opts.FrameGenX = 4 }
-    $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
-    Write-Host ('GPU: {0}; frame generation {1}x' -f $gpuName, $fgx)
+    if ($menuFgType -eq 'fsr') {
+        $opts.FrameGenX = 2
+        Write-Host ('GPU: {0}; frame generation 2x (FSR: 2X MAX)' -f $gpuName)
+    } else {
+        if ($env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GTA6_FRAMEGEN_X }
+        elseif ($gpuName -match 'RTX\s*50\d\d' -and $menuFgType -ne 'vfg') { $opts.FrameGenX = 4 }
+        $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
+        Write-Host ('GPU: {0}; frame generation {1}x' -f $gpuName, $fgx)
+    }
 }
 if (-not $Ram16 -and $Mode -in @('5', '6')) {
     # Raise the game to High priority once it is up (the submitting thread is the limit).

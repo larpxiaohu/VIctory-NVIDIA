@@ -39,6 +39,58 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// The sets below the fastest class (e.g. Intel E-cores), if the CPU has
+/// multiple efficiency classes; empty on uniform CPUs.
+fn slow_of(sets: &[(u32, u8)]) -> Vec<u32> {
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    let slow: Vec<u32> = sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect();
+    if slow.len() == sets.len() { Vec::new() } else { slow }
+}
+
+/// Minimum logical processors on the larger-L3 CCD to split dual-CCD X3D
+/// (`VICTORY_CACHE_CORES_MIN_LP=<n>`, unset = 16 as in v2.1; 12 unlocks
+/// 7900X3D / 9900X3D). Read once.
+fn parse_min_lp(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(16, |n| n.max(4))
+}
+
+fn cache_cores_min_lp() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| parse_min_lp(std::env::var("VICTORY_CACHE_CORES_MIN_LP").ok().as_deref()))
+}
+
+/// `VICTORY_CCD1_OFFLOAD=1` (unset = off): on dual-CCD X3D when placed,
+/// steer `victory-relay`, `victory-land-*`, and `uploads ahead` onto CCD1.
+pub(crate) fn ccd1_offload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CCD1_OFFLOAD"))
+}
+
+/// `VICTORY_SLOW_CORES_BG=1` (unset = off): on Intel hybrid CPUs, steer
+/// background pools (`dstorage`, `victory-sweep`, `victory-pipelines`,
+/// `victory-pipeline-warmup`, `victory-last-file`, `victory-log`,
+/// `D3D Background Thread`) onto E-cores via soft `SetThreadSelectedCpuSets`.
+pub(crate) fn slow_cores_bg() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SLOW_CORES_BG"))
+}
+
+/// `VICTORY_FAST_CORES_CRIT=1` (unset = off): on Intel hybrid CPUs, promote
+/// submit-blocking & frame-critical threads (`victory-under`, `victory-records`,
+/// `victory-present`, `xmem` `mapping-*`, and up to `p_threads / 2` list workers)
+/// to P-cores via soft `SetThreadSelectedCpuSets`.
+pub(crate) fn fast_cores_crit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FAST_CORES_CRIT"))
+}
+
+/// How many `victory-list-*` workers are softly steered onto P-cores under
+/// `VICTORY_FAST_CORES_CRIT=1` so list translation & inline `heap_textures`
+/// prefer P-cores without oversubscribing small P-core counts (e.g. 6P).
+fn fast_list_worker_cap(fast_lp_count: usize) -> usize {
+    if fast_lp_count == 0 { 0 } else { (fast_lp_count / 2).max(1) }
+}
+
 /// Group 0's last-level caches: the logical processors under each (a mask)
 /// and its bytes.
 fn last_level_caches() -> Vec<(usize, u32)> {
@@ -88,8 +140,8 @@ fn big_cache_of(sets: &[(u32, u8)], caches: &[(usize, u32)]) -> Vec<u32> {
 }
 
 /// The ids of `sets` (id, class, logical processor, core index) under the largest of `caches` (mask, bytes) and the others,
-/// where all cores are of one class and that part has 16 or more and no fewer than the rest (3D V-Cache).
-fn split(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32>, Vec<u32>)> {
+/// where all cores are of one class and that part has `min_lp` or more and no fewer than the rest (3D V-Cache).
+fn split_with_min(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)], min_lp: usize) -> Option<(Vec<u32>, Vec<u32>)> {
     let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
     if !fast_of(&classes).is_empty() {
         return None;
@@ -97,12 +149,38 @@ fn split(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32
     let places: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.2)).collect();
     let big = big_cache_of(&places, caches);
     let rest: Vec<u32> = places.iter().map(|p| p.0).filter(|id| !big.contains(id)).collect();
-    (big.len() >= 16 && big.len() >= rest.len()).then_some((big, rest))
+    (big.len() >= min_lp && big.len() >= rest.len()).then_some((big, rest))
+}
+
+/// Default `split` with v2.1's floor of 16 logical processors.
+#[cfg(test)]
+fn split(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    split_with_min(sets, caches, 16)
+}
+
+/// Effective background CPU sets for a topology given `min_lp` and `slow_cores_bg`:
+/// CCD1 on asymmetric dual-CCD X3D, else Intel E-cores when `slow_cores_bg` is on, else empty.
+#[cfg(test)]
+fn background_sets_for(
+    sets: &[(u32, u8, u8, u8)],
+    caches: &[(usize, u32)],
+    min_lp: usize,
+    use_slow_bg: bool,
+) -> Vec<u32> {
+    if let Some((_, rest)) = split_with_min(sets, caches, min_lp) {
+        return rest;
+    }
+    if use_slow_bg {
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        return slow_of(&classes);
+    }
+    Vec::new()
 }
 
 /// How the submitting thread is placed on a dual-CCD V-Cache processor
-/// (`VICTORY_SUBMIT_CORE`: `1` (default) = own dedicated physical core on the V-Cache half,
-/// `0` = share all V-Cache cores, `ccd1` = dedicated physical core on the frequency half).
+/// (`VICTORY_SUBMIT_CORE`: `1` (default when `big_len >= 16`) = own dedicated physical core
+/// on the V-Cache half, `0` = share all V-Cache cores (default when `big_len < 16`, e.g.
+/// 7900X3D/9900X3D so CCD0 keeps all 12 LPs), `ccd1` = dedicated physical core on CCD1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SubmitCore {
     Off,
@@ -110,13 +188,18 @@ enum SubmitCore {
     OtherCore,
 }
 
-fn submit_core_mode() -> SubmitCore {
-    static MODE: std::sync::OnceLock<SubmitCore> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_SUBMIT_CORE").ok().as_deref().map(str::trim) {
+fn effective_submit_core_mode(raw: Option<&str>, big_len: usize) -> SubmitCore {
+    match raw.map(str::trim) {
         Some("0") => SubmitCore::Off,
         Some("ccd1") | Some("other") => SubmitCore::OtherCore,
-        _ => SubmitCore::VcacheCore,
-    })
+        Some(_) => SubmitCore::VcacheCore,
+        None if big_len < 16 => SubmitCore::Off,
+        None => SubmitCore::VcacheCore,
+    }
+}
+
+fn submit_core_mode_for(big_len: usize) -> SubmitCore {
+    effective_submit_core_mode(std::env::var("VICTORY_SUBMIT_CORE").ok().as_deref(), big_len)
 }
 
 /// Splits one dedicated physical core (its primary logical processor's CPU set id)
@@ -131,10 +214,20 @@ fn carve_core(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, Vec<u32
     (!others.is_empty()).then_some((primary_id, others))
 }
 
-/// This PC's [`split`].
+/// This PC's [`split_with_min`] using [`cache_cores_min_lp`].
 fn halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
     static HALVES: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
-    HALVES.get_or_init(|| split(&cpu_sets(), &last_level_caches())).as_ref()
+    HALVES.get_or_init(|| split_with_min(&cpu_sets(), &last_level_caches(), cache_cores_min_lp())).as_ref()
+}
+
+/// This PC's fast (P-core) and slow (E-core) CPU sets on hybrid CPUs (both empty on uniform CPUs).
+fn hybrid_sets() -> &'static (Vec<u32>, Vec<u32>, usize) {
+    static HYBRID: std::sync::OnceLock<(Vec<u32>, Vec<u32>, usize)> = std::sync::OnceLock::new();
+    HYBRID.get_or_init(|| {
+        let sets = cpu_sets();
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        (fast_of(&classes), slow_of(&classes), sets.len())
+    })
 }
 
 /// Whether [`place_process`] put the process on one half.
@@ -151,11 +244,35 @@ pub(crate) fn place_process() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some((big, rest)) = halves() else {
-            tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
+            let (_, slow, _) = hybrid_sets();
+            if slow_cores_bg() && !slow.is_empty() {
+                tracing::info!(
+                    slow = slow.len(),
+                    "VICTORY_SLOW_CORES_BG=1: steering background pools and D3D background compiles onto efficiency cores"
+                );
+                let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
+                    keep_off_the_frames_cores("victory-cores");
+                    loop {
+                        if crate::frame_trace::detailed() {
+                            crate::frame_trace::mark("timer.cores", 0, 0);
+                        }
+                        keep_runtime_compiles_off_the_frames_cores();
+                        if crate::frame_trace::detailed() {
+                            crate::frame_trace::mark("timer.cores_end", 0, 0);
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                });
+                if let Err(error) = watch {
+                    tracing::warn!(%error, "VICTORY_SLOW_CORES_BG: background compile watcher did not start");
+                }
+            } else {
+                tracing::info!("no larger cache on a part of {} logical processors or more: the process is not placed", cache_cores_min_lp());
+            }
             return;
         };
         let sets = cpu_sets();
-        let mode = submit_core_mode();
+        let mode = submit_core_mode_for(big.len());
         let (proc_sets, carved) = match mode {
             SubmitCore::VcacheCore => match carve_core(&sets, big) {
                 Some((id, others)) => (others, Some(id)),
@@ -225,7 +342,8 @@ fn keep_runtime_compiles_off_the_frames_cores() {
         THREAD_SET_LIMITED_INFORMATION,
     };
     static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let Some((_, rest)) = placed() else { return };
+    let Some(rest) = background_sets() else { return };
+    let move_log = slow_cores_bg() || ccd1_offload();
     let mut moved = 0;
     // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
     unsafe {
@@ -248,8 +366,13 @@ fn keep_runtime_compiles_off_the_frames_cores() {
                     let len = (0..).take_while(|&i| *name.add(i) != 0).count();
                     let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
                     LocalFree(name.cast());
-                    if text.starts_with("D3D") && text.to_lowercase().contains("background") {
-                        moved += usize::from(SetThreadSelectedCpuSets(thread, rest.as_ptr(), rest.len() as u32) != 0);
+                    let is_d3d_bg = text.starts_with("D3D") && text.to_lowercase().contains("background");
+                    let is_log = move_log && text == "victory-log";
+                    if is_d3d_bg || is_log {
+                        let ok = SetThreadSelectedCpuSets(thread, rest.as_ptr(), rest.len() as u32) != 0;
+                        if is_d3d_bg {
+                            moved += usize::from(ok);
+                        }
                     }
                 }
                 CloseHandle(thread);
@@ -268,11 +391,32 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
     halves().filter(|_| PLACED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Effective background CPU sets on this host: CCD1 when dual-CCD placed,
+/// else Intel E-cores when `VICTORY_SLOW_CORES_BG=1`, else `None`.
+fn background_sets() -> Option<&'static [u32]> {
+    if let Some((_, rest)) = placed() {
+        return Some(rest.as_slice());
+    }
+    if slow_cores_bg() {
+        let (_, slow, _) = hybrid_sets();
+        if !slow.is_empty() {
+            return Some(slow.as_slice());
+        }
+    }
+    None
+}
+
+/// Whether `VICTORY_CCD1_OFFLOAD=1` should route cache-cold threads onto CCD1.
+pub(crate) fn offload_to_ccd1() -> bool {
+    ccd1_offload() && placed().is_some()
+}
+
 /// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
-/// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
+/// the half the process was not put on ([`place_process`]) or on Intel E-cores (`VICTORY_SLOW_CORES_BG=1`);
+/// nothing where neither applies. Uses soft `SetThreadSelectedCpuSets`. Parking goes before it.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let Some((_, rest)) = placed() else { return };
+    let Some(rest) = background_sets() else { return };
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
@@ -280,9 +424,19 @@ pub(crate) fn keep_off_the_frames_cores(what: &str) {
 }
 
 /// The logical processors [`keep_off_the_frames_cores`] puts a thread on: the other half where
-/// the process was placed, else all of them.
+/// the process was placed (or Intel E-cores with `VICTORY_SLOW_CORES_BG=1`), else all of them.
 pub(crate) fn off_the_frames_cores() -> usize {
-    placed().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |h| h.1.len())
+    background_sets().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |rest| rest.len())
+}
+
+/// Logical processors available to frame-side worker pools: the V-Cache half
+/// when [`place_process`] placed the process there, else all hardware threads.
+pub(crate) fn frame_logical_processors() -> usize {
+    PROCESS_SETS
+        .get()
+        .map(Vec::len)
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, usize::from))
 }
 
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
@@ -295,20 +449,36 @@ fn stage() -> u32 {
     *STAGE.get_or_init(|| std::env::var("VICTORY_FAST_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
+/// Pure priority resolution for `victory-submit` (`VICTORY_SUBMIT_PRIORITY`).
+fn submit_priority(raw: Option<&str>, is_placed: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+    match raw.and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(p) => p.clamp(-2, 2),
+        None => if is_placed { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
+    }
+}
+
+/// Pure priority resolution for `victory-relay` (`VICTORY_RELAY_PRIORITY`, unset = `None` / NORMAL as in v2.1).
+fn relay_priority(raw: Option<&str>) -> Option<i32> {
+    raw.and_then(|v| v.trim().parse::<i32>().ok()).map(|p| p.clamp(-2, 2))
+}
+
+fn cached_relay_priority() -> Option<i32> {
+    static PRIO: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *PRIO.get_or_init(|| relay_priority(std::env::var("VICTORY_RELAY_PRIORITY").ok().as_deref()))
+}
+
 /// Places the single submitting thread (`victory-submit`): on a dual-CCD V-Cache processor
 /// with [`SubmitCore::VcacheCore`] / [`SubmitCore::OtherCore`], gives it its own dedicated
 /// physical core (no SMT sibling contention) and `THREAD_PRIORITY_HIGHEST` (unless
 /// `VICTORY_SUBMIT_PRIORITY` overrides it).
 pub(crate) fn keep_submit_core(what: &str) {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
-        THREAD_PRIORITY_HIGHEST,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
     keep_on_fast_cores(what);
-    let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
-        Some(p) => p.clamp(-2, 2),
-        None => if PLACED.load(std::sync::atomic::Ordering::Acquire) { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
-    };
+    let prio = submit_priority(
+        std::env::var("VICTORY_SUBMIT_PRIORITY").ok().as_deref(),
+        PLACED.load(std::sync::atomic::Ordering::Acquire),
+    );
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
@@ -321,6 +491,60 @@ pub(crate) fn keep_submit_core(what: &str) {
             tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
         }
     }
+}
+
+/// Places `victory-relay`: CCD1 under `VICTORY_CCD1_OFFLOAD=1` on dual-CCD X3D, else
+/// fast cores (`keep_on_fast_cores`); plus `VICTORY_RELAY_PRIORITY` if set (unset = NORMAL).
+pub(crate) fn place_relay(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    if offload_to_ccd1() {
+        keep_off_the_frames_cores(what);
+    } else {
+        keep_on_fast_cores(what);
+    }
+    if let Some(prio) = cached_relay_priority() {
+        // SAFETY: our own thread.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), prio) } != 0;
+        tracing::info!(what, priority = prio, set, "relay thread priority (VICTORY_RELAY_PRIORITY)");
+    }
+}
+
+/// Places `victory-present` when `VICTORY_FAST_CORES_CRIT=1` (no-op when unset):
+/// soft P-core selection + `THREAD_PRIORITY_ABOVE_NORMAL` (unless `VICTORY_HELPER_PRIORITY` overrides).
+pub(crate) fn place_present(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    if !fast_cores_crit() {
+        return;
+    }
+    keep_on_fast_cores(what);
+    if helper_priority().is_none() {
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
+}
+
+/// Promotes a critical/submit-blocking thread (e.g. `xmem` `mapping-*`, dedicated texture
+/// pass thread) onto Intel P-cores when `VICTORY_FAST_CORES_CRIT=1`; no-op when unset.
+pub(crate) fn keep_critical_on_fast_cores(what: &str) {
+    if !fast_cores_crit() {
+        return;
+    }
+    ask(what, 1);
+}
+
+/// Places a `victory-list-{i}` worker: under `VICTORY_FAST_CORES_CRIT=1`, promotes the
+/// first `fast_list_worker_cap(p_threads)` workers to stage 2 (P-cores on Intel hybrid)
+/// so list translation and inline `heap_textures` prefer P-cores without oversubscribing
+/// small P-core counts; unset = v2.1 `keep_many_on_fast_cores`.
+pub(crate) fn keep_list_worker_on_fast_cores(what: &str, worker_index: usize) {
+    if fast_cores_crit() {
+        let (fast, _, _) = hybrid_sets();
+        if worker_index < fast_list_worker_cap(fast.len()) {
+            ask(what, 2);
+            return;
+        }
+    }
+    keep_many_on_fast_cores(what);
 }
 
 /// Asks the system to run the calling thread, which a frame waits for, on
@@ -343,18 +567,29 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// Unified parser for `VICTORY_HELPER_PRIORITY` (fixes the old numeric vs boolean conflict):
+/// - `None` (unset) -> `None` (`ask` leaves priority unchanged; `Priority::keep` uses `+1` `ABOVE_NORMAL`).
+/// - Numeric `"-2".."2"` -> `Some(n.clamp(-2, 2))` (`"0"` = `NORMAL`, `"1"` = `+1`, `"2"` = `+2`, `"-1"` = `-1`, `"-2"` = `-2`).
+/// - Non-numeric non-empty string -> `Some(+1)` (`ABOVE_NORMAL`, matching `toggled!`).
+fn parse_helper_priority(raw: Option<&str>) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+    let s = raw?.trim();
+    if let Ok(n) = s.parse::<i32>() {
+        Some(n.clamp(-2, 2))
+    } else if s.is_empty() {
+        None
+    } else {
+        Some(THREAD_PRIORITY_ABOVE_NORMAL)
+    }
+}
+
 /// The priority our own threads that a frame waits for, and those they share
 /// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>`, a thread priority
 /// from -2 to 2; not given: as made, normal, the submitting thread above
-/// normal). A frame's timeline in the first gameplay area (run timeline,
-/// 2026-11-26) had such threads woken and not running yet for 4-11 ms of its
-/// chain: the listing threads up to 5.4 ms at a time, while the title's own
-/// workers held every processor.
+/// normal).
 fn helper_priority() -> Option<i32> {
     static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    *PRIORITY.get_or_init(|| {
-        std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map(|p| p.clamp(-2, 2))
-    })
+    *PRIORITY.get_or_init(|| parse_helper_priority(std::env::var("VICTORY_HELPER_PRIORITY").ok().as_deref()))
 }
 
 fn ask(what: &str, from: u32) {
@@ -367,12 +602,7 @@ fn ask(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
-        let sets = cpu_sets();
-        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
-        (fast_of(&classes), sets.len())
-    });
+    let (fast, _, of) = hybrid_sets();
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
         return;
@@ -386,30 +616,27 @@ fn ask(what: &str, from: u32) {
     }
 }
 
-/// Whether the threads the submitting thread waits for run at its priority
-/// (`VICTORY_HELPER_PRIORITY`, on unless `0`; `VICTORY_AB` can flip it while
-/// the title runs): above normal, ahead of the title's threads and of the
-/// threads that translate lists. They are the threads that spread its work
-/// (`shadow::wide`, the pools of `land`), the one that makes the heaps'
-/// records and the one that passes over the heap's views beside the lists.
-///
-/// On a processor with six cores (i5-12400F, 12 threads) the title's threads
-/// and eight translating lists kept every core busy, and the submitting
-/// thread (above normal since `queue::behind`) stood waiting for helpers at
-/// normal priority that were not running. Measured with `VICTORY_AB` in one
-/// run (run10, Series S at 540p, medians of 5-second windows in the world,
-/// off / on): 8.6 / 9.6 fps, refreshes 23.1 / 17.6 ms a frame, waiting for
-/// the heaps' records 6.2 / 2.5 ms, the card idle behind the submitting
-/// thread 24.7 / 13.2 ms. Lowering the translating threads below normal as
-/// well made each list call about 5 % slower, with no clear gain of its own.
-fn helpers_raised() -> bool {
-    crate::toggled!("VICTORY_HELPER_PRIORITY")
+/// Effective priority for [`Priority::keep`]: honors `VICTORY_AB` toggling when active,
+/// otherwise uses [`parse_helper_priority`] (default `+1` `ABOVE_NORMAL` when unset,
+/// and exact integer `-2..=2` when set, fixing the old conflict where `-1`/`2` were
+/// overwritten back to `+1`).
+fn effective_helper_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        use windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+        static AB_BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *AB_BIT.get_or_init(|| crate::ab::bit("VICTORY_HELPER_PRIORITY")) {
+            return if crate::ab::on(bit) { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        }
+    }
+    helper_priority().unwrap_or(THREAD_PRIORITY_ABOVE_NORMAL)
 }
 
-/// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
-/// each piece of work; it asks the system only when the switch has changed.
+/// A helper's priority ([`effective_helper_priority`]). [`Self::keep`] is called before
+/// each piece of work; it asks the system only when the priority has changed.
 pub(crate) struct Priority {
-    applied: Option<bool>,
+    applied: Option<i32>,
 }
 
 impl Priority {
@@ -420,17 +647,14 @@ impl Priority {
     }
 
     pub(crate) fn keep(&mut self) {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
-        };
-        let on = helpers_raised();
-        if self.applied == Some(on) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        let priority = effective_helper_priority();
+        if self.applied == Some(priority) {
             return;
         }
-        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
         // SAFETY: our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-        self.applied = Some(on);
+        self.applied = Some(priority);
     }
 }
 
@@ -477,6 +701,160 @@ mod tests {
         let big = big_cache_of(&sets, &last_level_caches());
         assert!(big.len() < sets.len().max(1) && big.iter().all(|id| sets.iter().any(|s| s.0 == *id)));
         println!("{} logical processors, {} under the larger cache, halves: {}", sets.len(), big.len(), halves().is_some());
+    }
+
+    #[test]
+    fn synthetic_topologies_placement_and_switches() {
+        let mask_range = |start: u8, count: u8| -> usize {
+            ((1usize << count) - 1) << start
+        };
+        let uniform_sets = |cores: u8, smt: bool| -> Vec<(u32, u8, u8, u8)> {
+            let lps = if smt { cores * 2 } else { cores };
+            (0..lps)
+                .map(|lp| (256 + u32::from(lp), 0u8, lp, if smt { lp / 2 } else { lp }))
+                .collect()
+        };
+
+        // 1. AMD Ryzen 7 9800X3D: 8C/16T, single 96 MiB L3, uniform efficiency class.
+        let s_9800x3d = uniform_sets(8, true);
+        let c_9800x3d = [(mask_range(0, 16), 96 << 20)];
+        let cl_9800x3d: Vec<(u32, u8)> = s_9800x3d.iter().map(|s| (s.0, s.1)).collect();
+        assert!(fast_of(&cl_9800x3d).is_empty());
+        assert!(slow_of(&cl_9800x3d).is_empty());
+        assert_eq!(split_with_min(&s_9800x3d, &c_9800x3d, 16), None);
+        assert_eq!(split_with_min(&s_9800x3d, &c_9800x3d, 12), None);
+        assert!(background_sets_for(&s_9800x3d, &c_9800x3d, 12, true).is_empty());
+
+        // 2. AMD Ryzen 9 7950X3D: 16C/32T, CCD0 8C/16T (96 MiB L3) + CCD1 8C/16T (32 MiB L3).
+        let s_7950x3d = uniform_sets(16, true);
+        let c_7950x3d = [(mask_range(0, 16), 96 << 20), (mask_range(16, 16), 32 << 20)];
+        let (big_7950, rest_7950) = split_with_min(&s_7950x3d, &c_7950x3d, 16).expect("7950X3D placed at min_lp=16");
+        assert_eq!(big_7950.len(), 16);
+        assert_eq!(rest_7950.len(), 16);
+        assert_eq!(big_7950[0], 256);
+        assert_eq!(rest_7950[0], 272);
+        assert_eq!(effective_submit_core_mode(None, big_7950.len()), SubmitCore::VcacheCore);
+        assert_eq!(background_sets_for(&s_7950x3d, &c_7950x3d, 16, false), rest_7950);
+
+        // 3. AMD Ryzen 9 7900X3D: 12C/24T, CCD0 6C/12T (96 MiB L3) + CCD1 6C/12T (32 MiB L3).
+        let s_7900x3d = uniform_sets(12, true);
+        let c_7900x3d = [(mask_range(0, 12), 96 << 20), (mask_range(12, 12), 32 << 20)];
+        // Unset (min_lp=16) keeps v2.1 behaviour (unplaced); VICTORY_CACHE_CORES_MIN_LP=12 unlocks placement!
+        assert_eq!(split_with_min(&s_7900x3d, &c_7900x3d, 16), None);
+        let (big_7900, rest_7900) = split_with_min(&s_7900x3d, &c_7900x3d, 12).expect("7900X3D placed at min_lp=12");
+        assert_eq!(big_7900.len(), 12);
+        assert_eq!(rest_7900.len(), 12);
+        // Auto-disable core carving when CCD0 < 16 LPs unless VICTORY_SUBMIT_CORE explicitly requested.
+        assert_eq!(effective_submit_core_mode(None, big_7900.len()), SubmitCore::Off);
+        assert_eq!(effective_submit_core_mode(Some("1"), big_7900.len()), SubmitCore::VcacheCore);
+        assert_eq!(effective_submit_core_mode(Some("ccd1"), big_7900.len()), SubmitCore::OtherCore);
+        assert_eq!(background_sets_for(&s_7900x3d, &c_7900x3d, 12, false), rest_7900);
+
+        // 4. Intel Core i7-14700K (8P+12E = 16 P-LPs class 1 + 12 E-LPs class 0, shared 33 MiB L3).
+        let mut s_14700k = Vec::new();
+        for lp in 0..16u8 {
+            s_14700k.push((256 + u32::from(lp), 1u8, lp, lp / 2));
+        }
+        for e in 0..12u8 {
+            let lp = 16 + e;
+            s_14700k.push((256 + u32::from(lp), 0u8, lp, 8 + e));
+        }
+        let c_14700k = [(mask_range(0, 28), 33 << 20)];
+        let cl_14700k: Vec<(u32, u8)> = s_14700k.iter().map(|s| (s.0, s.1)).collect();
+        let fast_14700k = fast_of(&cl_14700k);
+        let slow_14700k = slow_of(&cl_14700k);
+        assert_eq!(fast_14700k.len(), 16);
+        assert_eq!(slow_14700k.len(), 12);
+        assert_eq!(fast_list_worker_cap(fast_14700k.len()), 8);
+        assert_eq!(split_with_min(&s_14700k, &c_14700k, 12), None);
+        // Unset slow_cores_bg -> empty (v2.1 exact); enabled -> 12 E-cores.
+        assert!(background_sets_for(&s_14700k, &c_14700k, 12, false).is_empty());
+        assert_eq!(background_sets_for(&s_14700k, &c_14700k, 12, true), slow_14700k);
+
+        // 5. Intel Core i5-12400 (6P = 12 LPs, uniform class 0, single 18 MiB L3).
+        let s_12400 = uniform_sets(6, true);
+        let c_12400 = [(mask_range(0, 12), 18 << 20)];
+        let cl_12400: Vec<(u32, u8)> = s_12400.iter().map(|s| (s.0, s.1)).collect();
+        assert!(fast_of(&cl_12400).is_empty());
+        assert!(slow_of(&cl_12400).is_empty());
+        assert_eq!(split_with_min(&s_12400, &c_12400, 12), None);
+        assert!(background_sets_for(&s_12400, &c_12400, 12, true).is_empty());
+
+        // 6. 6-core AMD (Ryzen 5 7600: 6C/12T, uniform class 0, single 32 MiB L3).
+        let s_amd6 = uniform_sets(6, true);
+        let c_amd6 = [(mask_range(0, 12), 32 << 20)];
+        let cl_amd6: Vec<(u32, u8)> = s_amd6.iter().map(|s| (s.0, s.1)).collect();
+        assert!(fast_of(&cl_amd6).is_empty());
+        assert!(slow_of(&cl_amd6).is_empty());
+        assert_eq!(split_with_min(&s_amd6, &c_amd6, 12), None);
+        assert!(background_sets_for(&s_amd6, &c_amd6, 12, true).is_empty());
+    }
+
+    #[test]
+    fn priority_parsers_and_unset_defaults() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+        };
+        // Unset switches match v2.1 exact defaults.
+        assert_eq!(parse_min_lp(None), 16);
+        assert_eq!(parse_min_lp(Some("12")), 12);
+        assert_eq!(parse_min_lp(Some("1")), 4);
+        if std::env::var_os("VICTORY_CCD1_OFFLOAD").is_none() {
+            assert!(!ccd1_offload());
+        }
+        if std::env::var_os("VICTORY_SLOW_CORES_BG").is_none() {
+            assert!(!slow_cores_bg());
+        }
+        if std::env::var_os("VICTORY_FAST_CORES_CRIT").is_none() {
+            assert!(!fast_cores_crit());
+        }
+
+        // VICTORY_SUBMIT_PRIORITY: unset = +1 unplaced / +2 placed; explicit overrides on any CPU.
+        assert_eq!(submit_priority(None, false), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(submit_priority(None, true), THREAD_PRIORITY_HIGHEST);
+        assert_eq!(submit_priority(Some("2"), false), THREAD_PRIORITY_HIGHEST);
+        assert_eq!(submit_priority(Some("99"), false), THREAD_PRIORITY_HIGHEST);
+        assert_eq!(submit_priority(Some("-99"), false), THREAD_PRIORITY_LOWEST);
+
+        // VICTORY_RELAY_PRIORITY: unset = None (stays NORMAL); explicit overrides.
+        assert_eq!(relay_priority(None), None);
+        assert_eq!(relay_priority(Some("1")), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(relay_priority(Some("0")), Some(THREAD_PRIORITY_NORMAL));
+        assert_eq!(relay_priority(Some("-1")), Some(THREAD_PRIORITY_BELOW_NORMAL));
+
+        // Unified VICTORY_HELPER_PRIORITY parser (fixes old numeric vs boolean conflict).
+        assert_eq!(parse_helper_priority(None), None);
+        assert_eq!(parse_helper_priority(Some("")), None);
+        assert_eq!(parse_helper_priority(Some("0")), Some(THREAD_PRIORITY_NORMAL));
+        assert_eq!(parse_helper_priority(Some("1")), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(parse_helper_priority(Some("2")), Some(THREAD_PRIORITY_HIGHEST));
+        assert_eq!(parse_helper_priority(Some("-1")), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(parse_helper_priority(Some("-2")), Some(THREAD_PRIORITY_LOWEST));
+        assert_eq!(parse_helper_priority(Some("yes")), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+    }
+
+    #[test]
+    fn thread_placement_helpers_keep_process_affinity_intact() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut before, mut sys) = (0usize, 0usize);
+        // SAFETY: plain query.
+        assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut before, &mut sys) }, 0);
+        std::thread::spawn(|| {
+            place_relay("test-relay");
+            place_present("test-present");
+            keep_critical_on_fast_cores("test-crit");
+            keep_list_worker_on_fast_cores("test-list", 0);
+            keep_off_the_frames_cores("test-bg");
+            let mut p = Priority::new();
+            p.keep();
+        })
+        .join()
+        .unwrap();
+        let (mut after, mut sys2) = (0usize, 0usize);
+        // SAFETY: plain query.
+        assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut after, &mut sys2) }, 0);
+        assert_eq!(before, after, "soft CPU sets must never alter hard process affinity");
     }
 
     /// With `VICTORY_TEST_PLACE=1`, for the cost tests after it in one process (`--include-ignored

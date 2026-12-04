@@ -29,7 +29,7 @@
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
@@ -47,12 +47,46 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Scales a worker pool with machine parallelism under `VICTORY_COPIES_MT=1`:
+/// uses up to half the hardware threads (capped at 12), never below `min_floor`
+/// (clamped to `hw`) so 6-core/12-thread CPUs never lose parallelism.
+pub(crate) fn mt_pool_threads(hw: usize, min_floor: usize) -> usize {
+    let hw = hw.max(1);
+    (hw / 2).min(12).max(min_floor.min(hw)).max(1)
+}
+
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        let hw = std::thread::available_parallelism().map_or(8, |n| n.get());
+        asked
+            .unwrap_or_else(|| {
+                if crate::safecopy::copies_mt() {
+                    mt_pool_threads(hw, 4)
+                } else {
+                    (hw / 4).clamp(1, 4)
+                }
+            })
+            .clamp(1, 16)
+    })
+}
+
+/// Active thread count of the landing pool (for job-granularity sizing).
+pub(crate) fn land_threads_count() -> usize {
+    threads()
+}
+
+/// Active thread count of the `victory-under` pool.
+pub(crate) fn under_threads_count() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok());
+        let hw = std::thread::available_parallelism().map_or(12, |n| n.get());
+        asked
+            .unwrap_or_else(|| if crate::safecopy::copies_mt() { mt_pool_threads(hw, 6) } else { 6usize })
+            .clamp(1, 16)
     })
 }
 
@@ -203,6 +237,9 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// Lock-free work-stealing cursor used when `State::use_atomic` is set
+    /// (`VICTORY_COPIES_MT=1`): avoids mutex lock/unlock on every job claim.
+    next_atomic: AtomicUsize,
 }
 
 struct State {
@@ -213,6 +250,8 @@ struct State {
     /// Helpers inside a call.
     running: usize,
     panicked: bool,
+    use_atomic: bool,
+    generation: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -229,16 +268,31 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State {
+                work: None,
+                next: 0,
+                count: 0,
+                running: 0,
+                panicked: false,
+                use_atomic: false,
+                generation: 0,
+            }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            next_atomic: AtomicUsize::new(0),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
             let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
                 if name == "victory-land" {
+                    if crate::cores::offload_to_ccd1() {
+                        crate::cores::keep_off_the_frames_cores(name);
+                    } else {
+                        crate::cores::keep_helper_on_fast_cores(name);
+                    }
+                } else if crate::cores::fast_cores_crit() && matches!(name, "victory-under" | "victory-records") {
                     crate::cores::keep_helper_on_fast_cores(name);
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
@@ -252,8 +306,39 @@ impl Pool {
     fn help(&self) {
         // (The thread that calls `each` waits for this one's share.)
         let mut priority = crate::cores::Priority::new();
+        let mut seen_gen = 0u64;
         let mut state = self.state();
         loop {
+            if state.use_atomic {
+                let Some(work) = state.work.filter(|_| state.generation != seen_gen) else {
+                    state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                seen_gen = state.generation;
+                let count = state.count;
+                state.running += 1;
+                drop(state);
+                let working = crate::timeline::span("a landing's job");
+                // SAFETY: counted in `running`, so `each` has not returned.
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loop {
+                        let i = self.next_atomic.fetch_add(1, Ordering::Relaxed);
+                        if i >= count {
+                            break;
+                        }
+                        unsafe { (*work.0)(i) };
+                    }
+                }));
+                working.end();
+                priority.keep();
+                state = self.state();
+                state.running -= 1;
+                state.panicked |= ran.is_err();
+                if state.running == 0 {
+                    self.idle.notify_all();
+                }
+                continue;
+            }
             let Some((work, i)) = take(&mut state) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
@@ -281,28 +366,50 @@ impl Pool {
             (0..count).for_each(f);
             return;
         }
+        let use_atomic = crate::safecopy::copies_mt();
         let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
-        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        state.work = Some(work);
+        state.next = 0;
+        state.count = count;
+        state.panicked = false;
+        state.use_atomic = use_atomic;
+        if use_atomic {
+            state.generation = state.generation.wrapping_add(1);
+            self.next_atomic.store(0, Ordering::Relaxed);
+        }
         drop(state);
-        if count > self.threads {
+        if count >= self.threads {
             self.more.notify_all();
         } else {
             (1..count).for_each(|_| self.more.notify_one());
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            loop {
-                let Some((_, i)) = take(&mut self.state()) else { break };
-                f(i);
+            if use_atomic {
+                loop {
+                    let i = self.next_atomic.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    f(i);
+                }
+            } else {
+                loop {
+                    let Some((_, i)) = take(&mut self.state()) else { break };
+                    f(i);
+                }
             }
         }));
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
+        if use_atomic && ran.is_err() {
+            self.next_atomic.fetch_max(count, Ordering::Relaxed);
+        }
         // Awake a little while for the helpers' last calls, if that is asked
         // for (`crate::shadow::wait_spin`): no helper can begin another now,
         // so `running` only falls; the wait below is the one that counts.
@@ -341,14 +448,26 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`VICTORY_UNDER_THREADS`, 6 with this one).
+/// (`VICTORY_UNDER_THREADS`, 6 with this one; scaled by core count under
+/// `VICTORY_COPIES_MT=1`).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
-        Pool::new("victory-under", threads.clamp(1, 16))
-    })
-    .each(count, f);
+    POOL.get_or_init(|| Pool::new("victory-under", under_threads_count())).each(count, f);
+}
+
+#[cfg(test)]
+pub(crate) fn test_pool_each(threads: usize, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static P1: OnceLock<&'static Pool> = OnceLock::new();
+    static P2: OnceLock<&'static Pool> = OnceLock::new();
+    static P4: OnceLock<&'static Pool> = OnceLock::new();
+    static P8: OnceLock<&'static Pool> = OnceLock::new();
+    match threads {
+        0 | 1 => P1.get_or_init(|| Pool::new("victory-test-1", 1)).each(count, f),
+        2 => P2.get_or_init(|| Pool::new("victory-test-2", 2)).each(count, f),
+        4 => P4.get_or_init(|| Pool::new("victory-test-4", 4)).each(count, f),
+        8 => P8.get_or_init(|| Pool::new("victory-test-8", 8)).each(count, f),
+        n => Pool::new("victory-test-n", n).each(count, f),
+    }
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
@@ -364,6 +483,21 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
+}
+
+/// Calls `f` with every number below `count`, on this thread and on threads
+/// kept for parallel per-slot work in the texture pass (`VICTORY_TEXPAR` /
+/// `VICTORY_TEXPAR_MT`). Spawned lazily only when `threads >= 2` and
+/// `count >= 2`; indexed by `threads` so production spawns one pool while
+/// multi-worker scaling tests measure exact 2/4/8-worker pools cleanly.
+pub(crate) fn each_texpar(threads: usize, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    if count < 2 || threads < 2 {
+        (0..count).for_each(f);
+        return;
+    }
+    let t = threads.clamp(2, 12);
+    static POOLS: [OnceLock<&'static Pool>; 11] = [const { OnceLock::new() }; 11];
+    POOLS[t - 2].get_or_init(|| Pool::new("victory-texpar", t)).each(count, f);
 }
 
 /// A piece to land: the copy's number, the title address, its bytes.
@@ -406,11 +540,24 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
 /// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
 /// about [`JOB`] bytes that end where a block ends.
 pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
+    jobs_with_target(pieces, JOB)
+}
+
+/// Fine-grained block-aligned job splitter (`VICTORY_COPIES_MT=1`): targets
+/// `total_bytes / (workers * 3)` clamped to `[BLOCK, JOB]` (64–256 KiB) while
+/// still keeping all pieces of the same 64 KiB block in one job in exact order.
+pub(crate) fn jobs_mt(pieces: &[(usize, usize)], workers: usize) -> Vec<std::ops::Range<usize>> {
+    let total: usize = pieces.iter().map(|p| p.1).sum();
+    let target = (total / (workers.max(1) * 3)).clamp(BLOCK, JOB);
+    jobs_with_target(pieces, target)
+}
+
+fn jobs_with_target(pieces: &[(usize, usize)], target: usize) -> Vec<std::ops::Range<usize>> {
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let (mut from, mut bytes) = (0, 0);
     for (i, &(at, len)) in pieces.iter().enumerate() {
         let new_block = i == 0 || pieces[i - 1].0 / BLOCK != at / BLOCK;
-        if bytes >= JOB && new_block {
+        if bytes >= target && new_block {
             out.push(from..i);
             (from, bytes) = (i, 0);
         }
@@ -435,7 +582,12 @@ pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
 /// (Bytes left out of that merge, the title's that went up behind the
 /// fetch, went up behind that flight too, and stand over what it wrote.)
 #[derive(Default)]
-pub(crate) struct Had(Vec<(u64, std::collections::HashMap<(u64, usize), (usize, usize)>)>);
+pub(crate) struct Had(
+    Vec<(
+        u64,
+        std::collections::HashMap<(u64, usize), (usize, usize), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    )>,
+);
 
 impl Had {
     /// Flights from the one behind which `fence` is signalled on are landed
@@ -447,7 +599,7 @@ impl Had {
     /// A fetch that ran behind every flight up to `fence` brought (copy,
     /// title address, bytes) `pieces`. They are merged before the next ask.
     pub(crate) fn fetched(&mut self, fence: u64, pieces: impl Iterator<Item = Piece>) {
-        let mut all = std::collections::HashMap::new();
+        let mut all = std::collections::HashMap::default();
         for (copy, at, len) in pieces {
             // (Two parts of a block that do not touch: the longer one.)
             let had = all.entry((copy, at / BLOCK)).or_insert((at, at + len));
@@ -629,13 +781,21 @@ unsafe fn piece_at(
     // The pages that differ, before any is written: none, and the guard
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
+    let mut first_diff = [0u16; BLOCK / PAGE + 1];
+    let fast_skip = (crate::safecopy::fast_copies() || crate::safecopy::copies_mt()) && parts.len() == 1 && !crate::land_clash::on();
     let base = title / PAGE;
     if beside.is_none() {
         drop(reading);
         differing.fill(false);
         for_pages(title, parts, |from, n| {
             // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+            if fast_skip {
+                if let Some(off) = unsafe { crate::safecopy::differ_first(now.add(from), held.add(from), n) } {
+                    let idx = (title + from) / PAGE - base;
+                    differing[idx] = true;
+                    first_diff[idx] = if (title + from).is_multiple_of(32) { off as u16 } else { 0 };
+                }
+            } else if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
                 differing[(title + from) / PAGE - base] = true;
             }
         });
@@ -655,9 +815,12 @@ unsafe fn piece_at(
     let mut span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
         pages += 1;
-        if !differing[(title + from) / PAGE - base] {
+        let page_idx = (title + from) / PAGE - base;
+        if !differing[page_idx] {
             return;
         }
+        let skip = if beside.is_none() && fast_skip { usize::from(first_diff[page_idx]).min(n) } else { 0 };
+        let (m_from, m_n) = (from + skip, n - skip);
         // VICTORY_LAND_CLASH: the page's bytes by class, before the merge
         // (title memory read once more, where the merge reads it).
         if crate::land_clash::on() {
@@ -675,8 +838,9 @@ unsafe fn piece_at(
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let keep = take;
-        let merge =
-            |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take, keep) };
+        let merge = |take| unsafe {
+            crate::safecopy::merge(into.wrapping_add(m_from) as *mut u8, now.add(m_from), held.add(m_from), m_n, take, keep)
+        };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the

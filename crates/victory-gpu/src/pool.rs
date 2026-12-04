@@ -948,6 +948,23 @@ impl Drop for StagingPiece {
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    let (owned, buffer, start, data, again) = staging_raw(host, bytes)?;
+    if again {
+        // What is not detiled into it (an unmapped texture) uploads zeros,
+        // as from a buffer of its own.
+        // SAFETY: the piece is ours alone.
+        unsafe { std::ptr::write_bytes(data, 0, bytes.next_multiple_of(512) as usize) };
+    }
+    Some((owned, buffer, start, data))
+}
+
+/// Like [`staging`], returning whether the piece was reused and still needs
+/// zeroing (`needs_zero`) so a background worker can zero write-combined
+/// upload memory off the pass thread.
+pub(crate) fn staging_raw(
+    host: &crate::host::Host,
+    bytes: u64,
+) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8, bool)> {
     if !on() {
         return None;
     }
@@ -968,13 +985,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
-    if again {
-        // What is not detiled into it (an unmapped texture) uploads zeros,
-        // as from a buffer of its own.
-        // SAFETY: the piece is ours alone.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-    }
-    Some((owned, memory.0, piece.start, data))
+    Some((owned, memory.0, piece.start, data, again))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -1327,6 +1338,13 @@ pub(crate) fn first_upload_near_budget(budget: u64, used: u64, reserve: u64) -> 
     used.saturating_add(BLOCK.max(reserve)) >= budget
 }
 
+/// Heap flags for shared texture pool blocks: always zeroed (`not_resident`,
+/// never `CREATE_NOT_ZEROED`) because shared pool blocks hold partially mapped
+/// streaming textures and textures created while `VICTORY_SHOW_AFTER=0`.
+pub(crate) fn texture_heap_flags() -> D3D12_HEAP_FLAGS {
+    D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident()
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -1361,7 +1379,7 @@ pub(crate) unsafe fn texture(
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            Flags: texture_heap_flags(),
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -2406,5 +2424,23 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// Regression test (fails on pre-fix `pool::texture` using `host::fresh(1)`):
+    /// shared texture pool blocks hold partially-uploaded streaming textures and
+    /// textures created with `VICTORY_SHOW_AFTER=0`, so they must NEVER use
+    /// `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` even when `VICTORY_NOT_ZEROED` is 1 or 2.
+    #[test]
+    fn shared_texture_pool_heap_flags_stay_zeroed() {
+        for level in [0u8, 1, 2] {
+            crate::host::set_not_zeroed_in_test(Some(level));
+            let flags = texture_heap_flags();
+            assert_eq!(
+                flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                D3D12_HEAP_FLAG_NONE,
+                "shared pool heap must never set CREATE_NOT_ZEROED at VICTORY_NOT_ZEROED={level}"
+            );
+        }
+        crate::host::set_not_zeroed_in_test(None);
     }
 }

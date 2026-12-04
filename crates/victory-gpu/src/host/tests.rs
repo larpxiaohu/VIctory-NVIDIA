@@ -297,3 +297,362 @@ fn read_blocked_leaves_out_read_only_memory_with_the_plan_switch() {
     assert_eq!(super::copy_blocked(&written, base + 0x20_0000, base + 0x100, 0x100), Some(true), "a copy out of read-only memory still waits");
     crate::gpu_ro::title_memory_gpu_writable(base, 0x4_0000);
 }
+
+#[test]
+fn fast_copies_coalesce_fills_preserves_bytes() {
+    let src: Vec<u8> = (0..4096).map(|i| (i * 19 + 5) as u8).collect();
+    let mut dst_off = vec![0xCCu8; 4096];
+    let mut dst_on = vec![0xCCu8; 4096];
+    let raw_fills = vec![
+        (0usize, 0usize, 64usize),
+        (64, 64, 128),   // contiguous -> merges with (0, 0, 64) -> (0, 0, 192)
+        (192, 192, 0),   // zero-len -> dropped
+        (192, 192, 64),  // contiguous -> merges -> (0, 0, 256)
+        (300, 256, 32),  // gap in dst -> separate
+        (332, 300, 32),  // gap in src -> separate
+        (364, 332, 100), // contiguous with (332, 300, 32) -> (332, 300, 132)
+    ];
+    for &(d, s, n) in &raw_fills {
+        dst_off[d..d + n].copy_from_slice(&src[s..s + n]);
+    }
+    let mut fills = raw_fills
+        .iter()
+        .map(|&(d, s, n)| (dst_on.as_mut_ptr() as usize + d, src.as_ptr() as usize + s, n))
+        .collect::<Vec<_>>();
+    super::coalesce_fills(&mut fills);
+    assert_eq!(fills.len(), 3);
+    assert_eq!(fills[0].2, 256);
+    assert_eq!(fills[1].2, 32);
+    assert_eq!(fills[2].2, 132);
+    for (d, s, n) in fills {
+        // SAFETY: valid non-overlapping slices inside `src` and `dst_on`.
+        unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, n) };
+    }
+    assert_eq!(dst_on, dst_off);
+}
+
+#[test]
+fn copies_mt_fill_tasks_preserve_bytes() {
+    let _mt = crate::safecopy::TestCopiesMt::on();
+    const TOTAL: usize = 2 << 20;
+    let src: Vec<u8> = (0..TOTAL).map(|i| (i.wrapping_mul(29).wrapping_add(7)) as u8).collect();
+    let mut dst_ref = vec![0xAAu8; TOTAL];
+    let raw_fills = vec![
+        (0usize, 0usize, 1 << 20),             // single 1 MiB fill (must split!)
+        (1 << 20, 1 << 20, 16),                // tiny fill
+        ((1 << 20) + 16, (1 << 20) + 16, 48),  // contiguous with tiny -> coalesces
+        ((1 << 20) + 128, (1 << 20) + 64, 4096),
+        ((1 << 20) + 8192, (1 << 20) + 8192, 200_000), // 200 KiB fill (must split!)
+        ((1 << 20) + 300_000, 500, 0),         // zero-len -> dropped
+    ];
+    for &(d, s, n) in &raw_fills {
+        dst_ref[d..d + n].copy_from_slice(&src[s..s + n]);
+    }
+    for w in [1usize, 2, 4, 8] {
+        let mut dst_mt = vec![0xAAu8; TOTAL];
+        let mut fills: Vec<(usize, usize, usize)> = raw_fills
+            .iter()
+            .map(|&(d, s, n)| (dst_mt.as_mut_ptr() as usize + d, src.as_ptr() as usize + s, n))
+            .collect();
+        super::coalesce_fills(&mut fills);
+        let (pieces, tasks) = super::pack_fill_tasks_mt(&fills, w);
+        assert!(tasks.len() >= 16, "expected 1 MiB + 200 KiB fills to split into >=16 tasks, got {}", tasks.len());
+        crate::land::test_pool_each(w, tasks.len(), &|t| {
+            let (lo, hi) = tasks[t];
+            for &(d, s, n) in &pieces[lo..hi] {
+                // SAFETY: disjoint non-overlapping slices inside `src` and `dst_mt`.
+                unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, n) };
+            }
+        });
+        assert_eq!(dst_mt, dst_ref, "pack_fill_tasks_mt mismatch at w={w}");
+    }
+}
+
+#[test]
+fn fast_alloc_is_off_when_unset() {
+    if std::env::var_os("VICTORY_FAST_ALLOC").is_none() {
+        assert!(!super::fast_alloc(), "VICTORY_FAST_ALLOC must default to off when unset");
+    }
+    assert!(super::with_fast_alloc(true, super::fast_alloc));
+    assert!(!super::with_fast_alloc(false, super::fast_alloc));
+}
+
+#[test]
+fn front_spans_into_matches_front_spans_across_reuses() {
+    use super::{ByCopy, Touch, front_spans, front_spans_into};
+
+    let mut seed = 0x5EED_CAFEu64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % n) as usize
+    };
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut given: Vec<u32> = Vec::new();
+    let mut peak_cap = 0usize;
+
+    for round in 0..80 {
+        let count = 10 + next(200);
+        let mut touches = Vec::with_capacity(count);
+        for _ in 0..count {
+            let copy = 0x1000_0000 + (next(24) << 12);
+            match next(10) {
+                0 => touches.push(Touch::Part),
+                1 | 2 => touches.push(Touch::Write(copy)),
+                _ => {
+                    let from = next(4096);
+                    let to = from + 1 + next(4096);
+                    touches.push(Touch::Refresh(copy, from, to));
+                }
+            }
+        }
+        let expected = front_spans(touches.iter().map(|t| match *t {
+            Touch::Refresh(c, a, b) => Touch::Refresh(c, a, b),
+            Touch::Write(c) => Touch::Write(c),
+            Touch::Title => Touch::Title,
+            Touch::Nothing => Touch::Nothing,
+            Touch::Part => Touch::Part,
+        }));
+        front_spans_into(touches.into_iter(), &mut at, &mut spans, &mut given);
+        assert_eq!(spans, expected, "round {round}");
+        peak_cap = peak_cap.max(spans.capacity());
+    }
+    assert!(peak_cap > 0);
+    assert_eq!(spans.capacity(), peak_cap, "scratch Vec capacity stays reused");
+}
+
+#[test]
+fn compare_plan_fast_alloc_matches_unset() {
+    use super::compare_plan::{PlanRange, plan};
+
+    let mut seed = 0x1234_5678u64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % n) as usize
+    };
+    for round in 0..60 {
+        let n = 1 + next(80);
+        let ranges: Vec<PlanRange> = (0..n)
+            .map(|_| PlanRange {
+                copy: 0x2000_0000 + (next(12) << 16),
+                first: next(40) as u32,
+                pieces: (next(8)) as u32,
+                picked: next(5) == 0,
+                marked: next(2) == 0,
+                twin: next(6) != 0,
+            })
+            .collect();
+        let flown = round % 2 == 0;
+        let off = super::with_fast_alloc(false, || {
+            plan(&ranges, 4, 256, flown, |c| (c >> 16) % 2 == 0, |c, p| ((c >> 16) + p as usize) % 7 == 0)
+        });
+        let on = super::with_fast_alloc(true, || {
+            plan(&ranges, 4, 256, flown, |c| (c >> 16) % 2 == 0, |c, p| ((c >> 16) + p as usize) % 7 == 0)
+        });
+        assert_eq!(on.end, off.end, "round {round}");
+        assert_eq!(on.ranges, off.ranges, "round {round}");
+        assert_eq!(on.runs.len(), off.runs.len(), "round {round}");
+        for (a, b) in on.runs.iter().zip(off.runs.iter()) {
+            assert_eq!((a.copy, a.first, a.pieces, a.at, a.mode, a.kind), (b.copy, b.first, b.pieces, b.at, b.mode, b.kind));
+        }
+    }
+}
+
+#[test]
+fn address_hash_works_across_key_types() {
+    use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+    let bh = BuildHasherDefault::<super::AddressHash>::default();
+    let mut seen = std::collections::HashSet::new();
+    for i in 0u32..256 {
+        seen.insert(bh.hash_one(i));
+    }
+    assert_eq!(seen.len(), 256);
+
+    let mut desc_hashes = std::collections::HashSet::new();
+    for i in 0u32..128 {
+        let mut d = [0u32; 14];
+        d[4] = 512 + i;
+        d[6] = 256;
+        d[8] = i % 16;
+        desc_hashes.insert(bh.hash_one(d));
+    }
+    assert_eq!(desc_hashes.len(), 128);
+
+    // Byte slices of every length 0..17 produce distinct hashes for distinct payloads.
+    let mut slice_hashes = std::collections::HashSet::new();
+    for len in 1..=17 {
+        let buf: Vec<u8> = (0..len).map(|j| (j as u8).wrapping_mul(37).wrapping_add(1)).collect();
+        let mut h = super::AddressHash::default();
+        h.write(&buf);
+        slice_hashes.insert(h.finish());
+    }
+    assert_eq!(slice_hashes.len(), 17);
+}
+
+/// CPU microbenchmark for `cpu-alloc` hot-path improvements, scaled to
+/// `bench-v21rc2-heavy-counts-1.log` per-frame counts. Run with
+/// `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn cpu_alloc_timing_bench() {
+    use std::collections::HashMap;
+    use std::hash::BuildHasherDefault;
+    use std::sync::{Arc, Weak};
+    use std::time::Instant;
+    use super::{AddressHash, ByCopy, Touch, compare_plan::{PlanRange, plan}, front_spans, front_spans_into};
+
+    fn median_us(rounds: usize, mut f: impl FnMut()) -> f64 {
+        f(); // warm up
+        let mut times = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let t = Instant::now();
+            f();
+            times.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        times.sort_by(f64::total_cmp);
+        times[rounds / 2]
+    }
+
+    // 1. CARDED send_copied: 4,516 entries x 14 title copies/frame.
+    let owned: Vec<Arc<(usize, usize)>> = (0..4516)
+        .map(|i| Arc::new((0x1_0000_0000usize + i * 0x10_0000, 0x1_0000_0000usize + i * 0x10_0000 + 0x4_0000)))
+        .collect();
+    let weaks_old: Vec<Weak<(usize, usize)>> = owned.iter().map(Arc::downgrade).collect();
+    let weaks_new: Vec<(usize, usize, Weak<(usize, usize)>)> =
+        owned.iter().map(|a| (a.0, a.1, Arc::downgrade(a))).collect();
+    let copies: Vec<(usize, usize)> = (0..14).map(|i| (0x1_0000_0000usize + i * 0x100_0000, 0x1000)).collect();
+
+    let carded_old_us = median_us(15, || {
+        let mut hits = 0usize;
+        for &(dst, len) in &copies {
+            let all: Vec<Arc<(usize, usize)>> = weaks_old.iter().filter_map(Weak::upgrade).collect();
+            for s in all {
+                if dst.max(s.0) < (dst + len).min(s.1) {
+                    hits += 1;
+                }
+            }
+        }
+        std::hint::black_box(hits);
+    });
+    let carded_new_us = median_us(15, || {
+        let mut hits = 0usize;
+        for &(dst, len) in &copies {
+            let dst_end = dst + len;
+            let mut matched = Vec::new();
+            for &(start, end, ref w) in &weaks_new {
+                if dst < end && dst_end > start
+                    && let Some(s) = w.upgrade()
+                {
+                    matched.push(s);
+                }
+            }
+            hits += matched.len();
+        }
+        std::hint::black_box(hits);
+    });
+
+    // 2. front_spans fresh vs front_spans_into reused: 16 submissions/frame x 1,200 touches.
+    let touches_template: Vec<(u8, usize, usize, usize)> = (0..1200)
+        .map(|i| {
+            let copy = 0x4000_0000 + ((i % 96) << 12);
+            if i % 15 == 0 {
+                (1, copy, 0, 0)
+            } else {
+                (0, copy, (i * 64) & 0xfff, ((i * 64) & 0xfff) + 256)
+            }
+        })
+        .collect();
+    let make_iter = || {
+        touches_template.iter().map(|&(k, c, a, b)| {
+            if k == 1 { Touch::Write(c) } else { Touch::Refresh(c, a, b) }
+        })
+    };
+    let front_old_us = median_us(15, || {
+        let mut n = 0usize;
+        for _ in 0..16 {
+            n += front_spans(make_iter()).len();
+        }
+        std::hint::black_box(n);
+    });
+    let mut scratch_at: ByCopy<usize> = ByCopy::default();
+    let mut scratch_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut scratch_given: Vec<u32> = Vec::new();
+    let front_new_us = median_us(15, || {
+        let mut n = 0usize;
+        for _ in 0..16 {
+            front_spans_into(make_iter(), &mut scratch_at, &mut scratch_spans, &mut scratch_given);
+            n += scratch_spans.len();
+        }
+        std::hint::black_box(n);
+    });
+
+    // 3. SipHash vs AddressHash on 25,000 hot lookups/inserts per frame (Flights + Spans::sizes + Deferred::textures).
+    let keys_pair: Vec<(usize, usize)> = (0..10_000).map(|i| (0x7f00_0000 + ((i % 256) << 12), 4096)).collect();
+    let keys_desc: Vec<[u32; 14]> = (0..15_000)
+        .map(|i| {
+            let mut d = [0u32; 14];
+            d[4] = (i % 512) as u32;
+            d[6] = 256;
+            d[8] = (i % 16) as u32;
+            d
+        })
+        .collect();
+    let sip_us = median_us(15, || {
+        let mut m1: HashMap<(usize, usize), u64> = HashMap::new();
+        let mut m2: HashMap<[u32; 14], u64> = HashMap::new();
+        for &k in &keys_pair {
+            *m1.entry(k).or_insert(0) += 1;
+        }
+        for &k in &keys_desc {
+            *m2.entry(k).or_insert(0) += 1;
+        }
+        std::hint::black_box((m1.len(), m2.len()));
+    });
+    let fx_us = median_us(15, || {
+        let mut m1: HashMap<(usize, usize), u64, BuildHasherDefault<AddressHash>> = HashMap::default();
+        let mut m2: HashMap<[u32; 14], u64, BuildHasherDefault<AddressHash>> = HashMap::default();
+        for &k in &keys_pair {
+            *m1.entry(k).or_insert(0) += 1;
+        }
+        for &k in &keys_desc {
+            *m2.entry(k).or_insert(0) += 1;
+        }
+        std::hint::black_box((m1.len(), m2.len()));
+    });
+
+    // 4. compare_plan::plan off vs on: 16 submissions/frame x 120 ranges.
+    let plan_ranges: Vec<PlanRange> = (0..120)
+        .map(|i| PlanRange {
+            copy: 0x3000_0000 + ((i % 24) << 16),
+            first: ((i / 24) * 5) as u32,
+            pieces: 4,
+            picked: false,
+            marked: i % 2 == 0,
+            twin: true,
+        })
+        .collect();
+    let plan_old_us = median_us(15, || {
+        super::with_fast_alloc(false, || {
+            let mut n = 0usize;
+            for _ in 0..16 {
+                n += plan(&plan_ranges, 0, 4096, true, |_| true, |_, _| false).runs.len();
+            }
+            std::hint::black_box(n);
+        });
+    });
+    let plan_new_us = median_us(15, || {
+        super::with_fast_alloc(true, || {
+            let mut n = 0usize;
+            for _ in 0..16 {
+                n += plan(&plan_ranges, 0, 4096, true, |_| true, |_, _| false).runs.len();
+            }
+            std::hint::black_box(n);
+        });
+    });
+
+    println!("cpu_alloc_timing_bench (per-frame scaled):");
+    println!("  CARDED send_copied (4516 x 14): old={carded_old_us:.1} us | new={carded_new_us:.1} us | save={:.1} us ({:.2}x)", carded_old_us - carded_new_us, carded_old_us / carded_new_us.max(0.1));
+    println!("  front_spans (16 x 1200):        old={front_old_us:.1} us | new={front_new_us:.1} us | save={:.1} us ({:.2}x)", front_old_us - front_new_us, front_old_us / front_new_us.max(0.1));
+    println!("  SipHash vs AddressHash (25k):   old={sip_us:.1} us | new={fx_us:.1} us | save={:.1} us ({:.2}x)", sip_us - fx_us, sip_us / fx_us.max(0.1));
+    println!("  compare_plan::plan (16 x 120):  old={plan_old_us:.1} us | new={plan_new_us:.1} us | save={:.1} us ({:.2}x)", plan_old_us - plan_new_us, plan_old_us / plan_new_us.max(0.1));
+}

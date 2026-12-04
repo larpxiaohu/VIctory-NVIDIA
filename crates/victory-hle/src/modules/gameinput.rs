@@ -32,6 +32,10 @@ mod playstation;
 /// process ends (XInput pads stop by themselves when it does).
 pub(crate) fn stop_rumble() {
     #[cfg(windows)]
+    if victory_gpu::mapper::enabled() {
+        mapper_input::disconnected();
+    }
+    #[cfg(windows)]
     if playstation::stop_rumble() {
         // Their readers send it with their next report.
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -75,6 +79,9 @@ pub(super) mod mnk;
 #[cfg(windows)]
 #[path = "fox_input.rs"]
 pub(super) mod fox_input;
+#[cfg(windows)]
+#[path = "mapper_input.rs"]
+pub(super) mod mapper_input;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -216,6 +223,19 @@ trait Source: Send {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    #[cfg(windows)]
+    if victory_gpu::mapper::enabled() {
+        if host::has_script() {
+            let physical: Vec<_> = keys.iter().copied().filter(|key| {
+                unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(key.virtual_key)) < 0 }
+            }).collect();
+            let pad = mapper_input::sample(&physical);
+            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) { return pad; }
+            let script = host::scripted();
+            return merged(pad, fixed_pad(|vk| u8::from(script.contains(&vk)) as f32));
+        }
+        return mapper_input::sample(keys);
+    }
     #[cfg(windows)]
     if victory_gpu::foxhound::enabled() {
         // The scripted pad drives menus and camera turns independently of
@@ -678,6 +698,10 @@ impl State {
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
+        #[cfg(windows)]
+        if any_pad && victory_gpu::mapper::enabled() {
+            mapper_input::disconnected();
+        }
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }

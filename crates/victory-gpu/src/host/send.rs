@@ -339,11 +339,11 @@ impl Place {
 }
 
 /// A layout ([`Place`]): each copy's pieces; the pieces of work that store
-/// pairs (which copy, its ranges, where their pairs go); bytes laid out,
-/// bytes of runs, words of pairs.
+/// pairs (which copy, its ranges, where their pairs go, whether all ranges
+/// in the slice are short); bytes laid out, bytes of runs, words of pairs.
 struct Laid<'a> {
     copies: Vec<Copy>,
-    work: Vec<(usize, &'a [(usize, usize)], u64)>,
+    work: Vec<(usize, &'a [(usize, usize)], u64, bool)>,
     at: u64,
     run_bytes: u64,
     pair_words: u64,
@@ -376,7 +376,7 @@ fn lay<'a>(dirty: impl Iterator<Item = &'a [(usize, usize)]>, chunk: u64) -> Lai
                 continue;
             }
             let at = place.put(u64::from(words) * 8);
-            work.push((which, part, at));
+            work.push((which, part, at, false));
             pair_words += u64::from(words);
             // (Joined only inside one chunk: a piece that filled one ends on
             // its edge, and the next starts the next chunk.)
@@ -397,39 +397,333 @@ fn lay<'a>(dirty: impl Iterator<Item = &'a [(usize, usize)]>, chunk: u64) -> Lai
     }
 }
 
+/// Single-pass [`lay`] under `VICTORY_FAST_COPIES=1`: scans `ranges` once
+/// instead of twice, producing bit-identical offsets and work slices while
+/// noting chunks that contain only short ranges so scatter packing skips the
+/// per-range `short` check.
+fn lay_fast<'a>(dirty: impl Iterator<Item = &'a [(usize, usize)]>, chunk: u64) -> Laid<'a> {
+    let mut place = Place { chunk, at: 0 };
+    let (mut copies, mut work) = (Vec::new(), Vec::new());
+    let (mut run_bytes, mut pair_words) = (0u64, 0u64);
+    let mut long_buf: Vec<(usize, usize)> = Vec::new();
+    let mut part_buf: Vec<(&'a [(usize, usize)], u32, bool)> = Vec::new();
+    for (which, ranges) in dirty.enumerate() {
+        long_buf.clear();
+        part_buf.clear();
+        for part in ranges.chunks(RUNS_AT_A_TIME) {
+            let mut words = 0usize;
+            let mut all_short = true;
+            for &(a, b) in part {
+                let len = b - a;
+                if short(a, len) {
+                    words += len >> 2;
+                } else {
+                    all_short = false;
+                    long_buf.push((a, b));
+                }
+            }
+            if words != 0 {
+                part_buf.push((part, words as u32, all_short));
+            }
+        }
+        let mut runs = Vec::with_capacity(long_buf.len());
+        for &(mut a, b) in &long_buf {
+            run_bytes += (b - a) as u64;
+            while a < b {
+                let n = ((b - a) as u64).min(place.room()) as usize;
+                runs.push((a, place.at, n));
+                place.at += n as u64;
+                place.align();
+                a += n;
+            }
+        }
+        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(part_buf.len().min(4));
+        for &(part, words, all_short) in &part_buf {
+            let at = place.put(u64::from(words) * 8);
+            work.push((which, part, at, all_short));
+            pair_words += u64::from(words);
+            match pairs.last_mut() {
+                Some((was, n)) if *was + u64::from(*n) * 8 == at && at % chunk != 0 => *n += words,
+                _ => pairs.push((at, words)),
+            }
+        }
+        place.align();
+        copies.push(Copy { runs, pairs });
+    }
+    Laid {
+        copies,
+        work,
+        at: place.at,
+        run_bytes,
+        pair_words,
+    }
+}
+
+/// Parallel [`lay_fast`] under `VICTORY_COPIES_MT=1`: classifies chunks of
+/// [`RUNS_AT_A_TIME_MT`] ranges across `crate::land::each_under` when there are
+/// enough ranges (`>= 8_192`), then assigns [`Place`] offsets in exact
+/// `(which, chunk)` order.
+fn lay_mt<'a>(dirty: &[&'a [(usize, usize)]], chunk: u64) -> Laid<'a> {
+    lay_mt_on(dirty, chunk, crate::land::under_threads_count(), crate::land::each_under)
+}
+
+fn lay_mt_on<'a>(
+    dirty: &[&'a [(usize, usize)]],
+    chunk: u64,
+    workers: usize,
+    each: impl Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Laid<'a> {
+    let total_ranges: usize = dirty.iter().map(|r| r.len()).sum();
+    let mut flat: Vec<(usize, &'a [(usize, usize)])> = Vec::with_capacity(total_ranges / RUNS_AT_A_TIME_MT + dirty.len());
+    for (which, &ranges) in dirty.iter().enumerate() {
+        for part in ranges.chunks(RUNS_AT_A_TIME_MT) {
+            flat.push((which, part));
+        }
+    }
+    type ChunkClass = (Vec<(usize, usize)>, u32, bool);
+    let classify = |part: &[(usize, usize)]| -> ChunkClass {
+        let mut longs = Vec::new();
+        let mut words = 0usize;
+        let mut all_short = true;
+        for &(a, b) in part {
+            let len = b - a;
+            if short(a, len) {
+                words += len >> 2;
+            } else {
+                all_short = false;
+                longs.push((a, b));
+            }
+        }
+        (longs, words as u32, all_short)
+    };
+    let classified: Vec<ChunkClass> = if workers < 2 || total_ranges < 8_192 || flat.len() < 2 {
+        flat.iter().map(|&(_, part)| classify(part)).collect()
+    } else {
+        let n_tasks = (workers * 2).min(flat.len());
+        let task_len = flat.len().div_ceil(n_tasks);
+        let n_tasks = flat.len().div_ceil(task_len);
+        let slots: Vec<Mutex<Vec<ChunkClass>>> = (0..n_tasks).map(|_| Mutex::new(Vec::new())).collect();
+        each(n_tasks, &|t| {
+            let lo = t * task_len;
+            let hi = (lo + task_len).min(flat.len());
+            let mut local = Vec::with_capacity(hi - lo);
+            for &(_, part) in &flat[lo..hi] {
+                local.push(classify(part));
+            }
+            *slots[t].lock().unwrap_or_else(|e| e.into_inner()) = local;
+        });
+        let mut out = Vec::with_capacity(flat.len());
+        for slot in slots {
+            out.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        out
+    };
+    let mut place = Place { chunk, at: 0 };
+    let mut copies: Vec<Copy> = Vec::with_capacity(dirty.len());
+    let mut work: Vec<(usize, &'a [(usize, usize)], u64, bool)> = Vec::with_capacity(flat.len());
+    let (mut run_bytes, mut pair_words) = (0u64, 0u64);
+    let mut flat_idx = 0usize;
+    for which in 0..dirty.len() {
+        let start_idx = flat_idx;
+        while flat_idx < flat.len() && flat[flat_idx].0 == which {
+            flat_idx += 1;
+        }
+        let mut runs = Vec::new();
+        for (longs, _, _) in &classified[start_idx..flat_idx] {
+            for &(mut a, b) in longs {
+                run_bytes += (b - a) as u64;
+                while a < b {
+                    let n = ((b - a) as u64).min(place.room()) as usize;
+                    runs.push((a, place.at, n));
+                    place.at += n as u64;
+                    place.align();
+                    a += n;
+                }
+            }
+        }
+        let mut pairs: Vec<(u64, u32)> = Vec::new();
+        for idx in start_idx..flat_idx {
+            let (_, words, all_short) = &classified[idx];
+            let words = *words;
+            if words == 0 {
+                continue;
+            }
+            let at = place.put(u64::from(words) * 8);
+            work.push((which, flat[idx].1, at, *all_short));
+            pair_words += u64::from(words);
+            match pairs.last_mut() {
+                Some((was, n)) if *was + u64::from(*n) * 8 == at && at % chunk != 0 => *n += words,
+                _ => pairs.push((at, words)),
+            }
+        }
+        place.align();
+        copies.push(Copy { runs, pairs });
+    }
+    Laid {
+        copies,
+        work,
+        at: place.at,
+        run_bytes,
+        pair_words,
+    }
+}
+
+/// Direct 8-byte write-combined scatter under `VICTORY_COPIES_MT=1`: skips the
+/// per-range `short` predicate when `all_short` is set and unrolls 4 words
+/// (32 bytes of sequential WC stores) per iteration, letting hardware WC
+/// buffers combine stores without an intermediate stack copy or SFENCE.
+///
+/// # Safety
+/// `from` covers every offset in `ranges`; `to` has room for every emitted
+/// `[u32; 2]` pair.
+unsafe fn scatter_direct_fast(from: usize, ranges: &[(usize, usize)], all_short: bool, to: usize) {
+    let mut dst = to as *mut u64;
+    for &(a, b) in ranges {
+        let len = b - a;
+        if !all_short && !short(a, len) {
+            continue;
+        }
+        let mut offset = a;
+        while offset + 16 <= b {
+            // SAFETY: `[offset, offset + 16)` lies inside the CPU-side mapping,
+            // and `dst` has room for 4 `[offset, word]` pairs.
+            unsafe {
+                let p = (from + offset) as *const u32;
+                let w0 = p.read_unaligned();
+                let w1 = p.add(1).read_unaligned();
+                let w2 = p.add(2).read_unaligned();
+                let w3 = p.add(3).read_unaligned();
+                dst.write(u64::from(offset as u32) | (u64::from(w0) << 32));
+                dst.add(1).write(u64::from((offset + 4) as u32) | (u64::from(w1) << 32));
+                dst.add(2).write(u64::from((offset + 8) as u32) | (u64::from(w2) << 32));
+                dst.add(3).write(u64::from((offset + 12) as u32) | (u64::from(w3) << 32));
+                dst = dst.add(4);
+            }
+            offset += 16;
+        }
+        while offset < b {
+            // SAFETY: `[offset, offset + 4)` lies inside the CPU-side mapping.
+            unsafe {
+                let word = ((from + offset) as *const u32).read_unaligned();
+                dst.write(u64::from(offset as u32) | (u64::from(word) << 32));
+                dst = dst.add(1);
+            }
+            offset += 4;
+        }
+    }
+}
+
+/// Packs `[offset, word]` pairs for a scatter chunk into a 512-byte
+/// cache-line-aligned stack buffer and flushes sequentially to write-combined
+/// upload memory (using streaming stores when `stream` is true).
+///
+/// # Safety
+/// `from` covers every offset in `ranges`; `to` has room for every emitted
+/// `[u32; 2]` pair.
+unsafe fn scatter_buffered(from: usize, ranges: &[(usize, usize)], all_short: bool, to: usize, stream: bool) {
+    #[repr(C, align(32))]
+    struct Stage([u64; 64]);
+    let mut stage = Stage([0u64; 64]);
+    let mut count = 0usize;
+    let mut dst = to as *mut u8;
+    let flush = |dst: &mut *mut u8, buf: &[u64], n: usize| {
+        if n == 0 {
+            return;
+        }
+        let bytes = n * 8;
+        // SAFETY: `dst` has room for all pairs and does not overlap `buf`.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            if stream && bytes >= 256 {
+                crate::safecopy::copy_to_wc_stream(*dst, buf.as_ptr().cast(), bytes);
+            } else {
+                std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), *dst, bytes);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), *dst, bytes);
+            *dst = (*dst).add(bytes);
+        }
+    };
+    for &(a, b) in ranges {
+        let len = b - a;
+        if !all_short && !short(a, len) {
+            continue;
+        }
+        let mut offset = a;
+        while offset + 16 <= b {
+            if count + 4 > 64 {
+                flush(&mut dst, &stage.0, count);
+                count = 0;
+            }
+            // SAFETY: `[offset, offset + 16)` lies inside the CPU-side mapping.
+            unsafe {
+                let p = (from + offset) as *const u32;
+                let w0 = p.read_unaligned();
+                let w1 = p.add(1).read_unaligned();
+                let w2 = p.add(2).read_unaligned();
+                let w3 = p.add(3).read_unaligned();
+                *stage.0.get_unchecked_mut(count) = u64::from(offset as u32) | (u64::from(w0) << 32);
+                *stage.0.get_unchecked_mut(count + 1) = u64::from((offset + 4) as u32) | (u64::from(w1) << 32);
+                *stage.0.get_unchecked_mut(count + 2) = u64::from((offset + 8) as u32) | (u64::from(w2) << 32);
+                *stage.0.get_unchecked_mut(count + 3) = u64::from((offset + 12) as u32) | (u64::from(w3) << 32);
+            }
+            count += 4;
+            offset += 16;
+        }
+        while offset < b {
+            if count == 64 {
+                flush(&mut dst, &stage.0, count);
+                count = 0;
+            }
+            // SAFETY: `[offset, offset + 4)` lies inside the CPU-side mapping.
+            unsafe {
+                let word = ((from + offset) as *const u32).read_unaligned();
+                *stage.0.get_unchecked_mut(count) = u64::from(offset as u32) | (u64::from(word) << 32);
+            }
+            count += 1;
+            offset += 4;
+        }
+    }
+    flush(&mut dst, &stage.0, count);
+}
+
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
+/// Finer scatter work chunks under `VICTORY_COPIES_MT=1` for better load balance across 8+ workers.
+const RUNS_AT_A_TIME_MT: usize = 1024;
 
 /// Target byte size per parallel copy task into upload memory.
 const COPY_TASK_BYTES: usize = 128 << 10;
+const COPY_TASK_BYTES_MT: usize = 64 << 10;
 /// Minimum total long-run copy bytes to parallelize when there is no scatter work.
 const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
+const PARALLEL_COPY_MIN_BYTES_MT: u64 = 64 << 10;
 
-/// Slices large copy runs into [`COPY_TASK_BYTES`] pieces and packs smaller runs
-/// into contiguous task ranges `(piece_start, piece_end)` of ~[`COPY_TASK_BYTES`]
+/// Slices large copy runs into `task_bytes` pieces and packs smaller runs
+/// into contiguous task ranges `(piece_start, piece_end)` of ~`task_bytes`
 /// so parallel workers fill upload memory concurrently without fine-grained
 /// claiming overhead.
-fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
+fn pack_copy_tasks_with(moves: &[(usize, usize, usize)], task_bytes_cap: usize) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
     let mut pieces = Vec::with_capacity(moves.len());
     let mut tasks = Vec::new();
     let mut task_start = 0usize;
     let mut task_bytes = 0usize;
     for &(mut from, mut to, mut len) in moves {
-        while len > COPY_TASK_BYTES {
+        while len > task_bytes_cap {
             if task_bytes > 0 {
                 tasks.push((task_start, pieces.len()));
                 task_start = pieces.len();
                 task_bytes = 0;
             }
-            pieces.push((from, to, COPY_TASK_BYTES));
+            pieces.push((from, to, task_bytes_cap));
             tasks.push((task_start, pieces.len()));
             task_start = pieces.len();
-            from += COPY_TASK_BYTES;
-            to += COPY_TASK_BYTES;
-            len -= COPY_TASK_BYTES;
+            from += task_bytes_cap;
+            to += task_bytes_cap;
+            len -= task_bytes_cap;
         }
         if len > 0 {
-            if task_bytes > 0 && task_bytes + len > COPY_TASK_BYTES {
+            if task_bytes > 0 && task_bytes + len > task_bytes_cap {
                 tasks.push((task_start, pieces.len()));
                 task_start = pieces.len();
                 task_bytes = 0;
@@ -444,10 +738,17 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
+#[cfg(test)]
+fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
+    pack_copy_tasks_with(moves, COPY_TASK_BYTES)
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
+    let fast = crate::safecopy::fast_copies();
+    let mt = crate::safecopy::copies_mt();
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let chunk = chunk_now();
     let Laid {
@@ -456,7 +757,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         at,
         run_bytes: total_run_bytes,
         pair_words: total_pair_words,
-    } = lay(dirty.iter().map(|(_, ranges)| ranges.as_slice()), chunk);
+    } = if mt {
+        let slices: Vec<&[(usize, usize)]> = dirty.iter().map(|(_, ranges)| ranges.as_slice()).collect();
+        lay_mt(&slices, chunk)
+    } else if fast {
+        lay_fast(dirty.iter().map(|(_, ranges)| ranges.as_slice()), chunk)
+    } else {
+        lay(dirty.iter().map(|(_, ranges)| ranges.as_slice()), chunk)
+    };
     if at == 0 {
         return None;
     }
@@ -467,15 +775,32 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     };
     // Where laid-out byte `at` is mapped.
     let data = |at: u64| memory[(at / chunk) as usize].data + (at % chunk) as usize;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    let total_runs: usize = copies.iter().map(|c| c.runs.len()).sum();
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_runs);
     for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, data(to), n)));
     }
-    let work: Vec<(usize, &[(usize, usize)], usize)> =
-        work.into_iter().map(|(which, ranges, to)| (dirty[which].0.card_data() as usize, ranges, data(to))).collect();
+    let work: Vec<(usize, &[(usize, usize)], usize, bool)> = work
+        .into_iter()
+        .map(|(which, ranges, to, all_short)| (dirty[which].0.card_data() as usize, ranges, data(to), all_short))
+        .collect();
+    let use_stream = (fast || mt) && !writeback() && crate::safecopy::avx2_bmi1();
     let run_scatter = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, ranges, to, all_short) = work[i];
+        if fast {
+            // SAFETY: inside the CPU-side mapping and `memory.data`.
+            unsafe { scatter_buffered(from, ranges, all_short, to, use_stream) };
+            if use_stream {
+                crate::safecopy::stream_fence();
+            }
+            return;
+        }
+        if mt {
+            // SAFETY: inside the CPU-side mapping and `memory.data`.
+            unsafe { scatter_direct_fast(from, ranges, all_short, to) };
+            return;
+        }
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
@@ -491,9 +816,23 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
-    let parallelize_copies = !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
+    let copy_run = |from: usize, to: usize, len: usize| {
+        // SAFETY: disjoint non-overlapping destination slices in `memory.data`
+        // and read-only CPU-side source mappings.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            if use_stream {
+                crate::safecopy::copy_to_wc_stream(to as *mut u8, from as *const u8, len);
+                return;
+            }
+            std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len);
+        }
+    };
+    let min_parallel_bytes = if mt { PARALLEL_COPY_MIN_BYTES_MT } else { PARALLEL_COPY_MIN_BYTES };
+    let copy_task_bytes = if mt { COPY_TASK_BYTES_MT } else { COPY_TASK_BYTES };
+    let parallelize_copies = !moves.is_empty() && (!work.is_empty() || total_run_bytes >= min_parallel_bytes);
     if parallelize_copies {
-        let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
+        let (copy_pieces, copy_tasks) = pack_copy_tasks_with(&moves, copy_task_bytes);
         let n_scatter = work.len();
         let total_tasks = n_scatter + copy_tasks.len();
         let one = |i: usize| {
@@ -502,9 +841,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             } else {
                 let (lo, hi) = copy_tasks[i - n_scatter];
                 for &(from, to, len) in &copy_pieces[lo..hi] {
-                    // SAFETY: disjoint non-overlapping destination slices in
-                    // `memory.data` and read-only CPU-side source mappings.
-                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+                    copy_run(from, to, len);
+                }
+                if use_stream {
+                    crate::safecopy::stream_fence();
                 }
             }
         };
@@ -522,8 +862,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
         for &(from, to, len) in &moves {
-            // SAFETY: inside the CPU-side mapping and `memory.data`.
-            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+            copy_run(from, to, len);
+        }
+        if use_stream && !moves.is_empty() {
+            crate::safecopy::stream_fence();
         }
     }
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
@@ -534,6 +876,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
 }
 
 impl Own {
+    /// Total bytes sent for dirty entry `which` (long runs + scatter words),
+    /// matching `ranges.iter().map(|&(a, b)| (b - a) as u64).sum()` without
+    /// rescanning ~108k ranges on the sender thread.
+    pub(super) fn copy_bytes(&self, which: usize) -> Option<u64> {
+        let copy = self.copies.get(which)?;
+        let runs: u64 = copy.runs.iter().map(|r| r.2 as u64).sum();
+        let pairs: u64 = copy.pairs.iter().map(|p| u64::from(p.1) * 4).sum();
+        Some(runs + pairs)
+    }
+
     /// Used extent, including the packed scatter pairs, for the copy queue;
     /// `None` when the sends are in more than one chunk.
     pub(super) fn source(&self) -> Option<(&ID3D12Resource, u64)> {
@@ -551,7 +903,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
@@ -756,7 +1108,7 @@ mod tests {
                 }
             }
             // The pieces of work write inside the copy's pairs.
-            for &(which, part, at) in &laid.work {
+            for &(which, part, at, _) in &laid.work {
                 let n = part.iter().filter(|r| short(r.0, r.1 - r.0)).map(|r| (r.1 - r.0) as u64 / 4).sum::<u64>() * 8;
                 assert!(laid.copies[which].pairs.iter().any(|&(p, w)| p <= at && at + n <= p + u64::from(w) * 8));
             }
@@ -827,5 +1179,191 @@ mod tests {
         assert_eq!(trim_to(&mut kept, 0, |s| *s).len(), 2);
         assert!(kept.is_empty());
         assert!(trim_to(&mut kept, 0, |s| *s).is_empty());
+    }
+
+    #[test]
+    fn fast_copies_lay_and_scatter_match_default() {
+        use super::{lay, lay_fast, scatter_buffered, short};
+        let mut seed = 0xCAFE_BABEu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let src: Vec<u8> = (0..131_072).map(|i| (i * 29 + 3) as u8).collect();
+        for chunk in [u64::MAX, 262_144, 524_288] {
+            let mut dirty_vecs: Vec<Vec<(usize, usize)>> = Vec::new();
+            for _ in 0..4 {
+                let mut v = Vec::new();
+                let mut at = 0usize;
+                for _ in 0..5000 {
+                    let kind = next() % 20;
+                    let (a, len) = if kind == 0 {
+                        // Long range
+                        (at, 260 + (next() % 512))
+                    } else if kind == 1 {
+                        // Unaligned short range (must NOT go as words!)
+                        (at + 1, 8)
+                    } else {
+                        // Aligned short range (1..=64 words)
+                        (at & !3, ((next() % 16) + 1) * 4)
+                    };
+                    if a + len >= src.len() {
+                        break;
+                    }
+                    v.push((a, a + len));
+                    at = a + len + 4;
+                }
+                dirty_vecs.push(v);
+            }
+            let laid_off = lay(dirty_vecs.iter().map(Vec::as_slice), chunk);
+            let laid_on = lay_fast(dirty_vecs.iter().map(Vec::as_slice), chunk);
+            assert_eq!(laid_on.at, laid_off.at);
+            assert_eq!(laid_on.run_bytes, laid_off.run_bytes);
+            assert_eq!(laid_on.pair_words, laid_off.pair_words);
+            assert_eq!(laid_on.copies.len(), laid_off.copies.len());
+            for (c_on, c_off) in laid_on.copies.iter().zip(&laid_off.copies) {
+                assert_eq!(c_on.runs, c_off.runs);
+                assert_eq!(c_on.pairs, c_off.pairs);
+            }
+            assert_eq!(laid_on.work.len(), laid_off.work.len());
+            // Verify scatter_buffered writes bit-identical [u32; 2] pairs as the default path.
+            for (w_on, w_off) in laid_on.work.iter().zip(&laid_off.work) {
+                assert_eq!((w_on.0, w_on.1, w_on.2), (w_off.0, w_off.1, w_off.2));
+                let words: usize = w_off.1.iter().filter(|&&(a, b)| short(a, b - a)).map(|&(a, b)| (b - a) / 4).sum();
+                let mut out_off = vec![0u8; words * 8];
+                let mut out_on_std = vec![0u8; words * 8];
+                let mut out_on_nt = vec![0u8; words * 8];
+                let mut to = out_off.as_mut_ptr() as *mut [u32; 2];
+                for &(a, b) in w_off.1.iter().filter(|&&(a, b)| short(a, b - a)) {
+                    for offset in (a..b).step_by(4) {
+                        // SAFETY: inside `src` and `out_off`.
+                        unsafe {
+                            let word = src.as_ptr().add(offset).cast::<u32>().read_unaligned();
+                            to.write([offset as u32, word]);
+                            to = to.add(1);
+                        }
+                    }
+                }
+                // SAFETY: inside `src` and output buffers.
+                unsafe {
+                    scatter_buffered(src.as_ptr() as usize, w_on.1, w_on.3, out_on_std.as_mut_ptr() as usize, false);
+                    scatter_buffered(src.as_ptr() as usize, w_on.1, w_on.3, out_on_nt.as_mut_ptr() as usize, true);
+                    crate::safecopy::stream_fence();
+                }
+                assert_eq!(out_on_std, out_off);
+                assert_eq!(out_on_nt, out_off);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn cpu_copies_lay_bench() {
+        use super::{lay, lay_fast};
+        let mut ranges = Vec::with_capacity(108_475);
+        let mut at = 0usize;
+        for i in 0..108_475usize {
+            let len = if i % 109 == 0 { 22_000 } else { ((i % 8) + 1) * 4 };
+            ranges.push((at, at + len));
+            at += len + 16;
+        }
+        let mut best_off = f64::MAX;
+        let mut best_on = f64::MAX;
+        for _ in 0..15 {
+            let t0 = std::time::Instant::now();
+            let a = lay(std::iter::once(ranges.as_slice()), u64::MAX);
+            best_off = best_off.min(t0.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(&a.at);
+            let t0 = std::time::Instant::now();
+            let b = lay_fast(std::iter::once(ranges.as_slice()), u64::MAX);
+            best_on = best_on.min(t0.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(a.at, b.at);
+        }
+        println!("[send::lay 108,475 ranges] OFF {best_off:.3} ms -> ON {best_on:.3} ms ({:.2}x)", best_off / best_on);
+    }
+
+    #[test]
+    fn copies_mt_lay_and_scatter_match_serial() {
+        use super::{COPY_TASK_BYTES_MT, lay, lay_mt_on, pack_copy_tasks_with, scatter_direct_fast, short};
+        let _mt = crate::safecopy::TestCopiesMt::on();
+        let mut src = vec![0u8; 4 << 20];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(11)) as u8;
+        }
+        let mut seed = 0x1357_9BDFu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let mut dirty_vecs: Vec<Vec<(usize, usize)>> = Vec::new();
+        for _ in 0..3 {
+            let mut v = Vec::new();
+            let mut at = 0usize;
+            for _ in 0..9000 {
+                let kind = next() % 20;
+                let (a, len) = if kind == 0 {
+                    (at, 260 + (next() % 512))
+                } else if kind == 1 {
+                    (at + 1, 8)
+                } else {
+                    (at & !3, ((next() % 16) + 1) * 4)
+                };
+                if a + len >= src.len() {
+                    break;
+                }
+                v.push((a, a + len));
+                at = a + len + 4;
+            }
+            dirty_vecs.push(v);
+        }
+        let slices: Vec<&[(usize, usize)]> = dirty_vecs.iter().map(Vec::as_slice).collect();
+        let laid_ref = lay(slices.iter().copied(), u64::MAX);
+        // Build reference scatter bytes per copy from serial lay
+        let mut ref_pairs = vec![0u8; laid_ref.at as usize];
+        for &(which, ranges, at, _) in &laid_ref.work {
+            let _ = which;
+            let mut to = unsafe { ref_pairs.as_mut_ptr().add(at as usize) } as *mut [u32; 2];
+            for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: valid slices.
+                    unsafe {
+                        let word = src.as_ptr().add(offset).cast::<u32>().read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            }
+        }
+        for w in [1usize, 2, 4, 8] {
+            let laid_mt = lay_mt_on(&slices, u64::MAX, w, |n, f| crate::land::test_pool_each(w, n, f));
+            assert_eq!(laid_mt.at, laid_ref.at, "at mismatch at w={w}");
+            assert_eq!(laid_mt.run_bytes, laid_ref.run_bytes, "run_bytes mismatch at w={w}");
+            assert_eq!(laid_mt.pair_words, laid_ref.pair_words, "pair_words mismatch at w={w}");
+            assert_eq!(laid_mt.copies.len(), laid_ref.copies.len());
+            for (c_mt, c_ref) in laid_mt.copies.iter().zip(&laid_ref.copies) {
+                assert_eq!(c_mt.runs, c_ref.runs, "runs mismatch at w={w}");
+                assert_eq!(c_mt.pairs, c_ref.pairs, "pairs mismatch at w={w}");
+            }
+            let mut got_pairs = vec![0u8; laid_mt.at as usize];
+            let base_dst = got_pairs.as_mut_ptr() as usize;
+            let base_src = src.as_ptr() as usize;
+            crate::land::test_pool_each(w, laid_mt.work.len(), &|i| {
+                let (_, ranges, at, all_short) = laid_mt.work[i];
+                // SAFETY: disjoint slices inside `got_pairs` and valid `src`.
+                unsafe { scatter_direct_fast(base_src, ranges, all_short, base_dst + at as usize) };
+            });
+            assert_eq!(got_pairs, ref_pairs, "scatter_direct_fast bytes mismatch at w={w}");
+        }
+        // Verify pack_copy_tasks_with(COPY_TASK_BYTES_MT) covers every byte of every move.
+        let moves = vec![(0usize, 1000usize, 150_000usize), (200_000, 300_000, 5_000), (400_000, 500_000, 128 << 10)];
+        let (pieces, tasks) = pack_copy_tasks_with(&moves, COPY_TASK_BYTES_MT);
+        assert!(tasks.len() >= 5);
+        let total_in: usize = moves.iter().map(|m| m.2).sum();
+        let total_out: usize = tasks.iter().flat_map(|&(lo, hi)| &pieces[lo..hi]).map(|p| p.2).sum();
+        assert_eq!(total_out, total_in);
     }
 }

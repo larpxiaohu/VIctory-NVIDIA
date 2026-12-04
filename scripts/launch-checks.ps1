@@ -127,9 +127,37 @@ function Test-CardWithoutDlss([string]$Name) {
 
 function Test-NeedsFsrFiles([string]$Name, [string]$FgType) {
     if ($FgType -eq 'fsr' -or (Test-CardWithoutDlss $Name)) { return $true }
-    if ($FgType -eq 'dlss' -or $Name -notmatch 'NVIDIA|GeForce|Quadro') { return $false }
+    if ($FgType -eq 'dlss' -or $FgType -eq 'vfg' -or $Name -notmatch 'NVIDIA|GeForce|Quadro') { return $false }
     # Match streamline::dlss_framegen_card, including workstation cards.
     return $Name -match 'Quadro' -or $Name -notmatch ' Ada|Blackwell|RTX PRO|RTX\s*(40|50)\d\d(?!\d)'
+}
+
+# RTX 20/30 (and Turing/Ampere RTX workstation) cards: cannot run DLSS Frame Generation;
+# NVIDIA VFG is the recommended `auto` choice when its official runtime files are present.
+function Test-VfgAutoCard([string]$Name) {
+    if (-not $Name) { return $false }
+    if (Test-CardWithoutDlss $Name) { return $false }
+    if ($Name -match 'Quadro\s+RTX') { return $true }
+    if ($Name -match ' Ada|Blackwell|RTX PRO|RTX\s*(40|50)\d\d(?!\d)') { return $false }
+    return ($Name -match 'RTX\s*(20|30)\d\d(?!\d)') -or ($Name -match 'TITAN\s+RTX|RTX\s+A\d')
+}
+
+function Test-VfgFiles([string]$Dir) {
+    if (-not $Dir) { return $false }
+    foreach ($file in 'cudart64_12.dll', 'NVCVImage.dll', 'nvngxruntime.dll', 'NVVideoEffects.dll', 'nvVFXVideoFrameGeneration.dll') {
+        if (-not (Test-Path -LiteralPath (Join-Path $Dir $file) -PathType Leaf)) { return $false }
+    }
+    return $true
+}
+
+function Get-VfgDir([string]$Repo) {
+    if ($env:VICTORY_VFG_RUNTIME) { return $env:VICTORY_VFG_RUNTIME }
+    $local = Join-Path $Repo 'nvidia-sdk\vfg'
+    if (Test-VfgFiles $local) { return $local }
+    $appHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+    $installed = Join-Path $appHome 'nvidia-sdk\vfg'
+    if (Test-VfgFiles $installed) { return $installed }
+    return $local
 }
 
 function Test-FsrFiles([string]$Dir) {

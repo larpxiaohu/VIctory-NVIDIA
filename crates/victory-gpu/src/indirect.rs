@@ -127,13 +127,38 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // The console supplies only X for mesh dispatches. Unfilled slots can have X above 65535.
+#if MESH_X11 == 2
+        // Loose (216bca964): the console supplies only X for mesh dispatches.
+        // Unfilled slots can have X above 65535.
         uint x = src_args.Load(src_at);
         if (x <= 65535u) {
             asked = x;
             cost = x * 128u;
             groups = uint3(x, 1u, 1u);
         }
+#else
+        // Mesh dispatches: the console's are one-dimensional.
+        uint3 g = src_args.Load3(src_at);
+        // A record over the most a dispatch runs is a slot the title has
+        // not filled (the title leaves all ones there): empty,
+        // and not counted below either. (65,535 groups of meshlets read
+        // through the garbage beside it read past every buffer.)
+        if (g.x > 65535u) {
+            g = uint3(0, 0, 0);
+        }
+#if MESH_X11 == 1
+        // Strict: promote only live, non-ahead 1-D records (0 < x <= 65535, y == 0, z == 0).
+        // Mixed records such as (x, 0, 1) / (x, 1, 0) and ahead/tail slots keep the old behaviour.
+        if (!ahead && g.x > 0u && g.y == 0u && g.z == 0u) {
+            g.y = 1u;
+            g.z = 1u;
+        }
+#endif
+        asked = g.x;
+        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        cost = g.x * g.y * g.z * 128u;
+        groups = g;
+#endif
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -309,10 +334,50 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// How indirect mesh dispatch records whose Y or Z group count is 0 are
+/// handled (`VICTORY_INDIRECT_MESH_X11`).
+///
+/// - `Strict` (default when unset, `1`, or `strict`): promotes only live,
+///   non-ahead 1-D records (`0 < x <= 65535 && y == 0 && z == 0`) to
+///   `(x, 1, 1)` (the console's 1-D sand/terrain form), keeping the pre-216bca964
+///   behaviour for mixed `(x, 0, z)` / `(x, y, 0)` records and `bound_ahead`
+///   window tail slots.
+/// - `Off` (`0` or `off`): pre-216bca964 behaviour (no promotion).
+/// - `Loose` (`loose`): upstream 216bca964's unconditional `(x, 1, 1)` for
+///   every record with `x <= 65535`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeshX11 {
+    Off = 0,
+    Strict = 1,
+    Loose = 2,
+}
+
+fn parse_mesh_x11(value: Option<&str>) -> MeshX11 {
+    match value.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => MeshX11::Off,
+        Some(v) if v.eq_ignore_ascii_case("loose") => MeshX11::Loose,
+        _ => MeshX11::Strict,
+    }
+}
+
+pub(crate) fn mesh_x11() -> MeshX11 {
+    static MODE: std::sync::OnceLock<MeshX11> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_mesh_x11(std::env::var("VICTORY_INDIRECT_MESH_X11").ok().as_deref()))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    make_from_mode(device, source, mesh_x11())
+}
+
+fn make_from_mode(device: &ID3D12Device, source: &str, mode: MeshX11) -> windows::core::Result<Clamp> {
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define MESH_X11 {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        mode as u32,
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -2437,17 +2502,20 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_ne!(clamped_words[21], 0xDEAD_BEEF);
     }
 
-    /// Filled mesh records with only X set must run, and unused slots must
-    /// remain empty without charging the budget.
+    /// Strict mesh promotion: live 1-D `(X, 0, 0)` records run as `(X, 1, 1)`
+    /// (sand fix), mixed `(X, y, 0)` / `(X, 0, z)` records keep the old
+    /// behaviour (cost 0), `bound_ahead` window slots are never promoted, and
+    /// unfilled slots (`X > 65535`) remain empty without charging the budget.
     #[test]
     fn warp_window_leaves_unfilled_slots_empty_and_uncharged() {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
+        let strict = make_from_mode(&warp.device, SOURCE, MeshX11::Strict).expect("strict clamp must compile on WARP");
         const KIND_MESH: u32 = 10;
         const STRIDE: u32 = 32;
         const RECORDS: u32 = 16;
-        let filled = [[1593u32, 0, 0], [0, 1, 1], [519, u32::MAX, 0]];
+        let filled = [[1593u32, 0, 0], [0, 1, 1], [519, u32::MAX, 0], [250, 1, 1]];
         let total = (STRIDE * RECORDS) as usize;
         let mut src = vec![0xffu8; total];
         for (i, [x, y, z]) in filled.into_iter().enumerate() {
@@ -2469,7 +2537,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 std::ptr::write_bytes(readback_ptr, 0, total);
             }
             assert!(record_clamp_as(
-                &warp.clamp,
+                &strict,
                 &warp.list,
                 (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
                 budget_gpu,
@@ -2497,19 +2565,522 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), total / 4).to_vec(),
                 )
             };
-            for (i, [groups, ..]) in filled.into_iter().enumerate() {
+            let expected: [[u32; 4]; 4] = [
+                if ahead { [1593, 0, 0, 0xAB00] } else { [1593, 1, 1, 0xAB00] },
+                [0, 1, 1, 0xAB01],
+                [519, 1, 0, 0xAB02],
+                [250, 1, 1, 0xAB03],
+            ];
+            for (i, want) in expected.into_iter().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
-                assert_eq!(rec, [groups, 1, 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
+                assert_eq!(rec, want, "filled record {i}, ahead {ahead}");
             }
-            let charged_filled = (1593 + 519) * 128;
+            let charged_filled = if ahead { 250 * 128 } else { (1593 + 250) * 128 };
             // As one window ahead of its draws and one by one alike.
             for i in filled.len()..RECORDS as usize {
                 assert_eq!(out[i * 8..i * 8 + 3], [0, 0, 0], "unfilled slot {i} must come out empty");
                 assert_eq!(out[i * 8 + 3], u32::MAX, "the words after the record are copied as they are");
             }
-            assert_eq!(spent, charged_filled, "unfilled slots charge nothing");
-            assert_eq!(largest, 1593, "and are not counted as asked for");
+            assert_eq!(spent, charged_filled, "ahead/mixed/unfilled slots charge nothing (ahead={ahead})");
+            assert_eq!(largest, 1593, "unfilled slots are not counted as asked for");
         }
+    }
+
+    #[test]
+    fn mesh_x11_env_modes() {
+        assert_eq!(parse_mesh_x11(None), MeshX11::Strict);
+        assert_eq!(parse_mesh_x11(Some("")), MeshX11::Strict);
+        assert_eq!(parse_mesh_x11(Some("1")), MeshX11::Strict);
+        assert_eq!(parse_mesh_x11(Some("strict")), MeshX11::Strict);
+        assert_eq!(parse_mesh_x11(Some("STRICT")), MeshX11::Strict);
+        assert_eq!(parse_mesh_x11(Some("0")), MeshX11::Off);
+        assert_eq!(parse_mesh_x11(Some("off")), MeshX11::Off);
+        assert_eq!(parse_mesh_x11(Some("OFF")), MeshX11::Off);
+        assert_eq!(parse_mesh_x11(Some("loose")), MeshX11::Loose);
+        assert_eq!(parse_mesh_x11(Some("LOOSE")), MeshX11::Loose);
+    }
+
+    /// Verifies `MeshX11::{Strict, Loose, Off}` across both single/count/ahead
+    /// (`SOURCE`) and batched (`batch::SOURCE`) clamps on WARP:
+    /// - 1-D `(1593, 0, 0)` records are promoted in Strict and Loose, not Off;
+    /// - mixed `(x, 0, z)` / `(x, y, 0)` records are unchanged (cost 0) in
+    ///   Strict and Off, promoted only in Loose;
+    /// - `ahead = true` tail slots are never promoted in Strict;
+    /// - records past a count buffer's count are never promoted or written.
+    #[test]
+    fn warp_mesh_x11_strict_loose_and_off() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 32;
+        let cases: [[u32; 3]; 10] = [
+            [1593, 0, 0],            // 0: genuine 1-D console mesh dispatch (sand)
+            [519, 0, 1],             // 1: mixed (y == 0, z != 0)
+            [519, 1, 0],             // 2: mixed (y != 0, z == 0)
+            [519, u32::MAX, 0],      // 3: mixed with garbage y
+            [519, 0, u32::MAX],      // 4: mixed with garbage z
+            [0, 0, 0],               // 5: zero x, zero y/z
+            [0, 1, 1],               // 6: zero x, live y/z
+            [250, 3, 2],             // 7: filled 3-D
+            [65_536, 0, 0],          // 8: out-of-range x
+            [u32::MAX, u32::MAX, u32::MAX], // 9: unfilled sentinel
+        ];
+        let total = cases.len() * STRIDE as usize;
+        let (src_buf, src_ptr, src_gpu) = warp.shared_buffer(total as u64);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (readback_buf, readback_ptr, _) = warp.shared_buffer(total as u64);
+        let (_table_buf, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let dst_buf = warp.default_uav(total as u64);
+        // SAFETY: mapped buffers.
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0, total);
+            for (i, [x, y, z]) in cases.into_iter().enumerate() {
+                let p = src_ptr.cast::<u32>().add(i * 8);
+                p.write_volatile(x);
+                p.add(1).write_volatile(y);
+                p.add(2).write_volatile(z);
+                p.add(3).write_volatile(0xEE00 + i as u32);
+            }
+        }
+        let expected_for = |mode: MeshX11, ahead: bool, [x, y, z]: [u32; 3]| -> ([u32; 3], u32) {
+            if x > 65_535 {
+                return ([0, 0, 0], 0);
+            }
+            match mode {
+                MeshX11::Loose => ([x, 1, 1], x * 128),
+                MeshX11::Off => {
+                    let g = [x, y.min(1), z.min(1)];
+                    (g, g[0] * g[1] * g[2] * 128)
+                }
+                MeshX11::Strict => {
+                    let (ry, rz) = if !ahead && x > 0 && y == 0 && z == 0 {
+                        (1, 1)
+                    } else {
+                        (y.min(1), z.min(1))
+                    };
+                    ([x, ry, rz], x * ry * rz * 128)
+                }
+            }
+        };
+
+        for mode in [MeshX11::Strict, MeshX11::Loose, MeshX11::Off] {
+            let single = make_from_mode(&warp.device, SOURCE, mode).expect("single clamp compiles");
+            let batched = make_from_mode(&warp.device, batch::SOURCE, mode).expect("batch clamp compiles");
+
+            // 1. Single/window clamp (`ahead = false` and `ahead = true`).
+            for ahead in [false, true] {
+                // SAFETY: mapped buffers; nothing runs.
+                unsafe {
+                    std::ptr::write_bytes(budget_ptr, 0, 256);
+                    std::ptr::write_bytes(readback_ptr, 0, total);
+                }
+                assert!(record_clamp_as(
+                    &single,
+                    &warp.list,
+                    (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+                    budget_gpu,
+                    (&src_buf, 0),
+                    None,
+                    (KIND_MESH, STRIDE, cases.len() as u32),
+                    ahead,
+                ));
+                // SAFETY: open list; copy clamped scratch back and return to COMMON.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(
+                        &dst_buf,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+                    warp.list.ResourceBarrier(&[transition(
+                        &dst_buf,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+                warp.submit_and_wait();
+                let mut want_cost = 0u32;
+                for (i, input) in cases.into_iter().enumerate() {
+                    let (want_g, cost) = expected_for(mode, ahead, input);
+                    want_cost += cost;
+                    // SAFETY: mapped readback buffer.
+                    let got = unsafe {
+                        [
+                            readback_ptr.cast::<u32>().add(i * 8).read_volatile(),
+                            readback_ptr.cast::<u32>().add(i * 8 + 1).read_volatile(),
+                            readback_ptr.cast::<u32>().add(i * 8 + 2).read_volatile(),
+                        ]
+                    };
+                    assert_eq!(got, want_g, "single mode={mode:?} ahead={ahead} case {i} ({input:?})");
+                }
+                // SAFETY: mapped budget buffer.
+                let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+                assert_eq!(spent, want_cost, "single budget mode={mode:?} ahead={ahead}");
+            }
+
+            // 2. Batched clamp (`batch::SOURCE`) matches `ahead = false`.
+            // SAFETY: mapped buffers; nothing runs.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(readback_ptr, 0, total);
+            }
+            batch::record(
+                &batched,
+                &warp.list,
+                (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                [src_gpu; 4],
+                table_gpu,
+                true,
+            );
+            // SAFETY: mapped table; list has not run yet.
+            let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+            for i in 0..cases.len() {
+                assert_eq!(table.place(1, (i * STRIDE as usize) as u64, KIND_MESH), Some((i * batch::SLOT as usize) as u64));
+            }
+            // SAFETY: open list; copy clamped scratch back and return to COMMON.
+            unsafe {
+                warp.list.ResourceBarrier(&[transition(
+                    &dst_buf,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+                warp.list.ResourceBarrier(&[transition(
+                    &dst_buf,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            warp.submit_and_wait();
+            let mut want_cost = 0u32;
+            for (i, input) in cases.into_iter().enumerate() {
+                let (want_g, cost) = expected_for(mode, false, input);
+                want_cost += cost;
+                // SAFETY: mapped readback buffer.
+                let got = unsafe {
+                    [
+                        readback_ptr.cast::<u32>().add(i * 8).read_volatile(),
+                        readback_ptr.cast::<u32>().add(i * 8 + 1).read_volatile(),
+                        readback_ptr.cast::<u32>().add(i * 8 + 2).read_volatile(),
+                    ]
+                };
+                assert_eq!(got, want_g, "batch mode={mode:?} case {i} ({input:?})");
+            }
+            // SAFETY: mapped budget buffer.
+            let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+            assert_eq!(spent, want_cost, "batch budget mode={mode:?}");
+        }
+
+        // 3. Strict mode with count buffer: records past count are untouched and uncharged.
+        let strict = make_from_mode(&warp.device, SOURCE, MeshX11::Strict).expect("strict clamp compiles");
+        let (count_buf, count_ptr, _) = warp.shared_buffer(64);
+        let (seed_buf, seed_ptr, _) = warp.shared_buffer(total as u64);
+        // SAFETY: mapped buffers; two 1-D records but count = 1.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            count_ptr.cast::<u32>().write_volatile(1);
+            // Slot 0 = (1593, 0, 0), Slot 1 = (777, 0, 0) (past count).
+            src_ptr.cast::<u32>().add(8).write_volatile(777);
+            src_ptr.cast::<u32>().add(9).write_volatile(0);
+            src_ptr.cast::<u32>().add(10).write_volatile(0);
+            for w in 0..(total / 4) {
+                seed_ptr.cast::<u32>().add(w).write_volatile(0xDEAD_BEEF);
+            }
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            warp.list.CopyBufferRegion(&dst_buf, 0, &seed_buf, 0, total as u64);
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        assert!(record_clamp_as(
+            &strict,
+            &warp.list,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src_buf, 0),
+            Some((&count_buf, 0)),
+            (KIND_MESH, STRIDE, 4),
+            false,
+        ));
+        // SAFETY: open list; copy back.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+        }
+        warp.submit_and_wait();
+        // SAFETY: mapped readback and budget buffers.
+        let (slot0, slot1, spent) = unsafe {
+            (
+                [
+                    readback_ptr.cast::<u32>().read_volatile(),
+                    readback_ptr.cast::<u32>().add(1).read_volatile(),
+                    readback_ptr.cast::<u32>().add(2).read_volatile(),
+                ],
+                [
+                    readback_ptr.cast::<u32>().add(8).read_volatile(),
+                    readback_ptr.cast::<u32>().add(9).read_volatile(),
+                    readback_ptr.cast::<u32>().add(10).read_volatile(),
+                ],
+                budget_ptr.cast::<u32>().read_volatile(),
+            )
+        };
+        assert_eq!(slot0, [1593, 1, 1], "live 1-D record within count must be promoted");
+        assert_eq!(slot1, [0xDEAD_BEEF; 3], "record past title count must not be promoted or written");
+        assert_eq!(spent, 1593 * 128, "record past title count must not charge budget");
+    }
+
+    /// WARP test feeding BOAT's exact mesh record layouts: 16-byte-apart
+    /// records (as in `draw.rs`, 283/frame), ahead windows (`ahead = true`),
+    /// count-buffered multi-record calls, and batched single-record clamps.
+    /// Proves every 16-byte slot stays isolated (no cross-record bleed),
+    /// strict mode promotes only live non-ahead 1-D `(X, 0, 0)` within count,
+    /// and never produces an unclamped dimension or budget undercharge.
+    #[test]
+    fn warp_boat_16_byte_records_ahead_windows_and_count_buffers() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 16; // 3 mesh words + 1 trailing metadata word
+        let records: [[u32; 4]; 8] = [
+            [2034, 0, 0, 0xB000],            // 0: BOAT max 1-D mesh record (live sand/terrain)
+            [519, 0, 1, 0xB001],             // 1: mixed (y == 0, z == 1) -> stays empty
+            [296, 1, 1, 0xB002],             // 2: BOAT 3-D mesh record -> runs as (296, 1, 1)
+            [1593, 0, 0, 0xB003],            // 3: 1-D record (live when in count, skipped past count=3)
+            [65_535, 1, 0, 0xB004],          // 4: mixed max X (y == 1, z == 0) -> stays empty
+            [0, 0, 0, 0xB005],               // 5: zero X -> stays empty
+            [65_536, 0, 0, 0xB006],          // 6: X > 65535 -> zeroed to (0, 0, 0)
+            [u32::MAX, u32::MAX, u32::MAX, 0xB007], // 7: unfilled sentinel -> zeroed to (0, 0, 0)
+        ];
+        let total = records.len() * STRIDE as usize;
+        let strict = make_from_mode(&warp.device, SOURCE, MeshX11::Strict).expect("strict single compiles");
+        let strict_batch = make_from_mode(&warp.device, batch::SOURCE, MeshX11::Strict).expect("strict batch compiles");
+
+        let (src_buf, src_ptr, src_gpu) = warp.shared_buffer(total as u64);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (readback_buf, readback_ptr, _) = warp.shared_buffer(256);
+        let (count_buf, count_ptr, _) = warp.shared_buffer(64);
+        let (seed_buf, seed_ptr, _) = warp.shared_buffer(256);
+        let (_table_buf, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let dst_buf = warp.default_uav(256);
+
+        // SAFETY: mapped buffers.
+        unsafe {
+            for (i, words) in records.into_iter().enumerate() {
+                for (w, val) in words.into_iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i * 4 + w).write_volatile(val);
+                }
+            }
+            for w in 0..64 {
+                seed_ptr.cast::<u32>().add(w).write_volatile(0xCAFE_BABE);
+            }
+        }
+
+        // 1. 16-byte-apart ahead window (`ahead = true`): 1-D records must NOT promote,
+        //    only genuine 3-D `(296, 1, 1)` charges budget, and 4th word of every 16-byte
+        //    record is preserved without cross-record bleed.
+        // SAFETY: mapped buffers; nothing runs.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(readback_ptr, 0, 256);
+        }
+        assert!(record_clamp_as(
+            &strict,
+            &warp.list,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src_buf, 0),
+            None,
+            (KIND_MESH, STRIDE, records.len() as u32),
+            true,
+        ));
+        // SAFETY: open list; copy back and return to COMMON.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        warp.submit_and_wait();
+        let want_ahead: [[u32; 4]; 8] = [
+            [2034, 0, 0, 0xB000],
+            [519, 0, 1, 0xB001],
+            [296, 1, 1, 0xB002],
+            [1593, 0, 0, 0xB003],
+            [65_535, 1, 0, 0xB004],
+            [0, 0, 0, 0xB005],
+            [0, 0, 0, 0xB006],
+            [0, 0, 0, 0xB007],
+        ];
+        for (i, want) in want_ahead.into_iter().enumerate() {
+            // SAFETY: mapped readback buffer.
+            let got = unsafe {
+                [
+                    readback_ptr.cast::<u32>().add(i * 4).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 4 + 1).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 4 + 2).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 4 + 3).read_volatile(),
+                ]
+            };
+            assert_eq!(got, want, "16-byte ahead window slot {i}");
+        }
+        // SAFETY: mapped budget buffer.
+        assert_eq!(unsafe { budget_ptr.cast::<u32>().read_volatile() }, 296 * 128);
+
+        // 2. 16-byte-apart live count-buffered call (`count = 3` of 8): slot 0 promotes,
+        //    slot 1 mixed stays (519, 0, 1), slot 2 3-D stays (296, 1, 1), and slots 3..8
+        //    (including 1-D slot 3 `(1593, 0, 0)`) are untouched (`0xCAFE_BABE`) and uncharged.
+        // SAFETY: mapped buffers; seed dst before clamping.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(readback_ptr, 0, 256);
+            count_ptr.cast::<u32>().write_volatile(3);
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            warp.list.CopyBufferRegion(&dst_buf, 0, &seed_buf, 0, total as u64);
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        assert!(record_clamp_as(
+            &strict,
+            &warp.list,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src_buf, 0),
+            Some((&count_buf, 0)),
+            (KIND_MESH, STRIDE, records.len() as u32),
+            false,
+        ));
+        // SAFETY: open list; copy back and return to COMMON.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        warp.submit_and_wait();
+        let want_active: [[u32; 4]; 3] = [
+            [2034, 1, 1, 0xB000],
+            [519, 0, 1, 0xB001],
+            [296, 1, 1, 0xB002],
+        ];
+        for (i, want) in want_active.into_iter().enumerate() {
+            // SAFETY: mapped readback buffer.
+            let got = unsafe {
+                [
+                    readback_ptr.cast::<u32>().add(i * 4).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 4 + 1).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 4 + 2).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 4 + 3).read_volatile(),
+                ]
+            };
+            assert_eq!(got, want, "16-byte count-buffered active slot {i}");
+        }
+        for i in 3..records.len() {
+            // SAFETY: mapped readback buffer.
+            let got = unsafe {
+                [
+                    readback_ptr.cast::<u32>().add(i * 4).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 4 + 1).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 4 + 2).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 4 + 3).read_volatile(),
+                ]
+            };
+            assert_eq!(got, [0xCAFE_BABE; 4], "16-byte slot {i} past count must stay untouched");
+        }
+        // SAFETY: mapped budget buffer.
+        assert_eq!(unsafe { budget_ptr.cast::<u32>().read_volatile() }, (2034 + 296) * 128);
+
+        // 3. 16-byte-apart records clamped individually via `batch::SOURCE` (the default
+        //    `VICTORY_INDIRECT_BATCH=2` path): each 16-byte source offset lands cleanly in its
+        //    32-byte scratch slot with zero cross-record bleed and exact live-1D promotion.
+        let batch_bytes = records.len() * batch::SLOT as usize;
+        // SAFETY: mapped buffers; nothing runs.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(readback_ptr, 0, 256);
+        }
+        batch::record(
+            &strict_batch,
+            &warp.list,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            [src_gpu; 4],
+            table_gpu,
+            true,
+        );
+        // SAFETY: mapped table; list has not run.
+        let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+        for i in 0..records.len() {
+            let src_off = (i * STRIDE as usize) as u64;
+            let dst_off = (i * batch::SLOT as usize) as u64;
+            assert_eq!(table.place(1, src_off, KIND_MESH), Some(dst_off));
+        }
+        // SAFETY: open list; copy back.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, batch_bytes as u64);
+        }
+        warp.submit_and_wait();
+        let want_batch: [[u32; 3]; 8] = [
+            [2034, 1, 1],
+            [519, 0, 1],
+            [296, 1, 1],
+            [1593, 1, 1],
+            [65_535, 1, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+        ];
+        for (i, want) in want_batch.into_iter().enumerate() {
+            // SAFETY: mapped readback buffer; each batch slot is 32 bytes (8 u32s).
+            let got = unsafe {
+                [
+                    readback_ptr.cast::<u32>().add(i * 8).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 8 + 1).read_volatile(),
+                    readback_ptr.cast::<u32>().add(i * 8 + 2).read_volatile(),
+                ]
+            };
+            assert_eq!(got, want, "16-byte batched slot {i}");
+        }
+        // SAFETY: mapped budget buffer.
+        assert_eq!(unsafe { budget_ptr.cast::<u32>().read_volatile() }, (2034 + 296 + 1593) * 128);
     }
 
     #[test]
@@ -3277,9 +3848,21 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let budget: Vec<u32> = (0..3).map(|k| unsafe { budget_ptr.cast::<u32>().add(k).read_volatile() }).collect();
                 seen.push((read(back_ptr), budget));
             }
-            if *kind == 10 && input[0] <= 65535 {
-                assert_eq!(seen[1].0, [input[0], 1, 1]);
-                assert_eq!(seen[1].1[0], input[0] * 128);
+            if *kind == 10 {
+                let x = input[0];
+                let draws = match mesh_x11() {
+                    MeshX11::Loose => x <= 65535,
+                    MeshX11::Off => x > 0 && x <= 65535 && input[1] > 0 && input[2] > 0,
+                    MeshX11::Strict => {
+                        x > 0 && x <= 65535 && ((input[1] > 0 && input[2] > 0) || (input[1] == 0 && input[2] == 0))
+                    }
+                };
+                if draws {
+                    assert_eq!(seen[1].0, [x, 1, 1]);
+                    assert_eq!(seen[1].1[0], x * 128);
+                } else {
+                    assert_eq!(seen[1].1[0], 0);
+                }
             }
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {input:?}");
         }

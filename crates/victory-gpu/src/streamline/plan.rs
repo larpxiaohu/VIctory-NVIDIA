@@ -217,9 +217,43 @@ pub struct Camera {
     pub flags: u32,
 }
 
+/// Switches controlling fixes to `sl::Constants` (all false = exact legacy
+/// behaviour).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConstantsOptions {
+    /// Pass `abi::INVALID_FLOAT` (`f32::MAX`) instead of `0.0` for
+    /// `motion_vectors_invalid_value`.
+    pub fix_invalid_value: bool,
+    /// Force `reset = TRUE` (e.g. on the first frame after DLSS-G resumes).
+    pub force_reset: bool,
+    /// Compute `camera_aspect_ratio` and projection aspect from `output`
+    /// instead of integer-truncated `render`.
+    pub use_output_aspect: bool,
+    /// Treat `FFX_DEPTH_INFINITE` as an infinite far plane in `projection`.
+    pub honor_depth_infinite: bool,
+}
+
+impl ConstantsOptions {
+    pub const LEGACY: Self = Self {
+        fix_invalid_value: false,
+        force_reset: false,
+        use_output_aspect: false,
+        honor_depth_infinite: false,
+    };
+}
+
+/// Component-wise product of two `[x, y]` multiplier pairs.
+pub fn combine_pair(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0] * b[0], a[1] * b[1]]
+}
+
 impl Camera {
     pub fn depth_inverted(&self) -> bool {
         self.flags & FFX_DEPTH_INVERTED != 0
+    }
+
+    pub fn depth_infinite(&self) -> bool {
+        self.flags & FFX_DEPTH_INFINITE != 0
     }
 
     pub fn display_motion_vectors(&self) -> bool {
@@ -259,8 +293,24 @@ impl Camera {
     /// clip-to-previous-clip matrices stay the identity and the camera stands
     /// at the origin looking down +z.
     pub fn constants(&self, jitter_multiplier: [f32; 2], mvec_multiplier: [f32; 2]) -> abi::Constants {
-        let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
-        let view_to_clip = projection(self.near, self.far, self.fov_y, aspect, self.depth_inverted());
+        self.constants_with(jitter_multiplier, mvec_multiplier, ConstantsOptions::LEGACY)
+    }
+
+    /// As [`Camera::constants`], with optional off-by-default DLSS-G fixes
+    /// (`ConstantsOptions::LEGACY` produces bit-identical output).
+    pub fn constants_with(
+        &self,
+        jitter_multiplier: [f32; 2],
+        mvec_multiplier: [f32; 2],
+        opts: ConstantsOptions,
+    ) -> abi::Constants {
+        let aspect = if opts.use_output_aspect && self.output[0] > 0 && self.output[1] > 0 {
+            self.output[0] as f32 / self.output[1] as f32
+        } else {
+            self.render[0].max(1) as f32 / self.render[1].max(1) as f32
+        };
+        let far = if opts.honor_depth_infinite && self.depth_infinite() { f32::INFINITY } else { self.far };
+        let view_to_clip = projection(self.near, far, self.fov_y, aspect, self.depth_inverted());
         let clip_to_view = invert(&view_to_clip).unwrap_or(IDENTITY);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -280,11 +330,11 @@ impl Camera {
             camera_far: self.far,
             camera_fov: self.fov_y,
             camera_aspect_ratio: aspect,
-            motion_vectors_invalid_value: 0.0,
+            motion_vectors_invalid_value: if opts.fix_invalid_value { abi::INVALID_FLOAT } else { 0.0 },
             depth_inverted: abi::boolean(self.depth_inverted()),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset),
+            reset: abi::boolean(self.reset || opts.force_reset),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.flags & FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0),
@@ -582,5 +632,93 @@ mod tests {
         assert_eq!(pair(Some("1")), [1.0, 1.0]);
         assert_eq!(pair(Some("1,2,3")), [1.0, 1.0]);
         assert_eq!(pair(Some("x,1")), [1.0, 1.0]);
+        assert_eq!(combine_pair([1.0, -1.0], [-1.0, 2.0]), [-1.0, -2.0]);
+    }
+
+    #[test]
+    fn pixel_space_motion_vectors_normalize_to_uv_space() {
+        // Title's actual dispatch at Performance (960x540 -> 1920x1080):
+        // motion_scale = [1.0, 1.0] (render pixels), !DISPLAY_RESOLUTION_MV.
+        let mut cam = camera(FFX_HIGH_DYNAMIC_RANGE | FFX_DEPTH_INVERTED | FFX_AUTO_EXPOSURE);
+        cam.render = [960, 540];
+        cam.output = [1920, 1080];
+        cam.motion_scale = [1.0, 1.0];
+        let scale = cam.mvec_scale([1.0, 1.0]);
+        assert!((scale[0] - 1.0 / 960.0).abs() < 1e-7);
+        assert!((scale[1] - 1.0 / 540.0).abs() < 1e-7);
+        // A 96-render-pixel horizontal shift is 0.1 of screen width in UV space.
+        assert!((96.0 * scale[0] - 0.1).abs() < 1e-6);
+        // DLSS-G-only multiplier flips sign or scales independently.
+        let combined = combine_pair([1.0, 1.0], [-1.0, -1.0]);
+        assert_eq!(cam.mvec_scale(combined), [-1.0 / 960.0, -1.0 / 540.0]);
+        // Zero render size is guarded against division by zero.
+        cam.render = [0, 0];
+        assert!(cam.mvec_scale([1.0, 1.0]).iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn reversed_z_projection_and_inverse_unproject_near_mid_far() {
+        // Title's actual planes after planes_in_order(): near=0.15, far=10000, fov=0.47109 rad.
+        let near = 0.15f32;
+        let far = 10_000.0f32;
+        let aspect = 16.0 / 9.0;
+        let proj = projection(near, far, 0.47109, aspect, true);
+        let inv = invert(&proj).expect("reversed-Z projection is invertible");
+        // Verify row-vector M * inv(M) = I.
+        for r in 0..4 {
+            for c in 0..4 {
+                let dot: f32 = (0..4).map(|k| proj[r][k] * inv[k][c]).sum();
+                let want = if r == c { 1.0 } else { 0.0 };
+                assert!((dot - want).abs() < 1e-4, "r={r} c={c} dot={dot}");
+            }
+        }
+        // Unproject clip z_ndc back to view-space z for near, mid, far.
+        let unproject_z = |z_ndc: f32| {
+            let z = z_ndc * inv[2][2] + inv[3][2];
+            let w = z_ndc * inv[2][3] + inv[3][3];
+            z / w
+        };
+        assert!((unproject_z(1.0) - near).abs() < 1e-4);
+        assert!((unproject_z(0.0) - far).abs() < 1.0);
+        // Midpoint depth z = 10.0 round-trips accurately.
+        let z_mid = 10.0f32;
+        let ndc_mid = (z_mid * proj[2][2] + proj[3][2]) / (z_mid * proj[2][3] + proj[3][3]);
+        assert!((unproject_z(ndc_mid) - z_mid).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fixed_constants_set_invalid_float_reset_output_aspect_and_infinite_depth() {
+        let mut cam = camera(FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE);
+        cam.near = 0.15;
+        cam.far = 10_000.0;
+        cam.reset = false;
+        // Legacy constants keep exact existing behaviour.
+        let legacy = cam.constants([1.0, 1.0], [1.0, 1.0]);
+        assert_eq!(legacy.motion_vectors_invalid_value, 0.0);
+        assert_eq!(legacy.reset, abi::FALSE);
+        assert!((legacy.camera_aspect_ratio - 1706.0 / 960.0).abs() < 1e-6);
+        assert!(legacy.camera_view_to_clip[2][2].abs() > 0.0); // finite far ignored FFX_DEPTH_INFINITE
+
+        // Fixed constants apply all four fixes.
+        let fixed = cam.constants_with(
+            [1.0, 1.0],
+            [1.0, 1.0],
+            ConstantsOptions {
+                fix_invalid_value: true,
+                force_reset: true,
+                use_output_aspect: true,
+                honor_depth_infinite: true,
+            },
+        );
+        assert_eq!(fixed.motion_vectors_invalid_value, abi::INVALID_FLOAT);
+        assert_eq!(fixed.reset, abi::TRUE);
+        assert!((fixed.camera_aspect_ratio - 2560.0 / 1440.0).abs() < 1e-6);
+        // Infinite reversed-Z has a = 0.0, b = near.
+        assert_eq!(fixed.camera_view_to_clip[2][2], 0.0);
+        assert_eq!(fixed.camera_view_to_clip[3][2], 0.15);
+        // Inverse of infinite reversed-Z still exists and unprojects near to 0.15.
+        let inv = fixed.clip_to_camera_view;
+        let near_z = (1.0 * inv[2][2] + inv[3][2]) / (1.0 * inv[2][3] + inv[3][3]);
+        assert!((near_z - 0.15).abs() < 1e-5);
     }
 }

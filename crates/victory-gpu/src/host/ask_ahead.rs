@@ -42,7 +42,12 @@ use super::{Batch, HostList};
 /// is picked up or dropped either way; the landings' notes go with
 /// `VICTORY_ASK_FIRST`, read once).
 pub(super) fn on() -> bool {
-    crate::watch::first() && crate::asked_for!("VICTORY_ASK_AHEAD")
+    crate::watch::first() && (crate::watch::watch_fast() || crate::asked_for!("VICTORY_ASK_AHEAD"))
+}
+
+/// Current landing counter (for queued-submission carry-over with `redo`).
+pub(super) fn landings_now() -> u64 {
+    LANDINGS.load(Ordering::Acquire)
 }
 
 /// `VICTORY_ASK_AHEAD_LANDED=redo`: not used after a landing ([`LANDINGS`]).
@@ -69,6 +74,10 @@ pub(super) fn landed() {
     LANDINGS.fetch_add(1, Ordering::Release);
 }
 
+/// Saved per-copy spans computed by `post` under `VICTORY_WATCH_FAST=1`,
+/// handed directly into the next submission's `Batch` to avoid re-walking.
+pub(super) type SavedSpans = (Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>, super::ByCopy<usize>);
+
 /// An asking posted for the next submission, on the thread that posted it.
 pub(super) struct Posted {
     /// [`locked`] of the submission that posted it.
@@ -78,10 +87,16 @@ pub(super) struct Posted {
     lists: usize,
     landings: u64,
     asking: crate::watch::AskedFirst,
+    /// Under `VICTORY_WATCH_FAST=1`: pre-computed spans for `lists` and the
+    /// remaining ready-prefix entries that were already queued before this asking.
+    saved_spans: Option<SavedSpans>,
+    carry_ready: Vec<(u64, usize)>,
 }
 
 thread_local! {
     static POSTED: RefCell<Option<Posted>> = const { RefCell::new(None) };
+    /// Reused scratch `Batch` for `ask_ahead::post` under `VICTORY_WATCH_FAST=1`.
+    static POST_BATCH: RefCell<Batch> = RefCell::new(Batch::default());
 }
 
 /// Since the last frame line. See [`log`].
@@ -129,8 +144,77 @@ fn post_now(after: u64) {
     // (Read before the asking is made.)
     let landings = LANDINGS.load(Ordering::Acquire);
     let asking = crate::watch::ask_pending(after, ranges);
-    POSTED.set(Some(Posted { after, number, lists: runs.len(), landings, asking }));
+    POSTED.set(Some(Posted {
+        after,
+        number,
+        lists: runs.len(),
+        landings,
+        asking,
+        saved_spans: None,
+        carry_ready: Vec::new(),
+    }));
     STATS[POSTED_N].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `VICTORY_WATCH_FAST=1`: ends submission `after`'s standing asking and
+/// posts the next ready submission's asking on `victory-ask`, reusing the
+/// current asking's `j.ahead` if the next entry was already queued in `Lane`
+/// (`carry_ready`) before the current asking began.
+pub(super) fn end_and_post_fast(after: u64, late: bool, carry_ready: &[(u64, usize)], carry_landings: u64) {
+    if !late || !on() || super::upcheck::on() {
+        crate::watch::ask_once_end();
+        return;
+    }
+    let posting = std::time::Instant::now();
+    let (number, hosts) = match crate::queue::next_run() {
+        Ok(next) => next,
+        Err(why) => {
+            crate::watch::ask_once_end();
+            STATS[1 + why.min(4)].fetch_add(1, Ordering::Relaxed);
+            STATS[POST_NS].fetch_add(posting.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
+        }
+    };
+    // SAFETY: `next_run`'s: the entry's host lists stay where they are until
+    // this thread takes it from the line, after this submission.
+    let runs: Vec<&HostList> = hosts.iter().map(|&h| unsafe { &*h }).collect();
+    let (ranges, saved_spans) = POST_BATCH.with(|cell| {
+        let mut batch = cell.borrow_mut();
+        batch.copy_spans(&runs);
+        let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
+        let saved = (std::mem::take(&mut batch.spans), std::mem::take(&mut batch.spans_at));
+        (ranges, saved)
+    });
+    let can_carry = carry_ready.iter().any(|&(n, len)| n == number && len == runs.len());
+    let (asking, landings, next_carry) = if can_carry {
+        if let Some(already_held) = crate::watch::ask_once_to_pending(after) {
+            let asking = crate::watch::ask_pending_extend(after, &already_held, ranges);
+            let next_carry: Vec<(u64, usize)> = carry_ready.iter().copied().filter(|&(n, _)| n != number).collect();
+            (asking, carry_landings, next_carry)
+        } else {
+            let next_carry: Vec<(u64, usize)> = crate::queue::ready_runs_prefix().into_iter().filter(|&(n, _)| n != number).collect();
+            let landings = LANDINGS.load(Ordering::Acquire);
+            let asking = crate::watch::ask_pending(after, ranges);
+            (asking, landings, next_carry)
+        }
+    } else {
+        crate::watch::ask_once_end();
+        let next_carry: Vec<(u64, usize)> = crate::queue::ready_runs_prefix().into_iter().filter(|&(n, _)| n != number).collect();
+        let landings = LANDINGS.load(Ordering::Acquire);
+        let asking = crate::watch::ask_pending(after, ranges);
+        (asking, landings, next_carry)
+    };
+    POSTED.set(Some(Posted {
+        after,
+        number,
+        lists: runs.len(),
+        landings,
+        asking,
+        saved_spans: Some(saved_spans),
+        carry_ready: next_carry,
+    }));
+    STATS[POSTED_N].fetch_add(1, Ordering::Relaxed);
+    STATS[POST_NS].fetch_add(posting.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 /// The ranges the refreshes of `runs` ask about (as a submission gathers
@@ -159,8 +243,11 @@ fn usable(posted: &Posted, locked: u64, going: u64, first: usize, landings: u64,
 /// An asking made ahead, picked up at the lock.
 pub(super) struct Picked {
     after: u64,
-    lists: usize,
+    pub(super) lists: usize,
     asking: crate::watch::AskedFirst,
+    pub(super) saved_spans: Option<SavedSpans>,
+    pub(super) carry_ready: Vec<(u64, usize)>,
+    pub(super) carry_landings: u64,
 }
 
 /// Just after the submission lock (`locked`): the asking posted for this
@@ -180,7 +267,14 @@ pub(super) fn take(locked: u64, late: bool, runs: &[&HostList], parts: &[usize])
         drop_it(posted.asking);
         return None;
     }
-    Some(Picked { after: posted.after, lists: posted.lists, asking: posted.asking })
+    Some(Picked {
+        after: posted.after,
+        lists: posted.lists,
+        asking: posted.asking,
+        saved_spans: posted.saved_spans,
+        carry_ready: posted.carry_ready,
+        carry_landings: posted.landings,
+    })
 }
 
 /// An asking made ahead that will not be used: once made, out of the
@@ -228,6 +322,65 @@ pub(super) fn pick_up(picked: Picked, again: bool, runs: &[&HostList], ranges: &
     if check() {
         STATS[MISSED].fetch_add(crate::watch::missed(ranges, _asked), Ordering::Relaxed);
     }
+}
+
+/// `VICTORY_WATCH_FAST=1` version of [`pick_up`]: avoids re-scanning all
+/// submission ranges in `ask_more` when only `extra_ranges` (from `own.list()`
+/// and joined lists) were added since `post`, and builds full ranges lazily
+/// only on the rare fallback paths (`again`, `not_installed`, `forced_refused`,
+/// or `!asking_kept()`).
+pub(super) fn pick_up_fast(
+    picked: Picked,
+    again: bool,
+    joined_ranges: &[(usize, usize)],
+    own_ranges: &[(usize, usize)],
+    mut full_ranges: impl FnMut() -> Vec<(usize, usize)>,
+) -> bool {
+    let waiting = std::time::Instant::now();
+    picked.asking.wait();
+    STATS[WAITED_NS].fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if again {
+        STATS[REDONE_FLIGHTS].fetch_add(1, Ordering::Relaxed);
+        crate::watch::pending_drop();
+        crate::watch::ask_once(&full_ranges());
+        return false;
+    }
+    let Some(_asked) = crate::watch::pending_install(picked.after) else {
+        STATS[NOT_INSTALLED].fetch_add(1, Ordering::Relaxed);
+        crate::watch::ask_once(&full_ranges());
+        return false;
+    };
+    STATS[USED].fetch_add(1, Ordering::Relaxed);
+    if !joined_ranges.is_empty() {
+        let joining = std::time::Instant::now();
+        let asked = crate::watch::ask_forced(joined_ranges);
+        STATS[JOINED].fetch_add(1, Ordering::Relaxed);
+        STATS[JOINED_NS].fetch_add(joining.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if !asked {
+            STATS[FORCED_REFUSED].fetch_add(1, Ordering::Relaxed);
+            crate::watch::ask_once(&full_ranges());
+            return false;
+        }
+    }
+    if !crate::watch::asking_kept() {
+        crate::watch::ask_more(&full_ranges());
+    } else if !own_ranges.is_empty() || !joined_ranges.is_empty() {
+        if joined_ranges.is_empty() {
+            crate::watch::ask_more(own_ranges);
+        } else if own_ranges.is_empty() {
+            crate::watch::ask_more(joined_ranges);
+        } else {
+            let mut extra = Vec::with_capacity(own_ranges.len() + joined_ranges.len());
+            extra.extend_from_slice(own_ranges);
+            extra.extend_from_slice(joined_ranges);
+            crate::watch::ask_more(&extra);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    if check() {
+        STATS[MISSED].fetch_add(crate::watch::missed(&full_ranges(), _asked), Ordering::Relaxed);
+    }
+    true
 }
 
 /// Diagnostics, `VICTORY_ASK_AHEAD_CHECK=1`: at each pickup, the pages of
@@ -278,7 +431,15 @@ mod tests {
     use super::*;
 
     fn posted(after: u64, number: u64, lists: usize, landings: u64) -> Posted {
-        Posted { after, number, lists, landings, asking: crate::watch::ask_pending(0, Vec::new()) }
+        Posted {
+            after,
+            number,
+            lists,
+            landings,
+            asking: crate::watch::ask_pending(0, Vec::new()),
+            saved_spans: None,
+            carry_ready: Vec::new(),
+        }
     }
 
     /// An asking made ahead is used only by the submission it was made for:
