@@ -1096,12 +1096,15 @@ impl Mapper {
             target[1] *= magnitude / len;
         }
         let stick = if route { 0 } else { 1 };
+        let fast = crate::fast_input();
         for a in 0..2 {
-            let ms = if target[a] == 0. {
+            let moving = target[a] != 0.;
+            let configured = if !moving {
                 self.config.number("mouse_return_ms", 65.)
             } else {
                 self.config.number("mouse_smooth_ms", 25.)
             };
+            let ms = effective_mouse_ms(configured, moving, fast);
             self.mouse[a] = smooth(self.mouse[a], target[a], dt, ms);
             let digital = out.axes[stick * 2 + a];
             out.axes[stick * 2 + a] = match self.config.text("mouse_merge") {
@@ -1123,6 +1126,33 @@ impl Mapper {
             };
         }
     }
+}
+
+fn effective_mouse_ms(configured: f32, moving: bool, fast: bool) -> f32 {
+    if !fast {
+        return configured;
+    }
+    if moving {
+        if (configured - 25.).abs() < 0.01 { 8. } else { configured }
+    } else if (configured - 65.).abs() < 0.01 {
+        15.
+    } else {
+        configured
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn latency_mapper_fast_input_trims_default_smoothing_only() {
+    // Unset (`fast == false`) preserves exact configured values.
+    assert_eq!(effective_mouse_ms(25., true, false), 25.);
+    assert_eq!(effective_mouse_ms(65., false, false), 65.);
+    // `VICTORY_INPUT_FAST=1` trims only stock defaults (25 / 65 ms) to crisp 8 / 15 ms.
+    assert_eq!(effective_mouse_ms(25., true, true), 8.);
+    assert_eq!(effective_mouse_ms(65., false, true), 15.);
+    // Explicit user overrides in F4 / mapper-controls.ini are always respected.
+    assert_eq!(effective_mouse_ms(0., true, true), 0.);
+    assert_eq!(effective_mouse_ms(40., false, true), 40.);
 }
 
 #[cfg(test)]

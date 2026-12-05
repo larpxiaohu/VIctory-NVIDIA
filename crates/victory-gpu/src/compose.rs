@@ -21,12 +21,49 @@ fn shadow_lift() -> f32 {
         .clamp(0.0, 0.3)
 }
 
+/// The picture's exposure offset in EV (`VICTORY_EXPOSURE`): -2 to +2, 0 or unset is off.
+/// Port of Darner PR #305 (`9cc0f3d`, `1706884` / `b3bbf27`, `Jesper-A`, GPL-3.0-or-later).
+pub(crate) fn exposure_ev() -> f32 {
+    parse_exposure(std::env::var("VICTORY_EXPOSURE").ok().as_deref())
+}
+
+/// An EV offset from the switch's text: a finite number, clamped to -2..=2; anything else is 0.
+fn parse_exposure(value: Option<&str>) -> f32 {
+    value
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-2.0, 2.0)
+}
+
+/// The factor on linear light for an offset of `ev` stops: +1 EV doubles it, -1 EV halves it.
+pub(crate) fn exposure_scale(ev: f32) -> f32 {
+    ev.exp2()
+}
+
+/// Whether the exposure offset is active: single-plane presents then draw through the composer
+/// instead of copying (a scale of 1 leaves the copy path untouched).
+pub(crate) fn exposure_active() -> bool {
+    exposure_scale(exposure_ev()) != 1.0
+}
+
+/// How a whole, overlay-free plane of view format `view` is shown while exposure is active:
+/// a linear float plane is drawn unclamped (`ps_single`); any other goes through the SDR
+/// gamma 2.2 path (`ps`).
+pub(crate) fn exposure_uses_single(view: DXGI_FORMAT) -> bool {
+    view == DXGI_FORMAT_R16G16B16A16_FLOAT
+}
+
+/// Root constants: shadow lift, exposure linear scale (1.0 is off), and whether an overlay plane
+/// is present (`has_over`: 1 for two-plane, 0 for single-plane).
+const CONSTANTS: u32 = 3;
+
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=3, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
-cbuffer Settings : register(b0) { float shadow_lift; };
+cbuffer Settings : register(b0) { float shadow_lift; float exposure; uint has_over; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -50,12 +87,29 @@ float3 clean(float3 x) {
 }
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    // VICTORY_EXPOSURE: scale linear light (gamma 2.2), before the lift and the interface.
+    if (exposure != 1.0) {
+        s.rgb = clean(pow(max(s.rgb, 0), 2.2) * exposure);
+        s.rgb = pow(s.rgb, 1.0 / 2.2);
+    }
     // Preserve bright and saturated highlights. The overlay is blended only
     // afterwards, so opaque phone/interface pixels retain their own colour.
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
+    if (has_over == 0) {
+        return float4(clean(s.rgb), 1);
+    }
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
+}
+// Unclamped linear single-plane shader for R16G16B16A16_FLOAT swap chains.
+[RootSignature(RS)]
+float4 ps_single(V v) : SV_Target {
+    float3 c = scene.SampleLevel(smooth_, v.uv, 0).rgb;
+    if (exposure != 1.0) {
+        c *= exposure;
+    }
+    return float4(c, 1);
 }
 "#;
 
@@ -69,6 +123,7 @@ fn clean() -> bool {
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    pso_single: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
     shadow_lift: f32,
@@ -111,9 +166,10 @@ impl Composer {
         format: DXGI_FORMAT,
         shadow_lift: f32,
     ) -> windows::core::Result<Self> {
-        let (vs, ps) = (
+        let (vs, ps, ps_single) = (
             compile(s!("vs"), s!("vs_5_1"))?,
             compile(s!("ps"), s!("ps_5_1"))?,
+            compile(s!("ps_single"), s!("ps_5_1"))?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
@@ -148,15 +204,34 @@ impl Composer {
             desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
             let pso = device.CreateGraphicsPipelineState(&desc)?;
+            desc.PS = code(&ps_single);
+            let pso_single = device.CreateGraphicsPipelineState(&desc)?;
             Ok(Composer {
                 root,
                 pso,
+                pso_single,
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 shadow_lift,
             })
         }
+    }
+
+    fn ensure_slot(&mut self, host: &Host, slot: usize) -> windows::core::Result<()> {
+        while self.views.len() <= slot {
+            let heap = unsafe {
+                host.device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })?
+            };
+            self.views.push(heap);
+        }
+        Ok(())
     }
 
     /// Each presenter command-list slot owns its own pair of SRVs. The swap
@@ -171,19 +246,44 @@ impl Composer {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
-        while self.views.len() <= slot {
-            let heap = unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 2,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })?
-            };
-            self.views.push(heap);
-        }
+        self.record_inner(host, slot, list, planes, back, (width, height), true, false)
+    }
+
+    /// Single-plane present draw used when `VICTORY_EXPOSURE` is active:
+    /// `linear_float` uses the unclamped float shader (`ps_single`); otherwise
+    /// `ps` runs with `has_over = 0`.
+    pub(crate) fn record_single(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        plane: (&ID3D12Resource, DXGI_FORMAT),
+        back: &ID3D12Resource,
+        size: (u32, u32),
+        linear_float: bool,
+    ) -> windows::core::Result<()> {
+        self.record_inner(host, slot, list, [plane, plane], back, size, false, linear_float)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_inner(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        has_over: bool,
+        linear_float: bool,
+    ) -> windows::core::Result<()> {
+        self.ensure_slot(host, slot)?;
         let views = &self.views[slot];
+        let constants = [
+            self.shadow_lift.to_bits(),
+            exposure_scale(exposure_ev()).to_bits(),
+            u32::from(has_over),
+        ];
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
         unsafe {
@@ -213,9 +313,9 @@ impl Composer {
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(&self.pso);
+            list.SetPipelineState(if linear_float { &self.pso_single } else { &self.pso });
             list.SetGraphicsRootDescriptorTable(0, gpu);
-            list.SetGraphicsRoot32BitConstant(1, self.shadow_lift.to_bits(), 0);
+            list.SetGraphicsRoot32BitConstants(1, CONSTANTS, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -254,6 +354,53 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         90 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
         10 | 11 | 13 | 24 | 26 | 28 | 29 | 31 | 67 | 87 | 91 => Some(d.Format),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod darner_vram_exposure_tests {
+    use super::*;
+
+    #[test]
+    fn darner_vram_exposure_text_is_parsed_and_clamped() {
+        assert_eq!(parse_exposure(None), 0.0);
+        assert_eq!(parse_exposure(Some("")), 0.0);
+        assert_eq!(parse_exposure(Some("abc")), 0.0);
+        assert_eq!(parse_exposure(Some("NaN")), 0.0);
+        assert_eq!(parse_exposure(Some("inf")), 0.0);
+        assert_eq!(parse_exposure(Some("0")), 0.0);
+        assert_eq!(parse_exposure(Some("-1")), -1.0);
+        assert_eq!(parse_exposure(Some(" 0.5 ")), 0.5);
+        assert_eq!(parse_exposure(Some("+1")), 1.0);
+        assert_eq!(parse_exposure(Some("1.25")), 1.25);
+        assert_eq!(parse_exposure(Some("9")), 2.0);
+        assert_eq!(parse_exposure(Some("-9")), -2.0);
+    }
+
+    #[test]
+    fn darner_vram_exposure_ev_step_is_power_of_two() {
+        assert_eq!(exposure_scale(0.0), 1.0);
+        assert_eq!(exposure_scale(1.0), 2.0);
+        assert_eq!(exposure_scale(-1.0), 0.5);
+        assert_eq!(exposure_scale(2.0), 4.0);
+        assert!((exposure_scale(0.5) - std::f32::consts::SQRT_2).abs() < 1e-6);
+        assert!((exposure_scale(-0.5) * exposure_scale(0.5) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn darner_vram_exposure_shader_and_format_paths() {
+        assert!(SOURCE.contains("float exposure;"));
+        assert!(SOURCE.contains("num32BitConstants=3"));
+        assert_eq!(CONSTANTS, 3);
+        let ps_start = SOURCE.find("float4 ps(").expect("ps");
+        let over_pos = SOURCE[ps_start..].find("over.SampleLevel").expect("overlay blend");
+        let exp_pos = SOURCE[ps_start..].find("if (exposure != 1.0)").expect("exposure branch");
+        assert!(exp_pos < over_pos, "exposure must scale scene before overlay blending");
+        let single_start = SOURCE.find("float4 ps_single").expect("ps_single");
+        assert!(SOURCE[single_start..].contains("c *= exposure;"));
+        assert!(exposure_uses_single(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(!exposure_uses_single(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!exposure_uses_single(DXGI_FORMAT_R10G10B10A2_UNORM));
     }
 }
 
@@ -395,7 +542,8 @@ mod tests {
                 l.SetGraphicsRootSignature(&composer.root);
                 l.SetPipelineState(&composer.pso);
                 l.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
-                l.SetGraphicsRoot32BitConstant(1, composer.shadow_lift.to_bits(), 0);
+                let constants = [composer.shadow_lift.to_bits(), 1.0f32.to_bits(), 1u32];
+                l.SetGraphicsRoot32BitConstants(1, CONSTANTS, constants.as_ptr().cast(), 0);
                 l.IASetPrimitiveTopology(
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 );

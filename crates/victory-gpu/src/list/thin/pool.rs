@@ -148,7 +148,11 @@ impl<T> ThinPool<T> {
 
     #[inline]
     fn wake_one(&self) {
-        if self.waiters.load(Ordering::Acquire) > 0 {
+        // Strict SeqCst Dekker pair with `pop_or_wait`: `push` increments
+        // `pending` with `SeqCst` BEFORE checking `waiters` with `SeqCst`,
+        // while `pop_or_wait` increments `waiters` with `SeqCst` (while holding
+        // `park_lock`) BEFORE re-checking `pending` with `SeqCst`.
+        if self.waiters.load(Ordering::SeqCst) > 0 {
             let _g = self.park_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.park_cv.notify_one();
         }
@@ -166,7 +170,7 @@ impl<T> ThinPool<T> {
             q.push_back(item);
             self.fresh_len.store(q.len(), Ordering::Release);
         }
-        self.pending.fetch_add(1, Ordering::Release);
+        self.pending.fetch_add(1, Ordering::SeqCst);
         self.wake_one();
     }
 
@@ -178,7 +182,7 @@ impl<T> ThinPool<T> {
     #[inline]
     pub(super) fn try_pop(&self, worker: usize) -> Option<(T, bool)> {
         if let Some(item) = self.workers[worker].pop_front() {
-            self.pending.fetch_sub(1, Ordering::AcqRel);
+            self.pending.fetch_sub(1, Ordering::SeqCst);
             return Some((item, false));
         }
         if self.fresh_len.load(Ordering::Acquire) > 0 {
@@ -186,7 +190,7 @@ impl<T> ThinPool<T> {
             if let Some(item) = q.pop_front() {
                 self.fresh_len.store(q.len(), Ordering::Release);
                 drop(q);
-                self.pending.fetch_sub(1, Ordering::AcqRel);
+                self.pending.fetch_sub(1, Ordering::SeqCst);
                 return Some((item, false));
             }
         }
@@ -205,7 +209,7 @@ impl<T> ThinPool<T> {
             }
             if best != usize::MAX {
                 if let Some(item) = self.workers[best].steal_back() {
-                    self.pending.fetch_sub(1, Ordering::AcqRel);
+                    self.pending.fetch_sub(1, Ordering::SeqCst);
                     return Some((item, true));
                 }
             }
@@ -213,7 +217,7 @@ impl<T> ThinPool<T> {
             for step in 1..n {
                 let idx = (worker + step) % n;
                 if let Some(item) = self.workers[idx].steal_back() {
-                    self.pending.fetch_sub(1, Ordering::AcqRel);
+                    self.pending.fetch_sub(1, Ordering::SeqCst);
                     return Some((item, true));
                 }
             }
@@ -228,20 +232,37 @@ impl<T> ThinPool<T> {
             if let Some((item, _)) = self.try_pop(worker) {
                 return Some(item);
             }
+            // Brief sub-microsecond active-burst peek before locking `park_lock`.
+            for _ in 0..16 {
+                if self.pending.load(Ordering::Acquire) > 0 {
+                    if let Some((item, _)) = self.try_pop(worker) {
+                        return Some(item);
+                    }
+                    break;
+                }
+                std::hint::spin_loop();
+            }
             let mut shutdown = self.park_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if *shutdown {
+            if *shutdown && self.pending.load(Ordering::SeqCst) == 0 {
                 return None;
             }
-            // Re-check after acquiring `park_lock` so a concurrent `push`
-            // cannot miss our wakeup.
-            if self.pending.load(Ordering::Acquire) > 0 {
+            // Strict Dekker ordering under `park_lock`: publish `waiters` with
+            // `SeqCst` BEFORE checking `pending` with `SeqCst` so no concurrent
+            // `push` can miss our wakeup.
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            if self.pending.load(Ordering::SeqCst) > 0 {
+                self.waiters.fetch_sub(1, Ordering::SeqCst);
                 drop(shutdown);
+                std::thread::yield_now();
                 continue;
             }
-            self.waiters.fetch_add(1, Ordering::AcqRel);
+            if *shutdown {
+                self.waiters.fetch_sub(1, Ordering::SeqCst);
+                return None;
+            }
             shutdown = self.park_cv.wait(shutdown).unwrap_or_else(|e| e.into_inner());
-            self.waiters.fetch_sub(1, Ordering::AcqRel);
-            if *shutdown && self.pending.load(Ordering::Acquire) == 0 {
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+            if *shutdown && self.pending.load(Ordering::SeqCst) == 0 {
                 return None;
             }
         }
@@ -475,6 +496,16 @@ mod tests {
                     }
                 });
             }
+
+            // Wait until Worker 0 is holding job 100 before starting Worker 1
+            // so Worker 1 cannot steal job 100 ahead of Worker 0.
+            pool.push(100, 0);
+            let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !w0_started.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < start_deadline, "worker 0 failed to pick up job 100");
+                std::thread::yield_now();
+            }
+
             // Worker 1 must steal job 200 even though job 200 preferred worker 0.
             {
                 let pool = Arc::clone(&pool);
@@ -488,10 +519,6 @@ mod tests {
                 });
             }
 
-            pool.push(100, 0);
-            while !w0_started.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
             // Route continuation 200 to busy worker 0: idle worker 1 must steal it.
             pool.push(200, 0);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -503,6 +530,43 @@ mod tests {
             pool.shutdown();
         });
         assert_eq!(stolen_by.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn pop_or_wait_never_loses_wakeup_under_contention() {
+        // Hammer the Dekker park/wake boundary across 1, 2, and 4 workers with
+        // single-item synchronous handoffs: any lost wakeup stalls past the
+        // deadline and fails the test deterministically.
+        for num_workers in [1usize, 2, 4] {
+            let pool = Arc::new(ThinPool::<u64>::new(num_workers));
+            let done = Arc::new(AtomicU64::new(0));
+            const ITERS: u64 = 4_000;
+            std::thread::scope(|scope| {
+                for w in 0..num_workers {
+                    let pool = Arc::clone(&pool);
+                    let done = Arc::clone(&done);
+                    scope.spawn(move || {
+                        while let Some(v) = pool.pop_or_wait(w) {
+                            done.store(v, Ordering::Release);
+                        }
+                    });
+                }
+                for step in 1..=ITERS {
+                    let pref = if step & 1 == 0 { NO_WORKER } else { (step as usize) % num_workers };
+                    pool.push(step, pref);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while done.load(Ordering::Acquire) != step {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "lost wakeup in ThinPool (workers={num_workers}, step={step})"
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+                pool.shutdown();
+            });
+            assert_eq!(done.load(Ordering::Acquire), ITERS);
+        }
     }
 
     /// Multi-worker scaling benchmark (1, 2, 4, 8 workers) simulating the HEAVY

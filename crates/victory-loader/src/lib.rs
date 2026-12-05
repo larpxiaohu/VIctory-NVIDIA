@@ -59,9 +59,12 @@ pub use profile::profile_on_schedule;
 pub use threads::disable_thread_calls;
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
+pub use victory_core::pad;
+
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

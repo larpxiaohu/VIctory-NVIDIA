@@ -41,6 +41,23 @@ const PARAMETER: u32 = 6;
 const CREATE_UPSCALE: u64 = 0x1_0000;
 const DISPATCH_UPSCALE: u64 = 0x1_0001;
 
+/// Preflights the signed AMD PC FidelityFX upscaler on the render device before
+/// using its path (ported from Darner PR #53 `295621e`/`5345be7`, GPL-3.0-or-later).
+pub fn init_pc(dir: &std::path::Path) -> bool {
+    match pc::init(dir) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "PC FidelityFX is unavailable; retaining the title renderer");
+            false
+        }
+    }
+}
+
+/// Whether the AMD PC FidelityFX upscaler has been initialized (always `false` on NVIDIA).
+pub fn pc_active() -> bool {
+    pc::active()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Header {
@@ -130,9 +147,12 @@ macro_rules! once {
     }};
 }
 
+mod pc;
+
 /// Binds the title's imports of [`LOADER_DLL`] to the functions here when
-/// DLSS or frame generation is on, keeping what `inner` binds them to (the
-/// title's own DLL) for them to call; otherwise binds as `inner` does.
+/// DLSS, frame generation, or PC FidelityFX is on, keeping what `inner` binds
+/// them to (the title's own DLL) for them to call; otherwise binds as `inner`
+/// does.
 pub struct Interpose<'a> {
     pub inner: &'a dyn ImportResolver,
 }
@@ -140,7 +160,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
             return found;
         }
         match (&found, symbol) {
@@ -151,6 +171,17 @@ impl ImportResolver for Interpose<'_> {
             _ => found,
         }
     }
+}
+
+/// What a lookup of `dll!name` that found `address` gives the title: ours
+/// when [`Interpose`] would bind an import of it to ours. For
+/// `GetProcAddress` (`modules::kernel`), so that a title that looks the
+/// API up rather than importing it is served the same.
+pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
+    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
+        return address;
+    }
+    interpose(name, address).unwrap_or(address)
 }
 
 /// Keeps `original` as the title's `name` and gives ours, if we have one.
@@ -194,17 +225,37 @@ fn shipping_sizes(render: [u32; 2], output: [u32; 2]) -> Option<([u32; 2], [u32;
     ((render, output) != (SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT)).then_some((SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT))
 }
 
+/// The description of type `kind` in the chain from `desc` (the API lets
+/// the main one be anywhere in it; titles put it first), at most 16 deep.
+fn find(desc: *mut Header, kind: u64) -> Option<*mut Header> {
+    let mut at = desc;
+    for _ in 0..16 {
+        if at.is_null() {
+            return None;
+        }
+        // SAFETY: the title passes a chain of descriptions, each starting
+        // with its type and the next one's address.
+        let header = unsafe { at.read() };
+        if header.kind == kind {
+            return Some(at);
+        }
+        at = header.next;
+    }
+    None
+}
+
 extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
     let Some(create) = original(0) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let call = |desc: *mut Header| unsafe { std::mem::transmute::<*const (), Create>(create)(context, desc, memory) };
-    // SAFETY: the title passes a chain of descriptions.
-    let upscaler = !desc.is_null() && unsafe { (*desc).kind } == CREATE_UPSCALE;
-    if !upscaler {
+    let Some(upscale) = find(desc, CREATE_UPSCALE) else {
         return call(desc);
-    }
+    };
     // SAFETY: an upscaler description, by its type.
-    let asked = unsafe { desc.cast::<CreateUpscale>().read() };
+    let asked = unsafe { upscale.cast::<CreateUpscale>().read() };
+    if pc::active() && !streamline::upscaling() {
+        return pc::create(context, asked, memory);
+    }
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
@@ -215,10 +266,10 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         fitted.max_render = render;
         fitted.max_output = output;
         // SAFETY: the title's description, rewritten for the call and put back.
-        unsafe { desc.cast::<CreateUpscale>().write(fitted) };
+        unsafe { upscale.cast::<CreateUpscale>().write(fitted) };
         let code = call(desc);
         // SAFETY: as above.
-        unsafe { desc.cast::<CreateUpscale>().write(asked) };
+        unsafe { upscale.cast::<CreateUpscale>().write(asked) };
         tracing::info!(
             asked_render = ?asked.max_render,
             asked_output = ?asked.max_output,
@@ -259,6 +310,9 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    if let Some(code) = pc::destroy(context) {
+        return code;
+    }
     let Some(destroy) = original(1) else { return PARAMETER };
     if !context.is_null() {
         // SAFETY: the title passes its context.
@@ -272,12 +326,18 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 }
 
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::call(context, desc, false) {
+        return code;
+    }
     let Some(configure) = original(2) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::call(context, desc, true) {
+        return code;
+    }
     let Some(query) = original(3) else { return PARAMETER };
     if !desc.is_null() {
         // SAFETY: the title passes a description.
@@ -294,23 +354,26 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::dispatch(context, desc) {
+        return code;
+    }
     let Some(dispatch) = original(4) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let own = || unsafe { std::mem::transmute::<*const (), Call>(dispatch)(context, desc) };
     if context.is_null() || desc.is_null() {
         return own();
     }
-    // SAFETY: the title passes a description and its context.
-    let (kind, handle) = unsafe { ((*desc).kind, *context as usize) };
-    if kind != DISPATCH_UPSCALE {
+    // SAFETY: the title passes its context.
+    let handle = unsafe { *context as usize };
+    let Some(asked) = find(desc, DISPATCH_UPSCALE) else {
         return own();
-    }
+    };
     let Some(created) = contexts(|c| c.get(&handle).copied()) else {
         once!(warn, "FidelityFX: an upscale dispatch on a context we did not see made; the title's own runs");
         return own();
     };
     // SAFETY: an upscaling, by its type.
-    let d = unsafe { desc.cast::<DispatchUpscale>().read() };
+    let d = unsafe { asked.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
@@ -387,6 +450,7 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
         },
         pre_exposure: d.pre_exposure,
         frame_ms: d.frame_time_delta,
+        view_space_to_meters: d.view_space_to_meters_factor,
     }
 }
 
@@ -504,5 +568,34 @@ mod tests {
         assert!(interpose("ffxQuery", 0x5678).is_some());
         assert_eq!(original(3), Some(0x5678 as *const ()));
         ORIGINALS[3].store(0, Relaxed);
+    }
+
+    /// On NVIDIA (or before `init_pc`), PC FidelityFX stays inactive and leaves
+    /// title imports / `GetProcAddress` wrapping untouched; descriptor chain
+    /// lookup finds headers anywhere in the chain, stops on cycles, and
+    /// `upscale()` forwards `view_space_to_meters_factor` for FSR 4 FG.
+    #[test]
+    fn amd_fsr_interpose_wrap_and_chain_lookup_behavior() {
+        assert!(!pc_active());
+        // `wrap()` is a no-op when neither Streamline nor PC FSR is active.
+        assert_eq!(wrap(LOADER_DLL, "ffxDispatch", 0x9999), 0x9999);
+        assert_eq!(wrap("other.dll", "ffxDispatch", 0x9999), 0x9999);
+
+        // `find()` locates a header past an unrelated node and stops on self-cycles.
+        let mut target = Header { kind: CREATE_UPSCALE, next: null_mut() };
+        let mut head = Header { kind: 0xdead_beef, next: &raw mut target };
+        assert_eq!(find(&raw mut head, CREATE_UPSCALE), Some(&raw mut target));
+        assert_eq!(find(&raw mut head, DISPATCH_UPSCALE), None);
+
+        let mut cycle = Header { kind: 0x1234, next: null_mut() };
+        cycle.next = &raw mut cycle;
+        assert_eq!(find(&raw mut cycle, CREATE_UPSCALE), None);
+
+        // `upscale()` propagates `view_space_to_meters_factor` for FSR 4 ML FG.
+        let mut d = dispatch([2560, 1440]);
+        d.view_space_to_meters_factor = 0.025;
+        let created = Created { flags: 0x29, max_render: [2560, 1440], max_output: [2560, 1440], clamped: false };
+        let up = upscale(&d, &created, 0x77);
+        assert_eq!(up.view_space_to_meters, 0.025);
     }
 }

@@ -83,6 +83,20 @@ pub(super) fn expanded_hudless_ring() -> bool {
     options_meta() || hudless_only()
 }
 
+/// Whether a two-plane UI overlay should be tagged as `BUFFER_UI_COLOR_AND_ALPHA`:
+/// requires `VICTORY_DLSSG_HUDLESS_ONLY` to be off AND the overlay's native
+/// dimensions to match the backbuffer (`planes.size`). On Series S, the title
+/// presents a 3840x2160 overlay onto a 1920x1080 backbuffer; tagging it with
+/// `[1920, 1080]` masks only the top-left quarter of the UI, so mismatched
+/// overlays fall back to HUDLess-only diffing (BackBuffer vs HUDLessColor).
+pub(super) fn should_tag_ui_overlay(
+    hudless_only: bool,
+    overlay_size: [u32; 2],
+    backbuffer_size: [u32; 2],
+) -> bool {
+    !hudless_only && overlay_size == backbuffer_size && overlay_size[0] > 0 && overlay_size[1] > 0
+}
+
 /// Resource dimensions and native `DXGI_FORMAT`s for `sl::DLSSGOptions`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct OptionsMeta {
@@ -241,5 +255,18 @@ mod tests {
         // Turning off or staying off: meta changes do NOT trigger extra calls.
         assert!(!options_need_update(false, 0, false, 0, true, None, Some(a)));
         assert!(options_need_update(false, 0, true, 2, true, None, Some(a)));
+    }
+
+    #[test]
+    fn mismatched_series_s_4k_overlay_falls_back_to_hudless_only() {
+        // Matching native overlay dimensions -> tag UI overlay when hudless_only is off.
+        assert!(should_tag_ui_overlay(false, [1920, 1080], [1920, 1080]));
+        assert!(should_tag_ui_overlay(false, [3840, 2160], [3840, 2160]));
+        // Series S 4K overlay on 1080p backbuffer -> skip UI tag (HUDLess-only diff).
+        assert!(!should_tag_ui_overlay(false, [3840, 2160], [1920, 1080]));
+        // Explicit VICTORY_DLSSG_HUDLESS_ONLY=1 always skips UI tag.
+        assert!(!should_tag_ui_overlay(true, [1920, 1080], [1920, 1080]));
+        // Degenerate zero dimension never tags.
+        assert!(!should_tag_ui_overlay(false, [0, 0], [0, 0]));
     }
 }

@@ -12,6 +12,7 @@ use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -127,6 +128,8 @@ pub struct Connection {
     event: HANDLE,
     options: u32,
     per_stream: u32,
+    /// Packed `(dequeued: u32) << 32 | (pending: u32)` for lock-free polls under `VICTORY_HLE_FAST=1`.
+    counts: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -137,6 +140,13 @@ struct State {
     results: VecDeque<ApuResult>,
     commands: u32,
     dequeued: u32,
+    /// Reusable Opus decode scratch buffer (lazily populated only when `VICTORY_HLE_FAST=1`).
+    pcm_scratch: Vec<f32>,
+}
+
+#[inline]
+fn pack_counts(dequeued: u32, pending: usize) -> u64 {
+    (u64::from(dequeued) << 32) | u64::from(pending as u32)
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -204,12 +214,14 @@ pub extern "system" fn XApuConnect(
         event,
         options: input.options,
         per_stream: input.commands_per_stream,
+        counts: AtomicU64::new(0),
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
             dequeued: 0,
+            pcm_scratch: Vec::new(),
         }),
     });
     // SAFETY: checked non-null.
@@ -269,7 +281,16 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let fast = crate::fast::enabled();
+    let State {
+        streams,
+        queued,
+        results,
+        commands,
+        dequeued,
+        pcm_scratch,
+    } = &mut *state;
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -300,24 +321,110 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => {
+                    if fast {
+                        process_fast(d, connection.options, &command, &mut result, pcm_scratch);
+                    } else {
+                        process(d, connection.options, &command, &mut result);
+                    }
+                }
                 None => result.error = INVALID_STREAM,
             }
         }
         _ => return INVALID_COMMAND,
     }
-    state.queued[stream] += 1;
-    state.commands = state.commands.wrapping_add(1);
-    state.results.push_back(result);
+    queued[stream] += 1;
+    *commands = commands.wrapping_add(1);
+    let total_commands = *commands;
+    results.push_back(result);
+    if fast {
+        connection
+            .counts
+            .store(pack_counts(*dequeued, results.len()), Ordering::Release);
+    }
     if !total.is_null() {
         // SAFETY: optional out parameter.
-        unsafe { total.write(state.commands) };
+        unsafe { total.write(total_commands) };
     }
-    if id.options & SIGNAL != 0 && !connection.event.is_null() {
+    let signal = id.options & SIGNAL != 0 && !connection.event.is_null();
+    if fast {
+        drop(state);
+    }
+    if signal {
         // SAFETY: our event.
         unsafe { SetEvent(connection.event) };
     }
     S_OK
+}
+
+/// Fast-path Opus decode (`VICTORY_HLE_FAST=1`): reuses `scratch` across packets (eliminating
+/// 23-46 KiB heap alloc + zero-fill + free per packet) and uses direct LE bulk copy.
+fn process_fast(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+    scratch: &mut Vec<f32>,
+) {
+    let channels = decoder.channels();
+    let (input, input_length) = (command.input, command.input_length);
+    let (output, output_length) = (command.output, command.output_length);
+    result.input = input;
+    result.input_length = input_length;
+    result.output = output;
+    if input.is_null() || output.is_null() || input_length == 0 {
+        result.error = E_INVALIDARG;
+        return;
+    }
+    // SAFETY: the title's packet in its connection memory.
+    let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+    let need = MAX_FRAMES * channels;
+    if scratch.len() < need {
+        scratch.resize(need, 0.0);
+    }
+    let pcm = &mut scratch[..need];
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
+        Ok(n) => n,
+        Err(_) => {
+            result.error = BAD_PACKET;
+            return;
+        }
+    };
+    let first = (command.first_frame as usize).min(decoded);
+    let frames = (decoded - first)
+        .min(command.frame_count as usize)
+        .min(output_length as usize / (4 * channels));
+    let kept = &pcm[first * channels..(first + frames) * channels];
+    let bytes = frames * channels * 4;
+    if bytes > 0 {
+        if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
+            // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes.
+            let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+            let (left, right) = out.split_at_mut(frames * 4);
+            let (left, _) = left.as_chunks_mut::<4>();
+            let (right, _) = right.as_chunks_mut::<4>();
+            for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+                left[i] = frame[0].to_le_bytes();
+                right[i] = frame[1].to_le_bytes();
+            }
+        } else {
+            #[cfg(target_endian = "little")]
+            // SAFETY: `output` holds `bytes` writable bytes; `kept` holds `bytes` readable LE f32 bytes;
+            // non-overlapping because `scratch` is our own heap buffer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(kept.as_ptr().cast::<u8>(), output, bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+                for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
+                    *dst = sample.to_le_bytes();
+                }
+            }
+        }
+    }
+    result.frames = frames as u32;
+    result.output_length = bytes as u32;
 }
 
 /// Decodes one packet into the command's output buffer, keeping the frames
@@ -376,13 +483,23 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
         return E_INVALIDARG;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let mut state = lock(unsafe { &*handle });
+    let connection = unsafe { &*handle };
+    let fast = crate::fast::enabled();
+    if fast && (connection.counts.load(Ordering::Acquire) as u32) == 0 {
+        return PENDING_RESULTS;
+    }
+    let mut state = lock(connection);
     let Some(result) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
+    if fast {
+        connection
+            .counts
+            .store(pack_counts(state.dequeued, state.results.len()), Ordering::Release);
+    }
     // SAFETY: the title passes room for one result.
     unsafe { out.write_unaligned(result) };
     S_OK
@@ -393,7 +510,16 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         return 0;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let state = lock(unsafe { &*handle });
+    let connection = unsafe { &*handle };
+    if crate::fast::enabled() {
+        let packed = connection.counts.load(Ordering::Acquire);
+        if !total.is_null() {
+            // SAFETY: optional out parameter.
+            unsafe { total.write((packed >> 32) as u32) };
+        }
+        return packed as u32;
+    }
+    let state = lock(connection);
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
@@ -675,4 +801,184 @@ mod tests {
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
     }
+
+    #[test]
+    fn fast_opus_decode_matches_legacy_with_poisoned_scratch() {
+        let _mode_lock = crate::fast::test_mode_lock();
+        let tone: Vec<f32> = (0..960 * 2)
+            .map(|i| {
+                let phase = (i / 2) as f32 * std::f32::consts::TAU / 48_000.0;
+                if i % 2 == 0 {
+                    (phase * 440.0).sin() * 0.5
+                } else {
+                    (phase * 660.0).sin() * 0.3
+                }
+            })
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+
+        for options in [0u32, DEINTERLEAVED_OUTPUT] {
+            let mut dec_legacy = OpusDecoder::new(48_000, 2).unwrap();
+            let mut dec_fast = OpusDecoder::new(48_000, 2).unwrap();
+            let mut out_legacy = vec![0u8; 960 * 8];
+            let mut out_fast = vec![0u8; 960 * 8];
+            let mut scratch = vec![f32::NAN; MAX_FRAMES * 2];
+            let cmd_legacy = Process {
+                id: id(PROCESS, 0),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: 960,
+                input_length: n as u32,
+                input: packet.as_ptr(),
+                output_length: out_legacy.len() as u32,
+                output: out_legacy.as_mut_ptr(),
+            };
+            let cmd_fast = Process {
+                output: out_fast.as_mut_ptr(),
+                ..cmd_legacy
+            };
+            let empty_res = || ApuResult {
+                id: id(PROCESS, 0),
+                state: 0,
+                state_data: 0,
+                usec: 0,
+                error: S_OK,
+                frames: 0,
+                output_length: 0,
+                output: std::ptr::null_mut(),
+                pitch: 0.0,
+                input_length: 0,
+                input: std::ptr::null(),
+            };
+            let mut res_legacy = empty_res();
+            let mut res_fast = empty_res();
+            process(&mut dec_legacy, options, &cmd_legacy, &mut res_legacy);
+            process_fast(&mut dec_fast, options, &cmd_fast, &mut res_fast, &mut scratch);
+            let (err_l, frames_l, len_l) = (res_legacy.error, res_legacy.frames, res_legacy.output_length);
+            let (err_f, frames_f, len_f) = (res_fast.error, res_fast.frames, res_fast.output_length);
+            assert_eq!(err_l, S_OK);
+            assert_eq!(err_f, S_OK);
+            assert_eq!(frames_f, frames_l);
+            assert_eq!(len_f, len_l);
+            assert_eq!(out_fast, out_legacy, "options={options:#x}");
+        }
+
+        // Exercise lock-free count & empty dequeue under VICTORY_HLE_FAST=1.
+        let _guard = crate::fast::FastOverrideGuard::set(true);
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 2,
+            commands_per_stream: 4,
+            memory: 0x4_0000,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        let mut dequeued = 99u32;
+        assert_eq!(XApuGetResultCount(handle, &mut dequeued), 0);
+        assert_eq!(dequeued, 0);
+        let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), PENDING_RESULTS);
+
+        let act = Activate {
+            id: id(ACTIVATE, 0),
+            channels: 2,
+            init_length: 0,
+            init: std::ptr::null(),
+            start_pitch: 1.0,
+            processing_length: 0,
+            processing: std::ptr::null_mut(),
+        };
+        assert_eq!(XApuEnqueueCommand(handle, (&raw const act).cast(), std::ptr::null_mut()), S_OK);
+        assert_eq!(XApuGetResultCount(handle, &mut dequeued), 1);
+        assert_eq!(dequeued, 0);
+        assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+        assert_eq!(XApuGetResultCount(handle, &mut dequeued), 0);
+        assert_eq!(dequeued, 1);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_apu_pair() -> (f64, f64, f64, f64) {
+    use opus_pure::{Application, OpusEncoder};
+    let tone: Vec<f32> = (0..960 * 2)
+        .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.4)
+        .collect();
+    let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+    let mut packet = [0u8; 1500];
+    let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+
+    let run = |fast: bool| -> (f64, f64) {
+        let _guard = crate::fast::FastOverrideGuard::set(fast);
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 2,
+            commands_per_stream: 4,
+            memory: 0x4_0000,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        let base = output.memory.cast::<u8>();
+        // SAFETY: inside connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
+        let act = Activate {
+            id: CommandId { kind: ACTIVATE, stream: 0, sequence: 0, options: 0, context: 0 },
+            channels: 2,
+            init_length: 0,
+            init: std::ptr::null(),
+            start_pitch: 1.0,
+            processing_length: 0,
+            processing: std::ptr::null_mut(),
+        };
+        assert_eq!(XApuEnqueueCommand(handle, (&raw const act).cast(), std::ptr::null_mut()), S_OK);
+        let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+        let proc_cmd = Process {
+            id: CommandId { kind: PROCESS, stream: 0, sequence: 1, options: 0, context: 0 },
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 960,
+            input_length: n as u32,
+            input: base,
+            output_length: 960 * 8,
+            output: base.wrapping_add(0x10000),
+        };
+        const POLLS: usize = 200_000;
+        let mut dequeued = 0u32;
+        let tp = std::time::Instant::now();
+        for _ in 0..POLLS {
+            std::hint::black_box(XApuGetResultCount(handle, &mut dequeued));
+            std::hint::black_box(XApuDequeueResult(handle, res.as_mut_ptr()));
+        }
+        let poll_ns = tp.elapsed().as_secs_f64() * 1e9 / POLLS as f64;
+
+        const DECODES: usize = 200;
+        let td = std::time::Instant::now();
+        for _ in 0..DECODES {
+            assert_eq!(XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), std::ptr::null_mut()), S_OK);
+            assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+        }
+        let dec_us = td.elapsed().as_secs_f64() * 1e6 / DECODES as f64;
+        assert_eq!(XApuDisconnect(handle), S_OK);
+        (poll_ns, dec_us)
+    };
+    let (pl, dl) = run(false);
+    let (pf, df) = run(true);
+    (pl, pf, dl, df)
 }

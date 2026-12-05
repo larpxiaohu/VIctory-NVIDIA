@@ -1,9 +1,10 @@
-# Fetches the AMD files FSR 3 frame generation needs (about 30 MB) from AMD's own GitHub (the FidelityFX SDK,
-# GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) into a fidelityfx folder: by default amd-sdk\FidelityFX\bin here
-# (git-ignored), where scripts\play-foxhound.ps1 looks for them; `victory get-fsr` names one under
-# %LOCALAPPDATA%\victory. They are AMD's, under AMD's licence (saved beside them: read it); this repository does
-# not carry them, so each person gets them from AMD directly. Each file is checked against the SHA-256 of the
-# copy this fork was tested with, and the game loads them only with AMD's valid signature.
+# Fetches the AMD files for FSR 3 / FSR 4 frame generation and the FSR 3.1 / FSR 4 upscaler (about 85 MB) from
+# AMD's own GitHub (the FidelityFX SDK, GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) into a fidelityfx folder: by
+# default amd-sdk\FidelityFX\bin here (git-ignored), where scripts\play-foxhound.ps1 looks for them;
+# `victory get-fsr` names one under %LOCALAPPDATA%\victory. They are AMD's, under AMD's licence (saved beside
+# them: read it); this repository does not carry them, so each person gets them from AMD directly. Each file is
+# checked against the SHA-256 of the copy this fork was tested with, and the game loads them only with AMD's
+# valid signature. (Ported from Darner PR #53 `5345be7` and `847e6e2`, GPL-3.0-or-later.)
 param(
     [string]$Tag = 'v2.4.0',
     [string]$To = ''
@@ -16,6 +17,7 @@ $base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-S
 $files = [ordered]@{
     'amd_fidelityfx_loader_dx12.dll'          = 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB'
     'amd_fidelityfx_framegeneration_dx12.dll' = 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6'
+    'amd_fidelityfx_upscaler_dx12.dll'        = 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE'
 }
 
 function Get-File([string]$Url, [string]$To) {
@@ -30,7 +32,7 @@ function Get-File([string]$Url, [string]$To) {
     $part
 }
 
-Write-Host "AMD FSR 3 frame generation (FidelityFX SDK $Tag), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 30 MB):"
+Write-Host "AMD FSR 3 / FSR 4 frame generation and FSR 3.1 / FSR 4 upscaler (FidelityFX SDK $Tag), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 85 MB):"
 New-Item -ItemType Directory -Force $bin | Out-Null
 foreach ($name in $files.Keys) {
     $to = Join-Path $bin $name

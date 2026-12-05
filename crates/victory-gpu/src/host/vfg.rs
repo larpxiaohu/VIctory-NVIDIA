@@ -43,6 +43,20 @@ pub const REQUIRED_DLLS: [&str; 5] = [
 static REQUEST: OnceLock<Option<AtomicU32>> = OnceLock::new();
 static SHOWN: AtomicU32 = AtomicU32::new(1);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_last_error(reason: impl Into<String>) {
+    *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
+}
+
+fn clear_last_error() {
+    *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Last `WorkerSession` failure reason (cleared on successful frame or disable).
+pub(crate) fn last_error() -> Option<String> {
+    LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Parses `VICTORY_VFG_X`: `0` (ready, off) or `2..=6` (total frames shown per rendered frame).
 pub(crate) fn parse_multiplier(value: &str) -> Option<u32> {
@@ -504,13 +518,149 @@ pub(crate) fn shown() -> u32 {
     SHOWN.load(Ordering::Relaxed)
 }
 
+/// Sanitizes text into uppercase glyphs supported by `host/font.rs`.
+pub(crate) fn sanitize_ui_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        let up = ch.to_ascii_uppercase();
+        let mapped = match up {
+            '0'..='9'
+            | 'A'..='Z'
+            | '.'
+            | '/'
+            | '-'
+            | '>'
+            | '<'
+            | '*'
+            | ':'
+            | '_'
+            | '='
+            | '('
+            | ')'
+            | '+'
+            | ','
+            | '!'
+            | '?' => Some(up),
+            '\\' => Some('/'),
+            _ => None,
+        };
+        match mapped {
+            Some(c) => {
+                out.push(c);
+                prev_space = false;
+            }
+            None if !prev_space && !out.is_empty() => {
+                out.push(' ');
+                prev_space = true;
+            }
+            None => {}
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_ui(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        return s.to_owned();
+    }
+    if max_len <= 3 {
+        return s.chars().take(max_len).collect();
+    }
+    let mut out: String = s.chars().take(max_len - 3).collect();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str("...");
+    out
+}
+
+/// Short readable VFG failure summary for `vfg::notice()` and the F1 about-box
+/// (strictly bitmap-font glyphs, <= `max_len` characters).
+pub(crate) fn short_error(reason: &str, max_len: usize) -> String {
+    let upper = reason.to_ascii_uppercase();
+    let summary = if upper.contains("RUNTIME DLLS NOT FOUND") {
+        "VFG DLLS MISSING (GET-NVIDIA-VFG.CMD)".to_owned()
+    } else if upper.contains("CANNOT LOAD") {
+        if let Some(rest) = reason.strip_prefix("Cannot load ") {
+            let path_part = rest.split(": ").next().unwrap_or(rest).trim();
+            let file = Path::new(path_part)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("DLL");
+            format!("DLL LOAD FAILED: {}", sanitize_ui_text(file))
+        } else {
+            "DLL LOAD FAILED".to_owned()
+        }
+    } else if upper.contains("E_OUTOFMEMORY")
+        || upper.contains("0X8007000E")
+        || upper.contains("OUT OF MEMORY")
+    {
+        "VRAM OOM (LOWER RES OR USE FSR 3)".to_owned()
+    } else if upper.contains("COMPUTE CAPABILITY") {
+        match reason.rsplit_once("found ") {
+            Some((_, sm)) => format!("SM {} UNSUPPORTED (NEEDS 7.5+)", sanitize_ui_text(sm)),
+            None => "GPU SM UNSUPPORTED (NEEDS 7.5+)".to_owned(),
+        }
+    } else {
+        sanitize_ui_text(reason)
+    };
+    truncate_ui(&summary, max_len)
+}
+
+/// Ultra-compact failure tag for the F1 `FRAME GENERATION` row (`1X OUT (ERR: ...)`).
+pub(crate) fn short_error_tag(reason: &str, max_len: usize) -> String {
+    let upper = reason.to_ascii_uppercase();
+    let tag = if upper.contains("VRAM OOM")
+        || upper.contains("E_OUTOFMEMORY")
+        || upper.contains("0X8007000E")
+        || upper.contains("OUT OF MEMORY")
+    {
+        "VRAM OOM".to_owned()
+    } else if upper.contains("RUNTIME DLLS NOT FOUND") {
+        "NO DLLS".to_owned()
+    } else if upper.contains("CANNOT LOAD") {
+        "DLL ERR".to_owned()
+    } else if upper.contains("NVVFX_LOAD") {
+        // Pull numeric status code from e.g. "NvVFX_Load (-105, SM 8.6)" -> "LOAD -105".
+        let code = reason
+            .split_once('(')
+            .map(|(_, r)| r.split([',', ')']).next().unwrap_or("").trim())
+            .filter(|c| !c.is_empty());
+        match code {
+            Some(c) => format!("LOAD {}", sanitize_ui_text(c)),
+            None => "LOAD ERR".to_owned(),
+        }
+    } else if upper.contains("COMPUTE CAPABILITY") {
+        match reason.rsplit_once("found ") {
+            Some((_, sm)) => format!("SM {}", sanitize_ui_text(sm)),
+            None => "BAD SM".to_owned(),
+        }
+    } else {
+        sanitize_ui_text(reason)
+    };
+    truncate_ui(&tag, max_len)
+}
+
 /// On-screen / startup notice lines (each <= 52 chars) when VFG is selected.
 pub(crate) fn notice() -> Vec<String> {
+    let err = (!active()).then(last_error).flatten();
+    notice_with(supported(), runtime_dir().is_some(), err.as_deref())
+}
+
+fn notice_with(is_supported: bool, has_files: bool, err: Option<&str>) -> Vec<String> {
     let mut lines = vec!["FRAME GEN TYPE: NVIDIA VFG (F1: OFF / 2X-6X)".to_owned()];
-    if !supported() {
+    if !is_supported {
         lines.push("NVIDIA VFG: REQUIRES NVIDIA RTX + CUDA 12 DRIVER".to_owned());
-    } else if runtime_dir().is_none() {
+    } else if !has_files {
         lines.push("NVIDIA VFG FILES MISSING: RUN GET-NVIDIA-VFG.CMD".to_owned());
+    } else if let Some(reason) = err {
+        const PREFIX: &str = "VFG ERR: ";
+        let detail = short_error(reason, 52 - PREFIX.len());
+        lines.push(format!("{PREFIX}{detail}"));
     }
     lines
 }
@@ -550,6 +700,7 @@ impl Generator {
         if times == 0 {
             self.retire();
             self.attempted = None;
+            clear_last_error();
             return 0;
         }
         // Keep presenting with the current model while the user browses presets in F1.
@@ -566,8 +717,14 @@ impl Generator {
             let desc = unsafe { back.GetDesc() };
             match WorkerSession::start(host, desc, times, preset) {
                 Ok(None) => return 0, // Previous worker is still retiring.
-                Ok(worker) => self.worker = worker,
-                Err(reason) => tracing::warn!(%reason, "Could not start NVIDIA VFG worker"),
+                Ok(worker) => {
+                    clear_last_error();
+                    self.worker = worker;
+                }
+                Err(reason) => {
+                    set_last_error(reason.clone());
+                    tracing::warn!(%reason, "Could not start NVIDIA VFG worker");
+                }
             }
             self.attempted = Some((times, preset));
             return 0;
@@ -582,10 +739,14 @@ impl Generator {
             &mut self.captured_previous,
         ) {
             Ok(count) => {
+                if count > 0 || active() {
+                    clear_last_error();
+                }
                 SHOWN.store(1 + count, Ordering::Relaxed);
                 count
             }
             Err(reason) => {
+                set_last_error(reason.clone());
                 tracing::warn!(%reason, "NVIDIA VFG stopped; presenting rendered frames");
                 self.retire();
                 0
@@ -1217,6 +1378,7 @@ struct Session {
     sequence: u64,
     async_sync: Option<AsyncSync>,
     gpu: CuDevice,
+    sm: (i32, i32),
     context: CuContext,
     private_context: bool,
     stream: CuStream,
@@ -1267,6 +1429,7 @@ impl Session {
             sequence: 0,
             async_sync: None,
             gpu: 0,
+            sm: (0, 0),
             context: ptr::null_mut(),
             private_context: false,
             stream: ptr::null_mut(),
@@ -1343,6 +1506,7 @@ impl Session {
                         "NVIDIA VFG requires compute capability 7.5+ (Turing/RTX or newer); found {major}.{minor}"
                     ));
                 }
+                self.sm = (major, minor);
                 self.private_context = resolve_isolated_context(
                     self.params.isolated_ctx,
                     major,
@@ -1654,7 +1818,14 @@ impl Session {
             }
             self.set_image(effect, c"SrcImage0", 0)?;
             self.set_image(effect, c"SrcImage1", 1)?;
-            check_code(unsafe { (self.api.vfx_load)(effect) }, "load NVIDIA VFG model")?;
+            let load_code = unsafe { (self.api.vfx_load)(effect) };
+            if load_code != 0 {
+                let oom = if load_code == -7 || load_code == -202 { ", VRAM OOM" } else { "" };
+                return Err(format!(
+                    "NvVFX_Load ({load_code}, SM {}.{}{oom})",
+                    self.sm.0, self.sm.1
+                ));
+            }
             self.set_image(effect, c"DstImage0", 2)?;
             let multiplier = if self.params.effective_timestep(self.times).is_some() {
                 0
@@ -2270,5 +2441,60 @@ mod tests {
         for line in &lines {
             assert!(line.len() <= 52, "notice line too long ({}): {line}", line.len());
         }
+    }
+
+    #[test]
+    fn vfg_error_storage_formatting_and_notice_fit() {
+        clear_last_error();
+        assert_eq!(last_error(), None);
+        set_last_error("NvVFX_Load (-105, SM 8.6)");
+        assert_eq!(last_error().as_deref(), Some("NvVFX_Load (-105, SM 8.6)"));
+
+        // Notice includes readable error line within 52 columns and valid font glyphs.
+        let lines = notice_with(true, true, last_error().as_deref());
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("NVVFX_LOAD (-105, SM 8.6)"), "{lines:?}");
+        for line in &lines {
+            assert!(line.len() <= 52, "notice line too long ({}): {line}", line.len());
+            for c in line.bytes() {
+                assert_ne!(
+                    super::super::font::glyph(c.to_ascii_uppercase()),
+                    super::super::font::glyph(b'#'),
+                    "unsupported glyph in {line:?}: {}",
+                    c as char
+                );
+            }
+        }
+
+        // Key RTX 3060 Ti / 8 GB failure modes format cleanly for both notice and compact row tag.
+        assert_eq!(short_error_tag("NvVFX_Load (-105, SM 8.6)", 12), "LOAD -105");
+        assert_eq!(short_error_tag("NvVFX_Load (-7, SM 8.6, VRAM OOM)", 12), "VRAM OOM");
+        assert_eq!(
+            short_error_tag("create shared VFG buffer: E_OUTOFMEMORY (0x8007000E)", 12),
+            "VRAM OOM"
+        );
+        assert_eq!(
+            short_error_tag("NVIDIA VFG runtime DLLs not found (run Get-NVIDIA-VFG.cmd)", 12),
+            "NO DLLS"
+        );
+        assert_eq!(
+            short_error_tag("Cannot load C:\\sdk\\NVVideoEffects.dll: module not found", 12),
+            "DLL ERR"
+        );
+        assert_eq!(
+            short_error("Cannot load C:\\sdk\\NVVideoEffects.dll: module not found", 43),
+            "DLL LOAD FAILED: NVVIDEOEFFECTS.DLL"
+        );
+        assert_eq!(
+            short_error(
+                "NVIDIA VFG requires compute capability 7.5+ (Turing/RTX or newer); found 6.1",
+                43
+            ),
+            "SM 6.1 UNSUPPORTED (NEEDS 7.5+)"
+        );
+
+        clear_last_error();
+        assert_eq!(last_error(), None);
+        assert_eq!(notice_with(true, true, None).len(), 1);
     }
 }

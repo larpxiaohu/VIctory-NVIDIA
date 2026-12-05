@@ -1,5 +1,6 @@
 @echo off
-rem One-click GTA VI on VIctory-NVIDIA: 16 GB RAM profile (Series S, no frame generation, lower memory caps). ASCII only.
+rem One-click GTA VI on Xiaohu: 16 GB RAM profile (Series S, no frame generation, lower memory caps). ASCII only.
+rem Tip: double-click Xiaohu-Launcher.cmd for the Xiaohu Launcher window.
 rem   PLAY_16GB.cmd          start with the 16 GB RAM profile
 rem   PLAY_16GB.cmd check    only show paths and what is ready
 rem   PLAY_16GB.cmd report   a short report of the last run (no names or paths), also on the clipboard

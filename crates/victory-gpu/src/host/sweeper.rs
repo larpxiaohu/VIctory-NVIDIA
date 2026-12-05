@@ -2,7 +2,7 @@
 //! priority below normal, in place of the submitting thread
 //! (`VICTORY_SWEEP_OFF_THREAD=1`; off by default).
 //!
-//! Hand-ported from Darner `02c8969`.
+//! Hand-ported from Darner `02c8969` (Darner contributors).
 //!
 //! Why: `Host::submit` swept inline once a second at a moment nothing was in
 //! the air, stalling the submitting thread (and settling flights when
@@ -142,7 +142,9 @@ fn thread() -> bool {
 }
 
 fn run() {
-    crate::cores::keep_off_the_frames_cores("victory-sweep");
+    if !super::affinity::hint_e_cores("victory-sweep") {
+        crate::cores::keep_off_the_frames_cores("victory-sweep");
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
@@ -273,6 +275,39 @@ impl Slices {
 pub(crate) fn slice(step: &'static str) {
     if here() {
         SLICES.with_borrow_mut(|s| s.between(step, SLICE, || std::thread::sleep(YIELD)));
+    }
+}
+
+/// Drops `items` in small batches on the sweep thread (never hold a lock),
+/// yielding via [`slice`] after each batch so large D3D12 COM teardowns do not
+/// monopolize WDDM VidMm or stall hot frame/submit threads. Off the sweep
+/// thread, drops `items` directly with no extra work.
+pub(crate) fn drop_paced<T>(step: &'static str, items: Vec<T>, batch: usize) {
+    if items.is_empty() {
+        return;
+    }
+    if !here() {
+        drop(items);
+        return;
+    }
+    let batch = batch.max(1);
+    let mut iter = items.into_iter();
+    loop {
+        let mut n = 0;
+        for item in iter.by_ref() {
+            drop(item);
+            n += 1;
+            if n >= batch {
+                break;
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        slice(step);
+        if n < batch {
+            break;
+        }
     }
 }
 

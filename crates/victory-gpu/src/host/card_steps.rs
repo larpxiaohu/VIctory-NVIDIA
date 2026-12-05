@@ -200,6 +200,320 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
 /// refused all the same.
 const PLACED_READER: &str = "a step other than a fill done on the card reads what a copy at its place writes";
 
+/// Why a submission with a placed copy reading upload memory from a flight-written source waits.
+const PLACED_SOURCE: &str = "a copy at its place takes on the CPU a source flights write";
+
+/// How `VICTORY_CARD_STEPS=2` handles placed copies whose source or destination
+/// flights in the air may write (`VICTORY_PLACED_WAIT`, hand-ported from FoxHound
+/// `001958d`, `40c316d`, `9e0ed15`):
+/// - unset or `0`: today's path (legacy `by_source` check only);
+/// - `1`: keep card steps, wait only until flights writing those placed copies'
+///   source or destination have landed ([`wait_for_placed`]);
+/// - `refuse`: refuse card steps so the submission takes the full flight wait.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PlacedWait {
+    Off,
+    Narrow,
+    Refuse,
+}
+
+fn parse_placed_wait(v: Option<&str>) -> PlacedWait {
+    parse_placed_wait_for(v, false)
+}
+
+fn parse_placed_wait_for(v: Option<&str>, hw_rt: bool) -> PlacedWait {
+    match v.map(str::trim) {
+        Some("1") => PlacedWait::Narrow,
+        Some("refuse") => PlacedWait::Refuse,
+        Some(_) => PlacedWait::Off,
+        None if hw_rt => PlacedWait::Narrow,
+        None => PlacedWait::Off,
+    }
+}
+
+pub(super) fn placed_wait() -> PlacedWait {
+    static SET: OnceLock<PlacedWait> = OnceLock::new();
+    *SET.get_or_init(|| {
+        parse_placed_wait_for(
+            std::env::var("VICTORY_PLACED_WAIT").ok().as_deref(),
+            crate::hwrt::requested(),
+        )
+    })
+}
+
+static PLACED_WAITS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+static PLACED_WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Breakdown of `PLACED_READER` triggers since the last frame-rate line:
+/// `[read, copy, fill_slot, fill_other, placed_upload]`.
+static PLACED_READER_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn count_placed_wait(why: &'static str) {
+    let mut all = PLACED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|(w, _)| std::ptr::eq(*w, why)) {
+        Some((_, n)) => *n += 1,
+        None => all.push((why, 1)),
+    }
+}
+
+/// Before the submission is prepared: wait only until no flight in the air may
+/// write `ranges` (the source/destination ranges of placed copies that need it).
+pub(super) fn wait_for_placed(ranges: &[(usize, usize)]) {
+    let started = std::time::Instant::now();
+    relay_wait(WHY_READ, |line| !ranges.iter().any(|&(from, to)| touches(&line.written, from, to)));
+    PLACED_WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Deferred `Does::Placed` copies in `does`: any `Placed` whose `src` or `dst`
+/// touches `written`, plus any subsequent `Placed` chained off an earlier
+/// deferred `Placed`'s destination (carrying all upstream root ranges so any
+/// real CPU reader at the end of a chain still waits on the flight that wrote
+/// the root range).
+fn deferred_placed_entries(
+    does: &[Does],
+    written: &[(usize, usize)],
+) -> Vec<(usize, (usize, usize), Vec<(usize, usize)>)> {
+    let mut deferred: Vec<(usize, (usize, usize), Vec<(usize, usize)>)> = Vec::new();
+    for (p, d) in does.iter().enumerate() {
+        let Does::Placed { dst, src, len } = *d else {
+            continue;
+        };
+        if len == 0 {
+            continue;
+        }
+        let from = (src, src + len);
+        let to = (dst, dst + len);
+        let direct = touches(written, from.0, from.1) || touches(written, to.0, to.1);
+        let mut root_ranges: Vec<(usize, usize)> = Vec::new();
+        for &(_, prev_to, ref prev_roots) in &deferred {
+            if meet(prev_to, from) || meet(prev_to, to) {
+                for &r in prev_roots {
+                    if !root_ranges.contains(&r) {
+                        root_ranges.push(r);
+                    }
+                }
+            }
+        }
+        if direct || !root_ranges.is_empty() {
+            if !root_ranges.contains(&from) {
+                root_ranges.push(from);
+            }
+            if !root_ranges.contains(&to) {
+                root_ranges.push(to);
+            }
+            deferred.push((p, to, root_ranges));
+        }
+    }
+    deferred
+}
+
+/// Returns the wait ranges of every deferred `Does::Placed` copy whose
+/// destination is read on the CPU by a later step (`does[p + 1..]`), excluding
+/// GPU-to-GPU chained `Does::Placed` copies (`!placed_from_upload(j)`) and
+/// fills already served directly from the placed copy's GPU shadow
+/// (`fill_served(j)`).
+fn placed_read_ranges_for(
+    does: &[Does],
+    written: &[(usize, usize)],
+    placed_from_upload: impl Fn(usize) -> bool,
+    fill_served: impl Fn(usize) -> bool,
+    count_kinds: bool,
+) -> Vec<(usize, usize)> {
+    let deferred = deferred_placed_entries(does, written);
+    if deferred.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    for &(p, to, ref root_ranges) in &deferred {
+        let mut read = false;
+        let mut mask = 0u8;
+        for (j, r) in does.iter().enumerate().skip(p + 1) {
+            let kind = match *r {
+                Does::Read { from, to: end, .. } if meet((from, end), to) => Some(0usize),
+                Does::Copy { src, len: n, asked: false, .. } if meet((src, src + n), to) => Some(1),
+                Does::Fill { src, len: n, asked: false, to: has_to }
+                    if meet((src, src + n), to) && !fill_served(j) =>
+                {
+                    Some(if has_to { 2 } else { 3 })
+                }
+                Does::Placed { src, len: n, .. } if meet((src, src + n), to) && placed_from_upload(j) => Some(4),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                read = true;
+                mask |= 1u8 << k;
+            }
+        }
+        if read {
+            if count_kinds {
+                for k in 0..5 {
+                    if (mask & (1u8 << k)) != 0 {
+                        PLACED_READER_KINDS[k].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            for &r in root_ranges {
+                if !ranges.contains(&r) {
+                    ranges.push(r);
+                }
+            }
+        }
+    }
+    ranges
+}
+
+/// Returns the `(src..src+len)` and `(dst..dst+len)` ranges of every `Does::Placed`
+/// copy whose source or destination flights may write and whose destination is read
+/// on the CPU by a later step (`does[p + 1..]`).
+#[cfg(test)]
+fn placed_read_ranges(does: &[Does], written: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    placed_read_ranges_for(does, written, |_| true, |_| false, false)
+}
+
+/// Under `PlacedWait::Narrow`, finds unasked (`asked == false`, `to == true`)
+/// constant-buffer `FillTo::Slot` fills behind a deferred `Does::Placed` copy
+/// that can be pointed directly at the placed copy's GPU destination shadow
+/// via [`show_placed`] — eliminating `PLACED_READER` flight waits with zero
+/// extra GPU copy and full bit-exactness.
+fn serve_unasked_placed_fills(
+    written: &[(usize, usize)],
+    runs: &[&HostList],
+    does: &[Does],
+    steps: &[(usize, usize)],
+    destination: &impl Fn(usize) -> Option<FillTo>,
+) -> Vec<(usize, usize)> {
+    const ALIGN: u64 = 256;
+    if does.iter().any(|d| matches!(d, Does::Run)) {
+        return Vec::new();
+    }
+    let deferred = deferred_placed_entries(does, written);
+    if deferred.is_empty() {
+        return Vec::new();
+    }
+    let mut copy_writes: Vec<(usize, usize)> = Vec::new();
+    let mut all_placed: Vec<(usize, (usize, usize))> = Vec::new();
+    for (i, d) in does.iter().enumerate() {
+        match *d {
+            Does::Copy { dst, len, .. } if len > 0 => copy_writes.push((dst, dst + len)),
+            Does::Placed { dst, len, .. } if len > 0 => all_placed.push((i, (dst, dst + len))),
+            _ => {}
+        }
+    }
+    let mut extra = Vec::new();
+    for (i, d) in does.iter().enumerate() {
+        let Does::Fill { src, len, asked: false, to: true } = *d else {
+            continue;
+        };
+        if len == 0 {
+            continue;
+        }
+        let reads = (src, src + len);
+        // Must be preceded by a placed copy that writes all of `reads` (the last one before `i`).
+        let Some(&(p, to)) = all_placed.iter().rev().find(|&&(p, to)| p < i && meet(to, reads)) else {
+            continue;
+        };
+        if to.0 > reads.0 || reads.1 > to.1 {
+            continue;
+        }
+        // Only needed when `p` is actually deferred (otherwise CPU `prepare(true)` writes title memory).
+        if !deferred.iter().any(|&(dp, ..)| dp == p) {
+            continue;
+        }
+        // No `Does::Copy` anywhere in the submission may write `reads` (guarantees `i` is never
+        // pulled into `plan_with`'s `chosen` and `own.list`/CPU never overwrites `reads`).
+        if copy_writes.iter().any(|&cw| meet(cw, reads)) {
+            continue;
+        }
+        // No later `Does::Placed` in the submission may overwrite `reads` in `p.shadow.buffer`
+        // before `i`'s draw executes.
+        if all_placed.iter().any(|&(q, qto)| q > i && meet(qto, reads)) {
+            continue;
+        }
+        // Must have a dedicated constant-buffer descriptor slot.
+        if !matches!(destination(i), Some(FillTo::Slot(..))) {
+            continue;
+        }
+        // Validate exact `show_placed` invariants up front so serving never causes a refusal.
+        let view = (len as u64).min(64 << 10).next_multiple_of(ALIGN);
+        let ok = runs
+            .iter()
+            .find(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[p].0)
+            .is_some_and(|list| match list.deferred().copies.get(steps[p].1) {
+                Some(Step::Placed(placed)) => {
+                    !matches!(placed.waits(written), place::Waits::Yes)
+                        && !placed.shadow.in_place()
+                        && placed.shadow.gpu(src as u64).is_multiple_of(ALIGN)
+                        && placed.shadow.offset(src as u64) + view <= placed.shadow.width()
+                }
+                _ => false,
+            });
+        if ok {
+            extra.push((i, p));
+        }
+    }
+    extra
+}
+
+/// Evaluates `PLACED_SOURCE` and `PLACED_READER` hazards for a submission.
+/// Returns `Ok((ranges_to_wait, reason))` or `Err(refusal)` in `Refuse` mode.
+fn check_placed_hazards(
+    runs: &[&HostList],
+    does: &[Does],
+    steps: &[(usize, usize)],
+    written: &[(usize, usize)],
+    mode: PlacedWait,
+    extra_served: &[(usize, usize)],
+) -> Result<(Vec<(usize, usize)>, Option<&'static str>), &'static str> {
+    let diag = crate::flicker_diag::on();
+    if mode == PlacedWait::Off && !diag {
+        return Ok((Vec::new(), None));
+    }
+    let mut ranges = Vec::new();
+    let mut why: Option<&'static str> = None;
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Placed(p) = step
+                && matches!(p.waits(written), super::place::Waits::Yes)
+            {
+                if diag {
+                    crate::flicker_diag::note_placed_source();
+                }
+                if mode == PlacedWait::Refuse {
+                    return Err(PLACED_SOURCE);
+                }
+                if mode == PlacedWait::Narrow {
+                    ranges.push((p.src, p.src + p.len));
+                    ranges.push((p.dst, p.dst + p.len));
+                    why = Some(PLACED_SOURCE);
+                }
+            }
+        }
+    }
+    let placed_from_upload = |j: usize| -> bool {
+        let (list_ptr, step_idx) = steps[j];
+        runs.iter()
+            .find(|l| std::ptr::from_ref::<HostList>(l) as usize == list_ptr)
+            .is_some_and(|list| match list.deferred().copies.get(step_idx) {
+                Some(Step::Placed(p)) => p.from_upload(),
+                _ => true,
+            })
+    };
+    let fill_served = |j: usize| extra_served.iter().any(|&(fi, _)| fi == j);
+    let read = placed_read_ranges_for(does, written, placed_from_upload, fill_served, mode == PlacedWait::Narrow);
+    if !read.is_empty() {
+        if diag {
+            crate::flicker_diag::note_placed_reader();
+        }
+        if mode == PlacedWait::Refuse {
+            return Err(PLACED_READER);
+        }
+        if mode == PlacedWait::Narrow {
+            ranges.extend(read);
+            why.get_or_insert(PLACED_READER);
+        }
+    }
+    Ok((ranges, why))
+}
+
 /// Whether a step reads the destination of a copy at its place whose source or destination
 /// flights may write: title memory does not hold that copy's bytes until they have landed
 /// (`place::Placed`), so a texture, expanded vertices, a buffer copy or a fill that reads them
@@ -778,8 +1092,15 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
         return None;
     }
     // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
+    let first = if super::submit_steps_fast() {
+        runs.iter().position(|l| l.has_placed.load(std::sync::atomic::Ordering::Relaxed))?
+    } else {
+        runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?
+    };
     if first + 1 == runs.len() {
+        return None;
+    }
+    if super::submit_v2_steps() && !cut_for_may_conflict(&runs[first..]) {
         return None;
     }
     let written = line().written.clone();
@@ -842,11 +1163,83 @@ fn fill_lookup() -> bool {
     crate::asked_for!("VICTORY_CARD_FILL_LOOKUP")
 }
 
+/// Necessary-condition prefilter for [`cut_for`] (`VICTORY_SUBMIT_HOTPATH_V2=1`):
+/// `plan_with` with `by_order = true` can return `Err(BEHIND_PLACED)` only if
+/// some `Step::Placed` is followed by a later `Step::Fill` reading its
+/// destination or a later `Step::Copy` reading its destination or writing its
+/// destination/source. When no such overlap exists across `runs`, `cut_for` is
+/// guaranteed to return `None` without locking `line()`, scanning `blocked_by`,
+/// or allocating `does`/`steps`.
+fn cut_for_may_conflict(runs: &[&HostList]) -> bool {
+    let mut stack = [(0usize, 0usize, 0usize, 0usize); 16];
+    let mut stack_len = 0usize;
+    let mut extra: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut dst_min = usize::MAX;
+    let mut dst_max = 0usize;
+    let mut both_min = usize::MAX;
+    let mut both_max = 0usize;
+
+    for list in runs {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
+            match step {
+                Step::Placed(p) => {
+                    if p.len == 0 {
+                        continue;
+                    }
+                    let d0 = p.dst;
+                    let d1 = p.dst.saturating_add(p.len);
+                    let s0 = p.src;
+                    let s1 = p.src.saturating_add(p.len);
+                    let entry = (d0, d1, s0, s1);
+                    if stack_len < stack.len() {
+                        stack[stack_len] = entry;
+                        stack_len += 1;
+                    } else {
+                        extra.push(entry);
+                    }
+                    dst_min = dst_min.min(d0);
+                    dst_max = dst_max.max(d1);
+                    both_min = both_min.min(d0).min(s0);
+                    both_max = both_max.max(d1).max(s1);
+                }
+                Step::Fill(_, src, len, _) if stack_len > 0 && *len > 0 => {
+                    let r0 = *src;
+                    let r1 = src.saturating_add(*len);
+                    if r0 < dst_max && dst_min < r1 {
+                        if stack[..stack_len].iter().any(|&(d0, d1, _, _)| r0 < d1 && d0 < r1)
+                            || extra.iter().any(|&(d0, d1, _, _)| r0 < d1 && d0 < r1)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                &Step::Copy(dst, src, len) if stack_len > 0 && len > 0 => {
+                    let r0 = src;
+                    let r1 = src.saturating_add(len);
+                    let w0 = dst;
+                    let w1 = dst.saturating_add(len);
+                    if (r0 < dst_max && dst_min < r1) || (w0 < both_max && both_min < w1) {
+                        let hits = |&(d0, d1, s0, s1): &(usize, usize, usize, usize)| {
+                            (r0 < d1 && d0 < r1) || (w0 < d1 && d0 < w1) || (w0 < s1 && s0 < w1)
+                        };
+                        if stack[..stack_len].iter().any(hits) || extra.iter().any(hits) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Fills-only fast path in [`plan_with`] and indexed per-fill op building
-/// without per-fill `Arc<Shadow>` clones (`VICTORY_CARD_PLAN_FAST=1`, off by
-/// default; unset keeps the existing path untouched).
+/// without per-fill `Arc<Shadow>` clones (`VICTORY_CARD_PLAN_FAST=1` or
+/// `VICTORY_SUBMIT_HOTPATH_V2=1`; unset keeps the existing path untouched).
 fn plan_fast() -> bool {
-    crate::asked_for!("VICTORY_CARD_PLAN_FAST")
+    crate::asked_for!("VICTORY_CARD_PLAN_FAST") || super::submit_v2_steps()
 }
 
 /// Fast overlap check against sorted disjoint `written` ranges with precomputed
@@ -895,6 +1288,15 @@ enum ScanOutcome {
     Err(&'static str),
 }
 
+/// Coalesced `CopyBufferRegion` run emitted by [`coalesce_fill_places`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CopyRun {
+    pub(super) shadow: u32,
+    pub(super) src: usize,
+    pub(super) at: u64,
+    pub(super) len: u64,
+}
+
 /// Reusable `Copy`-only scratch buffers for [`Host::take_steps_fast`] (no `Arc`
 /// or D3D12 handle is ever retained across calls).
 #[derive(Default)]
@@ -907,6 +1309,8 @@ struct PlanScratch {
     seen: HashMap<(usize, usize), (u32, u32)>,
     room: HashMap<usize, ()>,
     shadow_spans: Vec<(usize, usize)>,
+    place_order: Vec<u32>,
+    copy_runs: Vec<CopyRun>,
 }
 
 impl PlanScratch {
@@ -919,6 +1323,8 @@ impl PlanScratch {
         self.seen.clear();
         self.room.clear();
         self.shadow_spans.clear();
+        self.place_order.clear();
+        self.copy_runs.clear();
     }
 
     fn trim_if_huge(&mut self) {
@@ -946,6 +1352,12 @@ impl PlanScratch {
         }
         if self.shadow_spans.capacity() > CAP_LIMIT {
             self.shadow_spans = Vec::new();
+        }
+        if self.place_order.capacity() > CAP_LIMIT {
+            self.place_order = Vec::new();
+        }
+        if self.copy_runs.capacity() > CAP_LIMIT {
+            self.copy_runs = Vec::new();
         }
     }
 }
@@ -2260,6 +2672,132 @@ fn record_fills_only(
     }
 }
 
+/// Zero-bloat 256-byte-aligned coalescing of fills-only staging [`Place`]s
+/// (`VICTORY_SUBMIT_HOTPATH_V2=1`): groups places from the same shadow whose
+/// source offsets are 256-byte congruent and contiguous/overlapping within the
+/// already-reserved 256-byte alignment padding into a single [`CopyRun`].
+///
+/// Invariant: total staging bytes returned is strictly `<=` unmerged `end <= BETWEEN`,
+/// every `place.at` remains 256-byte aligned, and `[place.at .. place.at + place.len)`
+/// receives the exact bytes of `[place.src .. place.src + place.len)` from `shadow.buffer`.
+pub(super) fn coalesce_fill_places(
+    places: &mut [Place],
+    ops: &mut [FastOp],
+    order: &mut Vec<u32>,
+    runs: &mut Vec<CopyRun>,
+) -> u64 {
+    order.clear();
+    order.extend(0..places.len() as u32);
+    order.sort_unstable_by(|&a, &b| {
+        let pa = &places[a as usize];
+        let pb = &places[b as usize];
+        pa.shadow
+            .cmp(&pb.shadow)
+            .then(pa.src.cmp(&pb.src))
+            .then(pb.len.cmp(&pa.len))
+    });
+    runs.clear();
+    let mut end = 0u64;
+    let mut i = 0usize;
+    let n = order.len();
+    while i < n {
+        let p0 = places[order[i] as usize];
+        let run_shadow = p0.shadow;
+        let run_src = p0.src;
+        let mut run_end = p0.src + p0.len;
+        let run_at = end;
+        places[order[i] as usize].at = run_at;
+        let mut j = i + 1;
+        while j < n {
+            let pk = places[order[j] as usize];
+            if pk.shadow != run_shadow {
+                break;
+            }
+            let delta = pk.src - run_src;
+            let aligned_span = (run_end - run_src).next_multiple_of(256);
+            if !delta.is_multiple_of(256) || delta > aligned_span {
+                break;
+            }
+            places[order[j] as usize].at = run_at + delta as u64;
+            run_end = run_end.max(pk.src + pk.len);
+            j += 1;
+        }
+        let run_len = (run_end - run_src) as u64;
+        runs.push(CopyRun {
+            shadow: run_shadow,
+            src: run_src,
+            at: run_at,
+            len: run_len,
+        });
+        end = (run_at + run_len).next_multiple_of(256);
+        i = j;
+    }
+    for op in ops.iter_mut() {
+        op.at = places[op.place as usize].at as u32;
+    }
+    end
+}
+
+/// Coalesced variant of [`record_fills_only`]: issues one `CopyBufferRegion`
+/// per merged [`CopyRun`] instead of one per individual fill, preserving the
+/// exact UAV barrier and deduplicated resource transition barriers.
+fn record_fills_coalesced(
+    list: &ID3D12GraphicsCommandList,
+    between: &ID3D12Resource,
+    shadows: &[Arc<Shadow>],
+    runs: &[CopyRun],
+) {
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    let uav = [D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }];
+    // SAFETY: an open list; live buffers, and every `CopyRun` span lies inside
+    // its shadow buffer (`min_src..max_end`) and inside `between` (`<= BETWEEN`).
+    unsafe {
+        list.ResourceBarrier(&uav);
+        if shadows.len() == 1 && !runs.is_empty() {
+            let s = &shadows[0];
+            for r in runs {
+                list.CopyBufferRegion(between, r.at, &s.buffer, s.offset(r.src as u64), r.len);
+            }
+            let barriers = [
+                transition(between, dest, constants),
+                transition(&s.buffer, source, common),
+            ];
+            list.ResourceBarrier(&barriers);
+        } else {
+            let mut seen_raw: Vec<*mut std::ffi::c_void> = Vec::with_capacity(shadows.len());
+            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(shadows.len() + 1);
+            barriers.push(transition(between, dest, constants));
+            let mut seen_mask = 0u64;
+            for r in runs {
+                let s_idx = r.shadow as usize;
+                let s = &shadows[s_idx];
+                list.CopyBufferRegion(between, r.at, &s.buffer, s.offset(r.src as u64), r.len);
+                if s_idx >= 64 || (seen_mask & (1u64 << s_idx)) == 0 {
+                    if s_idx < 64 {
+                        seen_mask |= 1u64 << s_idx;
+                    }
+                    let raw = s.buffer.as_raw();
+                    if !seen_raw.contains(&raw) {
+                        seen_raw.push(raw);
+                        barriers.push(transition(&s.buffer, source, common));
+                    }
+                }
+            }
+            list.ResourceBarrier(&barriers);
+        }
+    }
+}
+
 /// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
 struct Own {
     list: HostList,
@@ -2273,6 +2811,25 @@ unsafe impl Send for Own {}
 
 /// Those that have landed: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+
+fn trim_pool_vec<T>(pool: &mut Vec<T>, keep: usize) -> Vec<T> {
+    if pool.len() <= keep {
+        return Vec::new();
+    }
+    pool.split_off(keep)
+}
+
+/// Releases excess landed `Own` lists (each holding a 4 MiB `BETWEEN` VRAM
+/// buffer) outside the lock under VRAM pressure (`VICTORY_VRAM_TIGHT=1`).
+pub(super) fn trim_pool(keep: usize) -> usize {
+    let excess = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        trim_pool_vec(&mut pool, keep)
+    };
+    let n = excess.len();
+    crate::host::sweeper::drop_paced("the blocks' room", excess, 2);
+    n
+}
 
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, submissions that waited instead, refused by a check, and fills that read where a
@@ -2362,11 +2919,18 @@ pub(super) struct Taken {
     own: Own,
     steps: TakenSteps,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    /// Source/destination ranges of placed copies requiring a narrow flight wait
+    /// (`VICTORY_PLACED_WAIT=1`).
+    placed_wait: Vec<(usize, usize)>,
 }
 
 impl Taken {
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
+    }
+
+    pub(super) fn placed_wait(&self) -> &[(usize, usize)] {
+        &self.placed_wait
     }
 
     /// Whether step `i` of `list` is done by this.
@@ -2390,6 +2954,15 @@ impl Taken {
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
         POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+    }
+
+    /// As [`Self::landed`], returning the list's [`Deferred`] so its COM
+    /// resources and step closures drop off `victory-relay` after waking waiters
+    /// (`VICTORY_RELAY_HITCH_FIX=1` or `VICTORY_REMAP_FAST=1`).
+    pub(super) fn landed_deferred(self) -> Deferred {
+        let deferred = std::mem::take(&mut *self.own.list.deferred());
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        deferred
     }
 }
 
@@ -2457,7 +3030,8 @@ impl Host {
     fn take_steps_fast(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let serve = placed_fills();
-        let bail_on_placed = serve || placed_reads();
+        let pw_mode = placed_wait();
+        let bail_on_placed = serve || placed_reads() || pw_mode != PlacedWait::Off || crate::flicker_diag::on();
         let mut guard = ScratchGuard::take();
         let outcome = {
             let _walk = crate::cpu_counts::wall::span("walk: card steps does_of");
@@ -2527,9 +3101,22 @@ impl Host {
                         meta.end
                     )
                 });
+                let v2_steps = super::submit_v2_steps();
                 if !guard.scratch.ops.is_empty() {
                     if !meta.has_buf && !meta.skipped_none {
-                        record_fills_only(&own.list.list, &own.between, &meta.shadows, &guard.scratch.places);
+                        if v2_steps && guard.scratch.places.len() >= 2 {
+                            let s = &mut guard.scratch;
+                            let coalesced_end = coalesce_fill_places(
+                                &mut s.places,
+                                &mut s.ops,
+                                &mut s.place_order,
+                                &mut s.copy_runs,
+                            );
+                            debug_assert!(coalesced_end <= BETWEEN);
+                            record_fills_coalesced(&own.list.list, &own.between, &meta.shadows, &s.copy_runs);
+                        } else {
+                            record_fills_only(&own.list.list, &own.between, &meta.shadows, &guard.scratch.places);
+                        }
                     } else {
                         let mut emitted = vec![false; guard.scratch.places.len()];
                         let mut reads = Vec::with_capacity(guard.scratch.places.len());
@@ -2554,7 +3141,13 @@ impl Host {
                 let gpu = unsafe { own.between.GetGPUVirtualAddress() };
                 spent.next("steps on the card: the slots");
                 let ops = &guard.scratch.ops;
-                let parts = if ops.len() < 256 { 1 } else { 8 };
+                let parts = if v2_steps {
+                    if ops.len() < 64 { 1 } else { (ops.len() / 48).clamp(2, 6) }
+                } else if ops.len() < 256 {
+                    1
+                } else {
+                    8
+                };
                 let together = slots_together();
                 crate::land::each_under(parts, &|part| {
                     let mine = ops.iter().filter_map(|op| match op.to {
@@ -2564,7 +3157,11 @@ impl Host {
                         _ => None,
                     });
                     if together {
-                        crate::descriptor::constant_slots(&own.between, mine);
+                        if v2_steps {
+                            crate::descriptor::constant_slots_v2(&own.between, gpu, mine);
+                        } else {
+                            crate::descriptor::constant_slots(&own.between, mine);
+                        }
                     } else {
                         for (heap, index, at, len) in mine {
                             crate::descriptor::constant_slot(heap, index, &own.between, at, len);
@@ -2581,8 +3178,9 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 noted_fast_slices(&meta.shadows, &guard.scratch.places, ops);
                 let steps = TakenSteps::from_asked(runs, &guard.scratch.asked);
+                own.list.note_buffer_write();
                 spent.end();
-                return Ok(Some(Taken { own, steps, copied: Vec::new() }));
+                return Ok(Some(Taken { own, steps, copied: Vec::new(), placed_wait: Vec::new() }));
             }
             ScanOutcome::Fallback => {}
         }
@@ -2600,7 +3198,14 @@ impl Host {
             fill_to(runs, steps[i])
         };
         let by_source = !serve && placed_reads() && read_behind_placed(&mut does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
+        let extra_served = if pw_mode == PlacedWait::Narrow {
+            serve_unasked_placed_fills(written, runs, &does, &steps, &destination)
+        } else {
+            Vec::new()
+        };
+        let (placed_wait_ranges, placed_wait_why) =
+            check_placed_hazards(runs, &does, &steps, written, pw_mode, &extra_served)?;
+        if pw_mode == PlacedWait::Off && by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
         }
         let mut served = Vec::new();
@@ -2608,8 +3213,14 @@ impl Host {
             let _walk = crate::cpu_counts::wall::span("card steps: plan_with");
             plan_with_fast_flag(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served)
         }?;
+        if !extra_served.is_empty() {
+            served.extend(extra_served);
+        }
         if chosen.is_empty() && served.is_empty() {
             return Ok(None);
+        }
+        if let Some(why) = placed_wait_why {
+            count_placed_wait(why);
         }
         let shown = show_placed(written, runs, &does, &steps, &served, destination)?;
         spent.next("steps on the card: what holds their bytes");
@@ -2714,7 +3325,14 @@ impl Host {
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
-        let parts = if plan.ops.len() < 256 { 1 } else { 8 };
+        let v2_steps = super::submit_v2_steps();
+        let parts = if v2_steps {
+            if plan.ops.len() < 64 { 1 } else { (plan.ops.len() / 48).clamp(2, 6) }
+        } else if plan.ops.len() < 256 {
+            1
+        } else {
+            8
+        };
         let together = slots_together();
         crate::land::each_under(parts, &|part| {
             let mine = plan.ops.iter().filter_map(|op| match op.to {
@@ -2724,7 +3342,11 @@ impl Host {
                 _ => None,
             });
             if together {
-                crate::descriptor::constant_slots(&own.between, mine);
+                if v2_steps {
+                    crate::descriptor::constant_slots_v2(&own.between, gpu, mine);
+                } else {
+                    crate::descriptor::constant_slots(&own.between, mine);
+                }
             } else {
                 for (heap, index, at, len) in mine {
                     crate::descriptor::constant_slot(heap, index, &own.between, at, len);
@@ -2749,11 +3371,13 @@ impl Host {
         SERVED.fetch_add(shown.len() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted_fast_slices(&plan.shadows, &plan.places, &plan.ops);
+        own.list.note_buffer_write();
         spent.end();
         Ok(Some(Taken {
             own,
             steps: TakenSteps::from_pairs(chosen.iter().map(|&(i, _)| steps[i]).chain(served.iter().map(|&(i, _)| steps[i]))),
             copied,
+            placed_wait: placed_wait_ranges,
         }))
     }
 
@@ -2774,14 +3398,28 @@ impl Host {
             fill_to(runs, steps[i])
         };
         let serve = placed_fills();
+        let pw_mode = placed_wait();
         let by_source = !serve && placed_reads() && read_behind_placed(&mut does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
+        let extra_served = if pw_mode == PlacedWait::Narrow {
+            serve_unasked_placed_fills(written, runs, &does, &steps, &destination)
+        } else {
+            Vec::new()
+        };
+        let (placed_wait_ranges, placed_wait_why) =
+            check_placed_hazards(runs, &does, &steps, written, pw_mode, &extra_served)?;
+        if pw_mode == PlacedWait::Off && by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
         }
         let mut served = Vec::new();
         let chosen = { let _walk = crate::cpu_counts::wall::span("card steps: plan_with"); plan_with(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served) }?;
+        if !extra_served.is_empty() {
+            served.extend(extra_served);
+        }
         if chosen.is_empty() && served.is_empty() {
             return Ok(None);
+        }
+        if let Some(why) = placed_wait_why {
+            count_placed_wait(why);
         }
         // The fills given a copy at its place's bytes: the slot, and where in
         // that copy's host copy on the card they are. Checked before anything
@@ -2991,11 +3629,13 @@ impl Host {
         SERVED.fetch_add(shown.len() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
+        own.list.note_buffer_write();
         spent.end();
         Ok(Some(Taken {
             own,
             steps: TakenSteps::Set(chosen.iter().map(|&(i, _)| steps[i]).chain(served.iter().map(|&(i, _)| steps[i])).collect()),
             copied,
+            placed_wait: placed_wait_ranges,
         }))
     }
 
@@ -3066,6 +3706,19 @@ pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
     }
+    let waits = std::mem::take(&mut *PLACED_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let waited_ms = PLACED_WAITED_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let [k_read, k_copy, k_fill_slot, k_fill_other, k_placed_up] =
+        PLACED_READER_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if !waits.is_empty() || waited_ms > 0.0 {
+        let all: Vec<String> = waits.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
+        tracing::info!(
+            "submissions whose steps the card took that waited only for the flights of a copy at its place, per frame \
+             (VICTORY_PLACED_WAIT={:?}): {}; {waited_ms:.2} ms waited [readers: read={k_read} copy={k_copy} fill_slot={k_fill_slot} fill_other={k_fill_other} placed_up={k_placed_up}]",
+            placed_wait(),
+            if all.is_empty() { "none".to_owned() } else { all.join("; ") }
+        );
+    }
     let refusals = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()));
     if !refusals.is_empty() {
         let all: Vec<String> = refusals.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
@@ -3083,9 +3736,9 @@ pub(super) fn log(frames: f64) {
         d[4],
     );
     let served = SERVED.swap(0, Ordering::Relaxed) as f64 / frames;
-    if placed_fills() {
+    if placed_fills() || served > 0.0 {
         tracing::info!(
-            "fills behind a copy at its place shown that copy's bytes on the card, per frame (VICTORY_PLACED_FILLS=1): {served:.2}"
+            "fills behind a copy at its place shown that copy's bytes on the card, per frame: {served:.2}"
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -3109,6 +3762,125 @@ pub(super) fn log(frames: f64) {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum TestDoes {
+    Copy { dst: usize, src: usize, len: usize, asked: bool },
+    Fill { src: usize, len: usize, asked: bool, to: bool },
+    Read { from: usize, to: usize, asked: bool },
+    Placed { dst: usize, src: usize, len: usize },
+    Run,
+}
+
+#[cfg(test)]
+pub(super) fn test_cut_for_prefilter_vs_plan(raw: &[TestDoes]) -> (bool, bool) {
+    let does: Vec<Does> = raw
+        .iter()
+        .map(|&d| match d {
+            TestDoes::Copy { dst, src, len, asked } => Does::Copy { dst, src, len, asked },
+            TestDoes::Fill { src, len, asked, to } => Does::Fill { src, len, asked, to },
+            TestDoes::Read { from, to, asked } => Does::Read { from, to, asked },
+            TestDoes::Placed { dst, src, len } => Does::Placed { dst, src, len },
+            TestDoes::Run => Does::Run,
+        })
+        .collect();
+    // Exact mirror of `cut_for_may_conflict` on `Does`.
+    let mut stack = [(0usize, 0usize, 0usize, 0usize); 16];
+    let mut stack_len = 0usize;
+    let mut extra: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut dst_min = usize::MAX;
+    let mut dst_max = 0usize;
+    let mut both_min = usize::MAX;
+    let mut both_max = 0usize;
+    let mut may_conflict = false;
+    for &d in &does {
+        match d {
+            Does::Placed { dst, src, len } => {
+                if len == 0 {
+                    continue;
+                }
+                let entry = (dst, dst.saturating_add(len), src, src.saturating_add(len));
+                if stack_len < stack.len() {
+                    stack[stack_len] = entry;
+                    stack_len += 1;
+                } else {
+                    extra.push(entry);
+                }
+                dst_min = dst_min.min(entry.0);
+                dst_max = dst_max.max(entry.1);
+                both_min = both_min.min(entry.0).min(entry.2);
+                both_max = both_max.max(entry.1).max(entry.3);
+            }
+            Does::Fill { src, len, .. } if stack_len > 0 && len > 0 => {
+                let (r0, r1) = (src, src.saturating_add(len));
+                if r0 < dst_max && dst_min < r1
+                    && (stack[..stack_len].iter().any(|&(d0, d1, _, _)| r0 < d1 && d0 < r1)
+                        || extra.iter().any(|&(d0, d1, _, _)| r0 < d1 && d0 < r1))
+                {
+                    may_conflict = true;
+                    break;
+                }
+            }
+            Does::Copy { dst, src, len, .. } if stack_len > 0 && len > 0 => {
+                let (r0, r1) = (src, src.saturating_add(len));
+                let (w0, w1) = (dst, dst.saturating_add(len));
+                if (r0 < dst_max && dst_min < r1) || (w0 < both_max && both_min < w1) {
+                    let hits = |&(d0, d1, s0, s1): &(usize, usize, usize, usize)| {
+                        (r0 < d1 && d0 < r1) || (w0 < d1 && d0 < w1) || (w0 < s1 && s0 < w1)
+                    };
+                    if stack[..stack_len].iter().any(hits) || extra.iter().any(hits) {
+                        may_conflict = true;
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut behind = None;
+    let plan_behind =
+        plan_with_general(&does, 2, true, false, &mut behind, &mut Vec::new()) == Err(BEHIND_PLACED);
+    (may_conflict, plan_behind)
+}
+
+#[cfg(test)]
+pub(super) fn test_coalesce_fill_places(
+    raw_places: &[(u32, usize, usize)],
+    op_place_indices: &[u32],
+) -> (Vec<(u32, usize, usize, u64)>, Vec<(u32, u32)>, Vec<CopyRun>, u64, u64) {
+    let mut places = Vec::with_capacity(raw_places.len());
+    let mut unmerged_end = 0u64;
+    for &(shadow, src, len) in raw_places {
+        let at = unmerged_end;
+        unmerged_end = (unmerged_end + len as u64).next_multiple_of(256);
+        places.push(Place {
+            shadow,
+            src,
+            len,
+            at,
+            level: 0,
+            used: true,
+        });
+    }
+    let mut ops: Vec<FastOp> = op_place_indices
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| FastOp {
+            place: p,
+            len: places[p as usize].len as u32,
+            at: places[p as usize].at as u32,
+            level: 0,
+            to: FastTo::Slot(1, i as u32),
+        })
+        .collect();
+    let mut order = Vec::new();
+    let mut runs = Vec::new();
+    let coalesced_end = coalesce_fill_places(&mut places, &mut ops, &mut order, &mut runs);
+    let out_places = places.iter().map(|p| (p.shadow, p.src, p.len, p.at)).collect();
+    let out_ops = ops.iter().map(|op| (op.place, op.at)).collect();
+    (out_places, out_ops, runs, unmerged_end, coalesced_end)
 }
 
 #[cfg(test)]
@@ -5152,5 +5924,110 @@ mod tests {
         for list in lists {
             list.close();
         }
+    }
+
+    #[test]
+    fn trim_pool_vec_keeps_warm_floor_and_returns_excess() {
+        let mut pool = vec![1u32, 2, 3, 4, 5, 6];
+        let excess = trim_pool_vec(&mut pool, 2);
+        assert_eq!(pool, vec![1, 2]);
+        assert_eq!(excess, vec![3, 4, 5, 6]);
+        assert!(trim_pool_vec(&mut pool, 2).is_empty());
+    }
+
+    #[test]
+    fn placed_wait_env_defaults_off_and_parses_modes() {
+        assert_eq!(parse_placed_wait(None), PlacedWait::Off);
+        assert_eq!(parse_placed_wait(Some("")), PlacedWait::Off);
+        assert_eq!(parse_placed_wait(Some("0")), PlacedWait::Off);
+        assert_eq!(parse_placed_wait(Some("1")), PlacedWait::Narrow);
+        assert_eq!(parse_placed_wait(Some("refuse")), PlacedWait::Refuse);
+        assert_eq!(parse_placed_wait(Some(" refuse ")), PlacedWait::Refuse);
+    }
+
+    #[test]
+    fn rt_stalls_v2_placed_wait_defaults_narrow_under_hw_rt_and_allows_rollback() {
+        assert_eq!(parse_placed_wait_for(None, false), PlacedWait::Off);
+        assert_eq!(parse_placed_wait_for(None, true), PlacedWait::Narrow);
+        assert_eq!(parse_placed_wait_for(Some("0"), true), PlacedWait::Off);
+        assert_eq!(parse_placed_wait_for(Some("refuse"), true), PlacedWait::Refuse);
+    }
+
+    #[test]
+    fn placed_read_ranges_only_counts_cpu_readers_after_placed_copy() {
+        let written = [(0x1000, 0x2000)];
+        // Fill ahead of placed copy reads old memory: must not wait.
+        let ahead = [
+            Does::Fill { src: 0x3000, len: 0x100, asked: false, to: true },
+            Does::Placed { dst: 0x3000, src: 0x1000, len: 0x200 },
+        ];
+        assert!(placed_read_ranges(&ahead, &written).is_empty());
+
+        // CPU fill behind placed copy whose source is flight-written: must wait for src & dst.
+        let behind_cpu = [
+            Does::Placed { dst: 0x3000, src: 0x1000, len: 0x200 },
+            Does::Fill { src: 0x3080, len: 0x80, asked: false, to: true },
+        ];
+        assert_eq!(placed_read_ranges(&behind_cpu, &written), vec![(0x1000, 0x1200), (0x3000, 0x3200)]);
+
+        // Card-handled fill (`asked: true`) behind placed copy: handled on GPU, no CPU wait.
+        let behind_card = [
+            Does::Placed { dst: 0x3000, src: 0x1000, len: 0x200 },
+            Does::Fill { src: 0x3080, len: 0x80, asked: true, to: true },
+        ];
+        assert!(placed_read_ranges(&behind_card, &written).is_empty());
+
+        // Untouched placed copy: no flight writes src or dst.
+        let untouched = [
+            Does::Placed { dst: 0x3000, src: 0x5000, len: 0x200 },
+            Does::Read { from: 0x3000, to: 0x3100, asked: false },
+        ];
+        assert!(placed_read_ranges(&untouched, &written).is_empty());
+
+        // Upload-memory source rule (`place::waits_for`).
+        use super::super::place::{Waits, waits_for};
+        assert!(matches!(waits_for(0x1000, 0x3000, 0x200, true, &written), Waits::Yes));
+        assert!(matches!(waits_for(0x1000, 0x3000, 0x200, false, &written), Waits::ForReaders));
+        assert!(matches!(waits_for(0x5000, 0x1000, 0x200, true, &written), Waits::ForReaders));
+        assert!(matches!(waits_for(0x5000, 0x3000, 0x200, true, &written), Waits::No));
+    }
+
+    #[test]
+    fn zero_stutter_gpu_placed_chain_and_served_fills_avoid_placed_reader_wait() {
+        let written = [(0x1000, 0x2000)];
+        // Chained GPU-to-GPU placed copies (`from_upload == false`): no CPU reader, zero wait.
+        let gpu_chain = [
+            Does::Placed { dst: 0x3000, src: 0x1000, len: 0x200 },
+            Does::Placed { dst: 0x5000, src: 0x3000, len: 0x200 },
+        ];
+        assert!(placed_read_ranges_for(&gpu_chain, &written, |_| false, |_| false, false).is_empty());
+
+        // If the second placed copy reads from CPU upload memory (`from_upload == true`), it MUST wait.
+        let upload_chain = placed_read_ranges_for(&gpu_chain, &written, |j| j == 1, |_| false, false);
+        assert!(upload_chain.contains(&(0x1000, 0x1200)));
+        assert!(upload_chain.contains(&(0x3000, 0x3200)));
+
+        // If a real CPU reader reads the end of a GPU-to-GPU chain (`0x5000`), it MUST wait
+        // for the upstream flight-written root range (`0x1000..0x1200`) as well!
+        let chain_with_cpu_read = [
+            Does::Placed { dst: 0x3000, src: 0x1000, len: 0x200 },
+            Does::Placed { dst: 0x5000, src: 0x3000, len: 0x200 },
+            Does::Read { from: 0x5040, to: 0x5080, asked: false },
+        ];
+        let wait = placed_read_ranges_for(&chain_with_cpu_read, &written, |_| false, |_| false, false);
+        assert!(wait.contains(&(0x1000, 0x1200)));
+        assert!(wait.contains(&(0x5000, 0x5200)));
+
+        // Unasked CBV fill behind a deferred placed copy: when served on GPU (`fill_served(1) == true`),
+        // zero wait; when NOT served, must wait.
+        let behind_fill = [
+            Does::Placed { dst: 0x3000, src: 0x1000, len: 0x200 },
+            Does::Fill { src: 0x3000, len: 0x100, asked: false, to: true },
+        ];
+        assert!(placed_read_ranges_for(&behind_fill, &written, |_| false, |j| j == 1, false).is_empty());
+        assert_eq!(
+            placed_read_ranges_for(&behind_fill, &written, |_| false, |_| false, false),
+            vec![(0x1000, 0x1200), (0x3000, 0x3200)]
+        );
     }
 }

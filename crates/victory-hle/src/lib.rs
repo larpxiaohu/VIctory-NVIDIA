@@ -11,6 +11,7 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub(crate) mod fast;
 mod host;
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -18,6 +19,7 @@ pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod modules;
+pub mod prompts;
 mod registry;
 pub mod runtime;
 #[cfg(windows)]
@@ -26,6 +28,9 @@ pub mod shutdown;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+/// Atomic discrete-preferring DXGI adapter selection (`host::adapter`).
+#[cfg(windows)]
+pub use victory_gpu::adapter;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
@@ -37,6 +42,39 @@ pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+#[cfg(windows)]
+pub use victory_gpu::shader_key;
+
+/// Emits the one-time privacy-safe build and launch profile line into the
+/// structured log (`victory::startup`).
+#[allow(clippy::too_many_arguments)]
+pub fn log_startup(
+    version: &str,
+    git_rev: &str,
+    profile: &str,
+    console: &str,
+    dlss_asked: bool,
+    dlss_avail: bool,
+    dlss_mode: &str,
+    fg_dlss: bool,
+    fg_fsr: bool,
+    fg_vfg: bool,
+) {
+    tracing::info!(
+        target: "victory::startup",
+        version,
+        git_rev,
+        profile,
+        console,
+        dlss_asked,
+        dlss_avail,
+        dlss_mode,
+        fg_dlss,
+        fg_fsr,
+        fg_vfg,
+        "victory build and launch profile"
+    );
+}
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -163,5 +201,13 @@ mod tests {
         }
         // A call we do not implement is not passed to the host either.
         assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
+    }
+}
+
+#[cfg(test)]
+mod zzz_bench {
+    #[test]
+    fn zzz_victory_hle_fast_suite() {
+        crate::fast::tests::run_bench_suite();
     }
 }

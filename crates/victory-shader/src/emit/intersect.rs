@@ -41,6 +41,10 @@ thread_local! {
     /// ([`no_hit`]).
     pub(in crate::emit) static TEST_NO_HIT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The tests' way to translate as with `VICTORY_BVH_MISS=1`
+    /// ([`bvh_miss`]).
+    pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -151,7 +155,18 @@ struct Ray {
 /// structure builder is off its structures are never built, and a walk of
 /// what lies in their memory brings back garbage light (purple/magenta on
 /// plants). Ported from rorodev6's victory-nvidia-megafork.
-fn bvh_miss() -> bool {
+///
+/// With `VICTORY_HW_RT=1` (`hw_rt`) the title's builder is ours and never
+/// writes the console's structures, so loops left on the software walk must
+/// miss every node too (preventing purple plants / garbage light / faults).
+pub(in crate::emit) fn bvh_miss() -> bool {
+    if crate::emit::hw_rt() {
+        return true;
+    }
+    #[cfg(test)]
+    if TEST_MISS.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Never while the title's own builder runs (VICTORY_BVH_BUILDER=1, the F1
     // menu's ray tracing): then the structures are real.

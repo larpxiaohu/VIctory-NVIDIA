@@ -72,7 +72,12 @@ undocumented_unsafe_blocks = "allow"
 opt-level = 2
 
 [profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
 debug = "line-tables-only"
+# Keep default panic = "unwind": victory-gpu uses std::panic::catch_unwind and
+# extern "system-unwind", and victory-loader uses Windows SEH unwind tables.
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),

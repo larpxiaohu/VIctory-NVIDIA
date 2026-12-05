@@ -83,6 +83,53 @@ fn verify_copy_fence_value(completed: u64, expected: u64) -> bool {
     completed != u64::MAX && completed >= expected
 }
 
+/// Lifecycle of an upload job's slot callbacks so both completion and abort
+/// (`VICTORY_VRAM_TIGHT=1` copy error or incomplete refresh) notify every
+/// registered descriptor slot — including late `Taken::Known` registrants.
+enum JobState {
+    Pending {
+        on_done: Vec<Box<dyn FnOnce() + Send>>,
+        on_abort: Vec<Box<dyn FnOnce() + Send>>,
+    },
+    Done,
+    Aborted,
+}
+
+/// Whether hardened copy-queue synchronization is enabled
+/// (`VICTORY_AHEAD_SYNC_SAFE=1`; off by default):
+/// - Always verifies the copy-queue fence reached `value` (and not `u64::MAX`)
+///   before publishing slots, even when `VICTORY_UPLOAD_AHEAD_MORE` is off
+///   (after Darner `4e04574`, `GraVI`, GPL-3.0-or-later).
+/// - Rebuilds a failed copy command list once when the device is still alive
+///   and retries the batch once; on second failure, hands the textures back to
+///   DIRECT command lists (`LISTED`, `dirty=true`, waiters cleared) instead of
+///   publishing uninitialized/reused VRAM (after Darner `4e04574` and FoxHound
+///   `8e6b4c2`, `readmet3xt-lab`, GPL-3.0).
+/// - Preserves pending draw-list refreshes if `listed()` timed out and a draw
+///   list took over the staging buffer (`staging.once == false`) before a late
+///   copy-queue `finish()` completes (after Darner `cc3a00d`, `tyr0nsur`,
+///   GPL-3.0-or-later).
+pub(crate) fn sync_safe() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SYNC_SAFE_IN_TEST.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sync_safe_from(std::env::var_os("VICTORY_AHEAD_SYNC_SAFE").as_deref()))
+}
+
+fn sync_safe_from(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNC_SAFE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Textures whose copy-queue upload failed twice and was handed back to DIRECT
+/// command lists ([`give_back`]), since the start.
+static FAILED: AtomicU64 = AtomicU64::new(0);
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
@@ -91,19 +138,38 @@ pub(crate) struct Job {
     /// Claimed under `VICTORY_UPLOAD_AHEAD_MORE=1` (detached staging,
     /// fence-verified completion, `copy.grown` / `levels_changed` support).
     extended: bool,
-    /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    /// What to do when it has run or aborted.
+    state: Mutex<JobState>,
 }
 
 impl Job {
     /// Calls `f` when the copy has run: now if it has.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
-        let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
-        match then.as_mut() {
-            Some(then) => then.push(Box::new(f)),
-            None => {
-                drop(then);
-                f();
+        self.then_or_abort(f, || {});
+    }
+
+    /// Calls `on_done` when the copy has run (immediately if already done), or
+    /// `on_abort` if the copy aborted or had an incomplete refresh (immediately
+    /// if already aborted) so waiting descriptor slots never remain stuck on
+    /// `neutral()`.
+    pub(crate) fn then_or_abort(
+        &self,
+        on_done: impl FnOnce() + Send + 'static,
+        on_abort: impl FnOnce() + Send + 'static,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *state {
+            JobState::Pending { on_done: done_cbs, on_abort: abort_cbs } => {
+                done_cbs.push(Box::new(on_done));
+                abort_cbs.push(Box::new(on_abort));
+            }
+            JobState::Done => {
+                drop(state);
+                on_done();
+            }
+            JobState::Aborted => {
+                drop(state);
+                on_abort();
             }
         }
     }
@@ -254,7 +320,10 @@ fn claim_with(
         copy,
         asked: std::time::Instant::now(),
         extended,
-        then: Mutex::new(Some(Vec::new())),
+        state: Mutex::new(JobState::Pending {
+            on_done: Vec::new(),
+            on_abort: Vec::new(),
+        }),
     });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
@@ -363,7 +432,7 @@ impl Worker {
         }
     }
 
-    fn work(self) {
+    fn work(mut self) {
         if crate::cores::offload_to_ccd1() {
             crate::cores::keep_off_the_frames_cores("uploads ahead");
         }
@@ -384,38 +453,94 @@ impl Worker {
                     jobs.push(job);
                 }
             }
+            // Refresh staging buffers before recording GPU copies. Any job whose
+            // refresh failed to read title memory (e.g. `VICTORY_TEXTURE_NO_WAIT=1`
+            // during a remap with `TEXTURE_FILL=0` or `fill()` getting 0 bytes) is
+            // aborted immediately so we never copy zeros into VRAM and mark DONE.
+            let mut ready = Vec::with_capacity(jobs.len());
+            let mut incomplete = Vec::new();
+            for job in jobs {
+                job.staging.zero_if_needed();
+                job.staging.refresh();
+                if job.staging.is_refresh_incomplete() {
+                    incomplete.push(job);
+                } else {
+                    ready.push(job);
+                }
+            }
+            if !incomplete.is_empty() {
+                abort(incomplete);
+            }
+            if ready.is_empty() {
+                continue;
+            }
             value += 1;
-            let verify = jobs.iter().any(|job| job.extended);
-            let ok = match self.copy(&jobs, value) {
-                Ok(()) if verify => {
+            let safe = sync_safe();
+            let verify = safe || ready.iter().any(|job| job.extended);
+            let ok = match self.copy(&ready, value, safe) {
+                Ok(()) => {
+                    // Always verify the copy-queue fence reached `value` (and not
+                    // `u64::MAX` device removal) before publishing ready slots (F02).
                     // SAFETY: `self.fence` is this worker's live D3D12 fence.
                     let completed = unsafe { self.fence.GetCompletedValue() };
                     if !verify_copy_fence_value(completed, value) {
-                        tracing::warn!(completed, expected = value, "uploads ahead copy fence did not complete");
+                        tracing::warn!(completed, expected = value, textures = ready.len(), "uploads ahead copy fence did not complete");
                         false
                     } else {
                         true
                     }
                 }
-                Ok(()) => true,
+                Err(first) if safe => {
+                    // Retry once on a fresh fence value (FoxHound `8e6b4c2`,
+                    // `readmet3xt-lab`, GPL-3.0); if it fails again, hand the
+                    // batch back to DIRECT lists without publishing uninitialized VRAM.
+                    value += 1;
+                    match self.copy(&ready, value, true) {
+                        Ok(()) => {
+                            // SAFETY: `self.fence` is this worker's live D3D12 fence.
+                            let completed = unsafe { self.fence.GetCompletedValue() };
+                            if verify_copy_fence_value(completed, value) {
+                                true
+                            } else {
+                                tracing::warn!(
+                                    completed,
+                                    expected = value,
+                                    %first,
+                                    textures = ready.len(),
+                                    "uploads ahead retry fence did not complete: handing back to lists"
+                                );
+                                false
+                            }
+                        }
+                        Err(e) => {
+                            crate::residency::allocation_error(&e);
+                            tracing::warn!(
+                                error = %e,
+                                %first,
+                                textures = ready.len(),
+                                "uploads ahead did not run, twice: handing back to lists"
+                            );
+                            false
+                        }
+                    }
+                }
                 Err(e) => {
+                    crate::residency::allocation_error(&e);
                     tracing::warn!(error = %e, "uploads ahead did not run");
-                    !verify
+                    ahead_copy_ok_on_err(verify, crate::residency::vram_tight())
                 }
             };
             if ok {
-                finish(jobs);
+                finish(ready);
+            } else if safe {
+                give_back(ready);
             } else {
-                abort(jobs);
+                abort(ready);
             }
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.zero_if_needed();
-            job.staging.refresh();
-        }
+    fn record_batch(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
@@ -425,7 +550,29 @@ impl Worker {
                 job.record(&self.list);
             }
             self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            self.list.cast()
+        }
+    }
+
+    fn copy(&mut self, jobs: &[Arc<Job>], value: u64, safe: bool) -> windows::core::Result<()> {
+        let list = if safe {
+            self.record_batch(jobs).or_else(|error| {
+                // Nothing was submitted. A D3D12 list that failed Close() cannot
+                // be reset again; rebuild once if the device is still alive
+                // (after Darner `4e04574`, `GraVI`, GPL-3.0-or-later).
+                let host = crate::host::host().ok_or_else(|| error.clone())?;
+                // SAFETY: querying the existing device before retrying on it.
+                unsafe { host.device.GetDeviceRemovedReason()? };
+                tracing::warn!(%error, textures = jobs.len(), "retrying background texture upload with a fresh copy list");
+                *self = Self::new(&host.device, self.queue.clone())?;
+                self.record_batch(jobs)
+            })?
+        } else {
+            self.record_batch(jobs)?
+        };
+        // SAFETY: the jobs hold the copy resources until after the fence wait.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(list)]);
             self.queue.Signal(&self.fence, value)?;
             crate::host::wait_or_poll_host_fence(&self.fence, value, *self.event, "texture upload ahead");
         }
@@ -438,6 +585,7 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        let (src_buffer, src_base) = s.eager_source();
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -447,10 +595,10 @@ impl Job {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(src_buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: src_base + footprint.Offset, ..*footprint },
                 },
             };
             // SAFETY: the caller's.
@@ -459,11 +607,71 @@ impl Job {
     }
 }
 
-/// The jobs' copies failed or did not complete on the card: release their
-/// in-flight accounting without marking them uploaded or flipping slots.
+/// Whether a failed copy-queue batch may still run `finish(jobs)`:
+/// NEVER `true` (F02). Even on >8 GB GPUs when `VICTORY_AHEAD_SYNC_SAFE` is
+/// unset, a failed copy-queue batch must abort (`abort(ready)` / `give_back`)
+/// rather than publishing unuploaded zeroed VRAM as `DONE`.
+fn ahead_copy_ok_on_err(_verify: bool, _tight: bool) -> bool {
+    false
+}
+
+/// The jobs' copies failed, did not complete on the card, or had an incomplete
+/// refresh: release their in-flight accounting without marking them uploaded or
+/// flipping slots, and run `on_abort` callbacks so every waiting slot re-queues
+/// cleanly instead of staying stuck on `neutral()` forever.
 fn abort(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         let _ = job.copy.ahead.compare_exchange(PENDING, NONE, Relaxed, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+    }
+    // Remove from `ON_THEIR_WAY` before invoking `on_abort` so retries never
+    // attach to the aborted job.
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        LANDED.notify_all();
+    }
+    for job in &jobs {
+        let on_abort = {
+            let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *state, JobState::Aborted) {
+                JobState::Pending { on_abort, .. } => on_abort,
+                JobState::Done | JobState::Aborted => Vec::new(),
+            }
+        };
+        for f in on_abort {
+            f();
+        }
+    }
+}
+
+/// `VICTORY_AHEAD_FINISH_SAFE` (OFF when unset on non-RT; ON by default under
+/// `VICTORY_HW_RT=1` unless `=0`): preserves pending draw-list refreshes when
+/// an upload-ahead job finishes late after `listed()` timed out and took over
+/// the staging buffer (after Darner PR #104 `cc3a00d`, `tyr0nsur`, GPL-3.0-or-later).
+fn ahead_finish_safe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::flicker_diag::parse_rt_default_flag(
+            std::env::var("VICTORY_AHEAD_FINISH_SAFE").ok().as_deref(),
+            crate::hwrt::requested(),
+        )
+    })
+}
+
+/// The jobs' copies did not run under `VICTORY_AHEAD_SYNC_SAFE=1`: leave their
+/// staging dirty, hand ownership to DIRECT command lists (`LISTED`), and clear
+/// pending slot-flip callbacks without firing them so slots never expose
+/// uninitialized VRAM (ported from FoxHound `8e6b4c2`, `readmet3xt-lab`, GPL-3.0).
+fn give_back(jobs: Vec<Arc<Job>>) {
+    let n = FAILED.fetch_add(jobs.len() as u64, Relaxed) + jobs.len() as u64;
+    if n == jobs.len() as u64 || n.is_power_of_two() {
+        tracing::warn!(failed = n, batch = jobs.len(), "uploads ahead handed failed textures back to DIRECT lists");
+    }
+    for job in &jobs {
+        job.staging.dirty.store(true, Relaxed);
+        job.copy.ahead.store(LISTED, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     {
@@ -472,13 +680,31 @@ fn abort(jobs: Vec<Arc<Job>>) {
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();
     }
+    // Transition to `JobState::Aborted` and drop `on_done` callbacks without
+    // firing them so neither existing nor late `Job::then` callers publish
+    // uninitialized VRAM, while waking any `on_abort` slot waiters so they
+    // re-queue onto DIRECT lists cleanly.
+    for job in &jobs {
+        let on_abort = {
+            let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *state, JobState::Aborted) {
+                JobState::Pending { on_abort, .. } => on_abort,
+                JobState::Done | JobState::Aborted => Vec::new(),
+            }
+        };
+        for f in on_abort {
+            f();
+        }
+    }
 }
 
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
+    let finish_safe = ahead_finish_safe();
+    let safe = sync_safe();
     for job in &jobs {
         let staging = &job.staging;
-        if job.extended {
+        if job.extended || finish_safe || safe {
             let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
             // Keep pending draw-list refreshes if `listed()` timed out and
             // took over (after Darner `cc3a00d`, `tyr0nsur`, GPL-3.0-or-later).
@@ -494,6 +720,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
             staging.note_held();
         }
         job.copy.ahead.store(DONE, Relaxed);
+        super::clear_copy_upload(job.copy.serial);
         if job.extended && staging.first == staging.level0 && job.copy.grown.swap(false, Relaxed) {
             crate::descriptor::host::levels_changed(staging.memory as u64);
         }
@@ -515,8 +742,14 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 STATS[5].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
+        let on_done = {
+            let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *state, JobState::Done) {
+                JobState::Pending { on_done, .. } => on_done,
+                JobState::Done | JobState::Aborted => Vec::new(),
+            }
+        };
+        for f in on_done {
             f();
         }
     }
@@ -802,6 +1035,173 @@ mod tests {
         assert!(!ran.load(std::sync::atomic::Ordering::Acquire), "abort must not run job.then callbacks");
         assert!(!staging.uploaded.load(Relaxed), "abort must not mark staging uploaded");
         assert_eq!(copy.ahead.load(Relaxed), NONE, "abort must restore copy.ahead to NONE for retry");
+    }
+
+    #[test]
+    fn vram_tight_aborts_failed_ahead_copy_batch_even_without_verify() {
+        assert!(!ahead_copy_ok_on_err(false, false));
+        assert!(!ahead_copy_ok_on_err(true, false));
+        assert!(!ahead_copy_ok_on_err(false, true));
+        assert!(!ahead_copy_ok_on_err(true, true));
+    }
+
+    #[test]
+    fn ram_stack_vram_tight_aborts_failed_ahead_copy() {
+        vram_tight_aborts_failed_ahead_copy_batch_even_without_verify();
+    }
+
+    #[test]
+    fn abort_notifies_on_abort_callbacks_including_late_joiners_and_allows_mip_upgrade_retry() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AO};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = crate::host::host() else { return };
+        // 512x512 BC7 texture with 10 mips (mimics a character clothing texture
+        // upgrading from low-res mip 4 to sharp mip 0).
+        let desc = [3u32, 0, 0, 0, 512, 0, 512, 0xa_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: test-owned committed memory kept for the process.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: `whole` committed bytes at `at`.
+        unsafe { std::ptr::write_bytes(at, 0x5A, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        // Start with low-res mip 4, then upgrade to sharp mip 0 (`want_level`).
+        crate::resource::want_level(texture, 4);
+        let _low = crate::resource::host_copy(texture).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        assert_eq!(copy.base, 0, "high-res upgrade must allocate base 0");
+
+        let Some(Taken::New(job)) = claim_with(texture, 0, u64::MAX, true, true, Some(true)) else {
+            panic!("should claim grown high-res texture");
+        };
+        let done_hits = Arc::new(AtomicU32::new(0));
+        let abort_hits = Arc::new(AtomicU32::new(0));
+        let d1 = done_hits.clone();
+        let a1 = abort_hits.clone();
+        job.then_or_abort(
+            move || {
+                d1.fetch_add(1, AO::AcqRel);
+            },
+            move || {
+                a1.fetch_add(1, AO::AcqRel);
+            },
+        );
+        let aborted_ref = job.clone();
+        let staging = job.staging.clone();
+        abort(vec![job]);
+        assert_eq!(done_hits.load(AO::Acquire), 0, "abort must never run on_done");
+        assert_eq!(abort_hits.load(AO::Acquire), 1, "abort must run pre-registered on_abort");
+        assert!(!staging.uploaded.load(Relaxed));
+        assert_eq!(copy.ahead.load(Relaxed), NONE, "abort must reset copy.ahead for retry");
+
+        // A late `Taken::Known` registrant attaching after abort must also receive on_abort immediately.
+        let late_done = Arc::new(AtomicBool::new(false));
+        let late_abort = Arc::new(AtomicBool::new(false));
+        let ld = late_done.clone();
+        let la = late_abort.clone();
+        aborted_ref.then_or_abort(
+            move || ld.store(true, AO::Release),
+            move || la.store(true, AO::Release),
+        );
+        assert!(!late_done.load(AO::Acquire));
+        assert!(late_abort.load(AO::Acquire), "late joiner on aborted job must immediately run on_abort");
+
+        // Next frame retry must cleanly re-claim the same texture for upload.
+        let Some(Taken::New(retry_job)) = claim_with(texture, 0, u64::MAX, true, true, Some(true)) else {
+            panic!("aborted texture must be re-claimable on next pass");
+        };
+        abort(vec![retry_job]);
+    }
+
+    #[test]
+    fn texflicker_res_ahead_sync_safe_defaults_off_and_parses() {
+        use std::ffi::OsStr;
+        assert!(!sync_safe_from(None));
+        assert!(!sync_safe_from(Some(OsStr::new(""))));
+        assert!(!sync_safe_from(Some(OsStr::new("0"))));
+        assert!(!sync_safe_from(Some(OsStr::new("2"))));
+        assert!(sync_safe_from(Some(OsStr::new("1"))));
+        if std::env::var_os("VICTORY_AHEAD_SYNC_SAFE").is_none() {
+            assert!(!sync_safe());
+        }
+    }
+
+    #[test]
+    fn texflicker_res_ahead_give_back_hands_to_lists_without_publishing() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test process.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: `whole` bytes committed at `at`.
+        unsafe { std::ptr::write_bytes(at, 0x44, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else {
+            panic!("should claim fresh texture");
+        };
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        job.then(move || flag.store(true, std::sync::atomic::Ordering::Release));
+        let job_ref = job.clone();
+        let staging = job.staging.clone();
+        staging.dirty.store(false, Relaxed);
+        give_back(vec![job]);
+        assert!(!ran.load(std::sync::atomic::Ordering::Acquire), "give_back must not run job.then callbacks");
+        assert!(!staging.uploaded.load(Relaxed), "give_back must not mark staging uploaded");
+        assert!(staging.dirty.load(Relaxed), "give_back must leave staging dirty for DIRECT lists");
+        assert_eq!(copy.ahead.load(Relaxed), LISTED, "give_back must hand texture to DIRECT lists (LISTED)");
+        assert!(!there(texture), "give_back must not mark texture as completed ahead");
+        // Late `Job::then` caller after give_back must also not fire immediately.
+        let late_ran = Arc::new(AtomicBool::new(false));
+        let late_flag = late_ran.clone();
+        job_ref.then(move || late_flag.store(true, std::sync::atomic::Ordering::Release));
+        assert!(!late_ran.load(std::sync::atomic::Ordering::Acquire), "give_back must keep then=Some so late callers do not publish");
+    }
+
+    #[test]
+    fn texflicker_res_ahead_finish_safe_preserves_list_takeover_refresh() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        struct Guard(Option<bool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                SYNC_SAFE_IN_TEST.set(self.0);
+            }
+        }
+        let _guard = Guard(SYNC_SAFE_IN_TEST.replace(Some(true)));
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test process.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: `whole` bytes committed at `at`.
+        unsafe { std::ptr::write_bytes(at, 0x77, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        // Claim in default (non-extended) mode so `job.extended == false`.
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else {
+            panic!("should claim fresh texture");
+        };
+        assert!(!job.extended);
+        let staging = job.staging.clone();
+        // Simulate a draw list taking over `staging` after `listed()` timed out
+        // and refreshing it with newer texels (`once=false, dirty=true`).
+        staging.once.store(false, Relaxed);
+        staging.dirty.store(true, Relaxed);
+        staging.uploaded.store(false, Relaxed);
+        finish(vec![job]);
+        assert!(staging.dirty.load(Relaxed), "safe finish() must preserve dirty=true after draw-list takeover");
+        assert!(!staging.uploaded.load(Relaxed), "safe finish() must not overwrite uploaded=false after draw-list takeover");
     }
 
     /// CPU microbenchmark comparing pass-thread staging overhead:

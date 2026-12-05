@@ -218,6 +218,9 @@ fn watch() {
                 tracing::warn!(error = %e, "could not record failed pipeline");
             }
             let _ = p.made.set(None);
+            if super::super::pso_lookup_fast() {
+                super::super::bump_pso_cache_epoch();
+            }
             wake_waiters();
             if !spawn_worker(i, screens_only) {
                 std::process::abort();
@@ -281,8 +284,7 @@ pub(super) fn build(i: usize, screens_only: bool, p: &Arc<Pending>) {
         if retry { return; }
         result
     };
-    let _ = p.made.set(made);
-    wake_waiters();
+    p.store_result(made, true);
 }
 
 #[cfg(test)]

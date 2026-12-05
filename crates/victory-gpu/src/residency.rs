@@ -204,9 +204,131 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// `VICTORY_VRAM_TIGHT=1` (off by default): 8 GB VRAM-saving and residency suite
+/// that keeps 100% full texture resolution and mip detail:
+/// - pooled indirect batch buffers (`VICTORY_INDIRECT_POOL`, ~180 MiB saved) + pressure trim
+/// - 16 MiB small-texture heap blocks (`pool::SMALL`), fullest-first packing, and room-line-aligned spare limits
+/// - smaller/trimmed `ahead::CARD` buffer store, `card_steps::POOL`, and idle list reclaim under VRAM pressure
+/// - `D3D12_RESIDENCY_PRIORITY_HIGH` on hot per-frame targets and card UAV buffers
+/// - OOM-safe copy-queue abort in `texture::ahead` (never flips unuploaded black GPU memory as DONE)
+pub(crate) fn vram_tight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_vram_tight(std::env::var("VICTORY_VRAM_TIGHT").ok().as_deref());
+        if on {
+            tracing::info!(
+                "8 GB VRAM-tight mode on (VICTORY_VRAM_TIGHT=1): pooled indirect buffers, 16 MiB small-texture heaps, \
+                 fullest-first packing, room-line spare limits, smaller/trimmed ahead & transient VRAM pools, HIGH residency \
+                 priority on hot targets, and OOM-safe ahead-upload abort"
+            );
+        }
+        on
+    })
+}
+
+fn parse_vram_tight(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether transient VRAM pools should trim to their hot floor under
+/// `VICTORY_VRAM_TIGHT=1`: whenever the texture queue has no room or DXGI local
+/// usage is within 5% of `room_line` (or above it).
+pub(crate) fn vram_tight_pressure(memory: Option<[u64; 4]>, room_line: u64, room_ok: bool) -> bool {
+    if !room_ok {
+        return true;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    if budget == 0 {
+        return false;
+    }
+    used >= room_line.saturating_sub(budget / 20)
+}
+
+/// Maximum share of DXGI local VRAM budget (`50..=95`, default `80`) up to which
+/// `shadow::window_mapped_for` places loose windows in Resizable BAR VRAM
+/// (`VICTORY_WINDOWS_BAR_CEIL_PERCENT`). Unset = `80` (original `budget / 10 * 8`).
+#[cfg(windows)]
+pub(crate) fn windows_bar_ceil_percent() -> u64 {
+    static PCT: OnceLock<u64> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        parse_windows_bar_ceil_percent(std::env::var("VICTORY_WINDOWS_BAR_CEIL_PERCENT").ok().as_deref())
+    })
+}
+
+fn parse_windows_bar_ceil_percent(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(80, |pct| pct.clamp(50, 95))
+}
+
+/// Byte ceiling in DXGI local VRAM budget for BAR-mapped loose windows.
+/// Returns exact `budget / 10 * 8` when `pct == 80` (baseline parity),
+/// otherwise `budget / 100 * pct` capped below `budget.saturating_sub(keep_free)`
+/// so BAR window allocations never encroach on `VICTORY_TEXTURE_KEEP_FREE_MB`.
+pub(crate) fn windows_bar_ceiling_bytes(budget: u64, pct: u64, keep_free: u64) -> u64 {
+    if pct == 80 {
+        return budget / 10 * 8;
+    }
+    let raw = budget / 100 * pct.clamp(50, 95);
+    if keep_free > 0 {
+        raw.min(budget.saturating_sub(keep_free))
+    } else {
+        raw
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vram_tight_defaults_off_and_detects_pressure_near_room_line() {
+        assert!(!parse_vram_tight(None));
+        assert!(!parse_vram_tight(Some("")));
+        assert!(!parse_vram_tight(Some("0")));
+        assert!(!parse_vram_tight(Some("true")));
+        assert!(parse_vram_tight(Some("1")));
+        assert!(parse_vram_tight(Some(" 1 ")));
+
+        let budget = 7000 * MIB;
+        let line = budget / 100 * 80; // 5600 MiB (CARD8)
+        // Below 75% (line - 5%): no pressure trim when room_ok.
+        assert!(!vram_tight_pressure(Some([budget, 5200 * MIB, 0, 0]), line, true));
+        // At 75% (line - 5%): starts trimming transient VRAM pools before hitting 80%.
+        assert!(vram_tight_pressure(Some([budget, line - budget / 20, 0, 0]), line, true));
+        // Whenever room() is false: always trim even if local usage is unknown.
+        assert!(vram_tight_pressure(None, line, false));
+        assert!(!vram_tight_pressure(None, line, true));
+    }
+
+    #[test]
+    fn ram_stack_vram_tight_pressure_detection() {
+        vram_tight_defaults_off_and_detects_pressure_near_room_line();
+    }
+
+    #[test]
+    fn ram16_vram_bar_ceiling_defaults_to_baseline_80_and_respects_keep_free() {
+        assert_eq!(parse_windows_bar_ceil_percent(None), 80);
+        assert_eq!(parse_windows_bar_ceil_percent(Some("")), 80);
+        assert_eq!(parse_windows_bar_ceil_percent(Some("bad")), 80);
+        assert_eq!(parse_windows_bar_ceil_percent(Some("88")), 88);
+        assert_eq!(parse_windows_bar_ceil_percent(Some(" 85 ")), 85);
+        assert_eq!(parse_windows_bar_ceil_percent(Some("10")), 50);
+        assert_eq!(parse_windows_bar_ceil_percent(Some("99")), 95);
+
+        let budget_desktop = 7168 * MIB;
+        let budget_laptop = 7350 * MIB;
+        // Default 80%: exact baseline budget / 10 * 8 even if keep_free is set.
+        assert_eq!(windows_bar_ceiling_bytes(budget_desktop, 80, 512 * MIB), budget_desktop / 10 * 8);
+        // Mode 16 8 GB FG-OFF (88% with 256 MiB keep-free): stays well below budget - 256 MiB.
+        assert_eq!(windows_bar_ceiling_bytes(budget_desktop, 88, 256 * MIB), budget_desktop / 100 * 88);
+        assert_eq!(windows_bar_ceiling_bytes(budget_laptop, 88, 256 * MIB), budget_laptop / 100 * 88);
+        assert!(windows_bar_ceiling_bytes(budget_laptop, 88, 256 * MIB) < budget_laptop - 256 * MIB);
+        // Large keep-free backstop caps BAR ceiling so BAR never encroaches on keep-free.
+        assert_eq!(windows_bar_ceiling_bytes(budget_desktop, 95, 1024 * MIB), budget_desktop - 1024 * MIB);
+        // Zero budget never underflows.
+        assert_eq!(windows_bar_ceiling_bytes(0, 88, 256 * MIB), 0);
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

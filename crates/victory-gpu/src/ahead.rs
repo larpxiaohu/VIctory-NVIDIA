@@ -25,6 +25,13 @@ pub(crate) const SIZE: u64 = 1 << 16;
 /// Kept in store once the first lot is made.
 const KEPT: usize = 1024;
 
+/// Kept in store once the first lot is made under `VICTORY_VRAM_TIGHT=1`.
+const KEPT_TIGHT: usize = 256;
+
+/// Shared CPU buffer reserve under `VICTORY_NO_MIRROR=1` (8 MiB vs 256 MiB):
+/// card-backed 64 KiB buffers use `CardCpu::Lazy` instead of `shared_buffer`.
+const NO_MIRROR_SHARED_CAP: usize = 128;
+
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
 
@@ -44,11 +51,62 @@ static CARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Taken from the store: buffers the CPU maps, buffers on the card.
 static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-fn first() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn explicit_first() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
+        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok())
     })
+}
+
+fn card_targets(explicit: Option<usize>, tight: bool) -> (usize, usize) {
+    let initial = explicit.unwrap_or(if tight { 512 } else { 4096 }).min(16384);
+    let kept = initial.min(if tight { KEPT_TIGHT } else { KEPT });
+    (initial, kept)
+}
+
+fn shared_targets(explicit: Option<usize>, tight: bool) -> (usize, usize) {
+    let initial = explicit.unwrap_or(if tight { 1024 } else { 4096 }).min(16384);
+    let kept = initial.min(if tight { KEPT_TIGHT } else { KEPT });
+    (initial, kept)
+}
+
+fn effective_shared_want(want_shared: usize, no_mirror: bool) -> usize {
+    if no_mirror { want_shared.min(NO_MIRROR_SHARED_CAP) } else { want_shared }
+}
+
+fn card_room_ceiling(budget: u64, room_line: u64, tight: bool) -> u64 {
+    let base = budget / 100 * 70;
+    if tight {
+        base.min(room_line.saturating_sub(budget / 10))
+    } else {
+        base
+    }
+}
+
+fn trim_vec<T>(items: &mut Vec<T>, keep: usize) -> Vec<T> {
+    if items.len() <= keep {
+        return Vec::new();
+    }
+    items.split_off(keep)
+}
+
+/// Drops idle pre-allocated card buffers past `keep` outside the lock so VRAM
+/// returns to Windows immediately under pressure (`VICTORY_VRAM_TIGHT=1`).
+pub(crate) fn trim_card(keep: usize) -> usize {
+    let excess = {
+        let mut card = CARD.lock().unwrap_or_else(|e| e.into_inner());
+        trim_vec(&mut card, keep)
+    };
+    let n = excess.len();
+    crate::host::sweeper::drop_paced("the blocks' room", excess, 8);
+    n
+}
+
+fn first() -> usize {
+    let tight = crate::residency::vram_tight();
+    let (card_init, _) = card_targets(explicit_first(), tight);
+    let (shared_init, _) = shared_targets(explicit_first(), tight);
+    card_init.max(shared_init)
 }
 
 /// Starts the thread that makes the buffers, once. Called when the first title buffer of any
@@ -131,7 +189,10 @@ fn fill() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let began = std::time::Instant::now();
-    let mut want = first();
+    let tight = crate::residency::vram_tight();
+    let explicit = explicit_first();
+    let (mut want_shared, kept_shared) = shared_targets(explicit, tight);
+    let (mut want_card, kept_card) = card_targets(explicit, tight);
     let mut said = false;
     loop {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -139,26 +200,67 @@ fn fill() {
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
-        let card_room = card_wanted
-            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
+        let card_budget_slots = if card_wanted {
+            match host.video_memory() {
+                Some([budget, used, ..]) => {
+                    let ceiling = card_room_ceiling(budget, crate::resource::room_line(budget), tight);
+                    (ceiling.saturating_sub(used) / SIZE) as usize
+                }
+                None => usize::MAX,
+            }
+        } else {
+            0
+        };
+        let card_room = card_budget_slots > 0;
+        // With `VICTORY_NO_MIRROR=1`, card-backed 64 KiB buffers use `CardCpu::Lazy`
+        // (MEM_RESERVE) instead of `shared_buffer(64 KiB)`, so pre-allocating 4,096
+        // shared CPU buffers (256 MiB) would sit unused. Keep a 128-buffer (8 MiB)
+        // reserve for non-card buffers while keeping full `ahead::CARD`.
+        let eff_want_shared = effective_shared_want(want_shared, crate::shadow::no_mirror_active());
+        let (more_shared, more_card) = (shared < eff_want_shared, card < want_card && card_room);
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && shared >= eff_want_shared && (card >= want_card || !card_room) && card_wanted {
                 said = true;
                 tracing::info!(
                     "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
-                     the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} are kept",
+                     the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} / {} are kept",
                     first(),
                     shared,
                     card,
                     began.elapsed().as_secs_f64(),
                     TAKEN[0].load(Ordering::Relaxed),
                     TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
+                    effective_shared_want(kept_shared, crate::shadow::no_mirror_active()),
+                    kept_card
                 );
-                want = first().min(KEPT);
+                want_shared = kept_shared;
+                want_card = kept_card;
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+            continue;
+        }
+        if crate::host::resident_fast() {
+            const AHEAD_BATCH: usize = 32;
+            if more_shared {
+                let n = (eff_want_shared - shared).min(AHEAD_BATCH);
+                let mut batch = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let Some((buffer, data)) = host.shared_buffer_now(SIZE) else { break };
+                    batch.push(Shared(buffer, data as usize));
+                }
+                if !batch.is_empty() {
+                    SHARED.lock().unwrap_or_else(|e| e.into_inner()).extend(batch);
+                }
+            }
+            if more_card {
+                let n = (want_card - card).min(AHEAD_BATCH).min(card_budget_slots);
+                let batch = host.uav_buffers_batch(SIZE, n);
+                if !batch.is_empty() {
+                    CARD.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(batch.into_iter().map(Card));
+                }
+            }
             continue;
         }
         if more_shared
@@ -171,5 +273,54 @@ fn fill() {
         {
             CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_tight_shrinks_ahead_targets_and_trims_idle_buffers() {
+        // Unset parity: exact rel/v2.2-tester targets.
+        assert_eq!(card_targets(None, false), (4096, 1024));
+        assert_eq!(shared_targets(None, false), (4096, 1024));
+        assert_eq!(card_targets(Some(0), false), (0, 0));
+        // Tight mode: 32 MiB initial card store (512) -> 16 MiB kept (256), saving 224 MiB at load.
+        assert_eq!(card_targets(None, true), (512, 256));
+        assert_eq!(shared_targets(None, true), (1024, 256));
+        // Explicit VICTORY_BUFFERS_AHEAD still overrides.
+        assert_eq!(card_targets(Some(128), true), (128, 128));
+        assert_eq!(card_targets(Some(0), true), (0, 0));
+
+        let budget = 7000u64 << 20;
+        let line_80 = budget / 100 * 80;
+        let line_74 = budget / 100 * 74;
+        assert_eq!(card_room_ceiling(budget, line_80, false), budget / 100 * 70);
+        assert_eq!(card_room_ceiling(budget, line_80, true), budget / 100 * 70);
+        assert_eq!(card_room_ceiling(budget, line_74, true), line_74 - budget / 10);
+
+        let mut v: Vec<u32> = (0..100).collect();
+        let excess = trim_vec(&mut v, 64);
+        assert_eq!(v.len(), 64);
+        assert_eq!(excess.len(), 36);
+        assert!(trim_vec(&mut v, 64).is_empty());
+    }
+
+    #[test]
+    fn ram_stack_ahead_no_mirror_caps_shared_with_and_without_vram_tight() {
+        // Default unset: full 4096 -> 1024.
+        let (init, kept) = shared_targets(None, false);
+        assert_eq!(effective_shared_want(init, false), 4096);
+        assert_eq!(effective_shared_want(kept, false), 1024);
+        // NO_MIRROR=1 caps ahead::SHARED to 128 (8 MiB instead of 256 MiB / 64 MiB).
+        assert_eq!(effective_shared_want(init, true), 128);
+        assert_eq!(effective_shared_want(kept, true), 128);
+        // NO_MIRROR=1 + VRAM_TIGHT=1 also stays capped at 128 while honoring smaller explicit caps.
+        let (t_init, t_kept) = shared_targets(None, true);
+        assert_eq!(effective_shared_want(t_init, true), 128);
+        assert_eq!(effective_shared_want(t_kept, true), 128);
+        assert_eq!(effective_shared_want(64, true), 64);
+        assert_eq!(effective_shared_want(0, true), 0);
     }
 }

@@ -6,11 +6,15 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod nvprofile;
+#[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod shader_key;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -345,6 +349,11 @@ enum Command {
         #[arg(long)]
         auto: bool,
     },
+    /// Print the deterministic 64-hex BLAKE3 shader translation key for this
+    /// build, settings (`victory-settings.txt` / env), and graphics card
+    /// (<50 ms, no game launch).
+    #[cfg(windows)]
+    ShaderKey(shader_key::Args),
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
     /// title's `game_scarlett_master.exe`). F1 in the game is the settings
@@ -360,9 +369,9 @@ enum Command {
     /// frame generation.
     #[cfg(windows)]
     GetVfg,
-    /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
-    /// 30 MB) to where `play` looks for them: frame generation on cards
-    /// without DLSS frame generation.
+    /// Fetch AMD's FidelityFX FSR 3.1 / FSR 4 upscaler and FSR 3 / FSR 4 frame
+    /// generation files from AMD's GitHub (about 85 MB) to where `play` looks for
+    /// them (ported from Darner `847e6e2`, GPL-3.0-or-later).
     #[cfg(windows)]
     GetFsr,
     /// Fetch Microsoft's newer Direct3D 12 runtime (D3D12Core.dll, about
@@ -406,6 +415,26 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    /// Raise NVIDIA's shader heap for the game (512 MiB by default) to 2 GiB,
+    /// or --mb 1024, in a driver profile of its own (`0x001ABC0F`): with ray
+    /// tracing (`VICTORY_HW_RT=1`) the device can be lost (`0x887A0005`) once
+    /// ~2,100-2,700 pipelines fill the 512 MiB heap. Run from an administrator
+    /// prompt; `--status` shows the setting now, `--remove` deletes the profile.
+    #[cfg(windows)]
+    NvProfile {
+        /// The shader heap's size, MiB: 1024 or 2048.
+        #[arg(long, default_value_t = 2048)]
+        mb: u32,
+        /// Delete the profile this made instead.
+        #[arg(long, conflicts_with = "status")]
+        remove: bool,
+        /// Only show what the driver applies now (no administrator needed).
+        #[arg(long)]
+        status: bool,
+        /// Another exe name the game runs as (a renamed victory.exe); may be given again.
+        #[arg(long = "exe", value_name = "NAME")]
+        exes: Vec<String>,
+    },
     /// Show the resolved configuration and check it.
     Config,
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
@@ -440,16 +469,84 @@ enum Console {
     SeriesS,
 }
 
+/// Periodic atomic `.profraw` flusher compiled ONLY into PGO-instrumented
+/// builds (`--cfg victory_pgo_gen`). Automated benchmark harnesses terminate
+/// `victory.exe` with `TerminateProcess`, which skips `atexit` profile dumps,
+/// and LLVM's `%c` continuous mode produces truncated `.profraw` files under
+/// hard-kill on Windows MSVC. When `VICTORY_PGO_FLUSH_SECS` is set to a
+/// positive interval, a background thread writes the full profile (edge counts
+/// and value-profiling data) to a `.profraw.tmp` sibling and atomically
+/// renames it onto `victory_<pid>.profraw` in `VICTORY_PGO_DIR`. Compiled out
+/// completely in normal and `-C profile-use` release builds.
+#[cfg(victory_pgo_gen)]
+#[inline(never)]
+fn start_pgo_flusher() {
+    unsafe extern "C" {
+        fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
+        fn __llvm_profile_write_file() -> std::ffi::c_int;
+    }
+    let Some(secs) = std::env::var("VICTORY_PGO_FLUSH_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    else {
+        return;
+    };
+    let dir = std::env::var("VICTORY_PGO_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("victory-pgo"));
+    let _ = std::fs::create_dir_all(&dir);
+    let pid = std::process::id();
+    let tmp = dir.join(format!("victory_{pid}.profraw.tmp"));
+    let dst = dir.join(format!("victory_{pid}.profraw"));
+    let Ok(tmp_c) = std::ffi::CString::new(tmp.to_string_lossy().as_bytes()) else {
+        return;
+    };
+    let Ok(dst_c) = std::ffi::CString::new(dst.to_string_lossy().as_bytes()) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("pgo-profile-flush".into())
+        .spawn(move || {
+            let interval = std::time::Duration::from_secs(secs);
+            loop {
+                std::thread::sleep(interval);
+                // SAFETY: `tmp_c` and `dst_c` are valid NUL-terminated paths
+                // and both symbols are provided by `libprofiler_builtins` when
+                // built with `-C profile-generate`.
+                let rc = unsafe {
+                    __llvm_profile_set_filename(tmp_c.as_ptr());
+                    __llvm_profile_write_file()
+                };
+                if rc == 0 {
+                    let _ = std::fs::rename(&tmp, &dst);
+                }
+                // SAFETY: redirect any subsequent normal-exit `atexit` dump to
+                // the final `.profraw` path instead of the `.tmp` sibling.
+                unsafe {
+                    __llvm_profile_set_filename(dst_c.as_ptr());
+                }
+            }
+        });
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     if victory_hle::shutdown::watchdog_child() {
         return Ok(());
     }
+    #[cfg(victory_pgo_gen)]
+    start_pgo_flusher();
     #[cfg(windows)]
     match_d3d12_core();
-    // Before anything else can take the address space it needs.
+    // Before anything else can take the address space it needs (skip for fast
+    // `shader-key` queries that never map title memory).
     #[cfg(windows)]
-    victory_hle::reserve_upload_space();
+    if !std::env::args_os().nth(1).is_some_and(|a| a == "shader-key") {
+        victory_hle::reserve_upload_space();
+    }
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if std::env::var_os("VICTORY_AUDIO_CAPTURE").is_some() {
@@ -461,6 +558,12 @@ fn main() -> Result<()> {
     // Started with nothing after its name (a double click): play.
     let bare = std::env::args_os().len() == 1;
     let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
+    // Fast path for `victory shader-key`: run before logging init so stdout/stderr
+    // stay completely clean and no log file is opened.
+    #[cfg(windows)]
+    if let Command::ShaderKey(args) = cli.command {
+        return shader_key::run(args);
+    }
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]
@@ -557,6 +660,8 @@ fn main() -> Result<()> {
             preload(paths, jobs, used, auto)
         }
         #[cfg(windows)]
+        Command::ShaderKey(_) => unreachable!("handled above"),
+        #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]
         Command::GetDlss => play::get_dlss(),
@@ -593,11 +698,29 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // F1's MFG UNLOCKER (when explicitly enabled in victory-settings.txt / env):
+            // load before the layer makes its device or loads Streamline.
+            #[cfg(windows)]
+            play::load_mfg();
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, status, exes } => {
+            let own = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let exes = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if status {
+                nvprofile::status(&exes)
+            } else {
+                nvprofile::install(mb, &exes)
+            }
+        }
         Command::Config => show_config(),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
@@ -685,6 +808,9 @@ fn preload(paths: Vec<PathBuf>, jobs: Option<usize>, used: bool, auto: bool) -> 
                 // Another build with the same shaders: this one counts as prepared too.
                 let _ = known::Stamp { exe: known::exe_id(), ..p }.write(&prepared_file);
             }
+            if let Some(dir) = prepared_file.parent() {
+                warm::record_preloaded_key(dir);
+            }
             println!("Shaders: the library is prepared for these shaders, card and driver ({now}); no preload.");
             return Ok(());
         }
@@ -747,6 +873,39 @@ mod tests {
         let on = |v: Option<&str>| super::is_one(v.map(std::ffi::OsStr::new));
         assert!(on(Some("1")) && on(Some(" 1 ")));
         assert!(!on(None) && !on(Some("0")) && !on(Some("")) && !on(Some("yes")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shader_key_cli_is_parsed() {
+        use clap::Parser;
+        let parsed = super::Cli::try_parse_from([
+            "victory",
+            "shader-key",
+            "--settings",
+            r"C:\v\victory-settings.txt",
+            "--set",
+            "VICTORY_HW_RT=1",
+            "--probe-cache",
+        ])
+        .unwrap();
+        match parsed.command {
+            super::Command::ShaderKey(a) => {
+                assert_eq!(a.settings.as_deref(), Some(std::path::Path::new(r"C:\v\victory-settings.txt")));
+                assert_eq!(a.more, vec!["VICTORY_HW_RT=1"]);
+                assert!(a.probe_cache);
+                assert!(!a.env_only);
+                assert!(!a.status);
+            }
+            _ => panic!("expected ShaderKey command"),
+        }
+        let plain = super::Cli::try_parse_from(["victory", "shader-key"]).unwrap();
+        assert!(matches!(plain.command, super::Command::ShaderKey(_)));
+        let status = super::Cli::try_parse_from(["victory", "shader-key", "--env-only", "--status"]).unwrap();
+        match status.command {
+            super::Command::ShaderKey(a) => assert!(a.env_only && a.status),
+            _ => panic!("expected ShaderKey command"),
+        }
     }
 
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.

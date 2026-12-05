@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+mod schedule;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -59,7 +61,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // the picture where the 5070 had not made a pipeline yet).
     let fingerprint = {
         let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+        let card = victory_hle::adapter::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
         let mut h = blake3::Hasher::new();
         h.update(known::fingerprint().as_bytes());
         h.update(program.as_bytes());
@@ -85,6 +87,20 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all = pick(&keys, &done, &bad, &early, again, used);
+    if schedule::on() {
+        // `VICTORY_PRELOAD_SCHEDULE=1`: within the early ones and within the rest, the pipelines
+        // an earlier pass found slow go first, the longest first.
+        // Port of Darner PR #266 (`a1dde3c` / `83fb39f`, Jesper-A, GPL-3.0-or-later).
+        let text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+        let ms = schedule::recorded_ms(&text);
+        let split = all.partition_point(|&n| early.contains(keys[n].as_str()));
+        let (head, tail) = all.split_at_mut(split);
+        let (a, b) = (
+            schedule::slow_first(head, |&n| ms.get(keys[n].as_str()).copied()),
+            schedule::slow_first(tail, |&n| ms.get(keys[n].as_str()).copied()),
+        );
+        println!("VICTORY_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
+    }
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
@@ -177,6 +193,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early: HashSet<&str> = early.lines().collect();
+    let slow_text = slow.as_str();
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
@@ -185,23 +202,42 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    // `VICTORY_PRELOAD_SCHEDULE=1`: the longest recorded first, and chunks handed out as threads
+    // free up, in place of the stripes below.
+    // Port of Darner PR #266 (`a1dde3c` / `83fb39f`, Jesper-A, GPL-3.0-or-later).
+    let queue = schedule::on().then(|| {
+        let ms = schedule::recorded_ms(slow_text);
+        let known = schedule::slow_first(&mut all, |&n| ms.get(keys[n].as_str()).copied());
+        println!(
+            "VICTORY_PRELOAD_SCHEDULE: {known} pipelines of known time first, longest first; chunks handed out as threads free up"
+        );
+        schedule::Queue::new(schedule::chunks(all.len(), known, schedule::SLOW_CHUNK, schedule::REST_CHUNK))
+    });
     let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
         for t in 0..threads {
-            let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
+            let these: Vec<usize> = if queue.is_some() { Vec::new() } else { all.iter().copied().skip(t).step_by(threads).collect() };
+            let (count, made, total, dir, queue, all) = (&count, &made, all.len(), &dir, &queue, &all);
             s.spawn(move || {
-                known::make(dir, &these, |_, came| {
+                let each = |_: usize, came: Option<(f64, bool)>| {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(500) {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
                     }
-                });
+                };
+                match queue {
+                    Some(queue) => {
+                        while let Some(range) = queue.take() {
+                            known::make(dir, &all[range], &each);
+                        }
+                    }
+                    None => known::make(dir, &these, each),
+                }
             });
         }
     });
@@ -212,7 +248,19 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         all.len(),
         began.elapsed().as_secs_f64()
     );
+    record_preloaded_key(&dir);
     Ok(())
+}
+
+/// Atomically records the current shader translation key in
+/// `<pipelines>/preloaded-keys.txt` after a clean preload.
+pub(crate) fn record_preloaded_key(dir: &Path) {
+    let key = victory_hle::shader_key::current_hex();
+    let file = dir.join(victory_hle::shader_key::PRELOADED_KEYS_FILE);
+    match victory_hle::shader_key::record_preloaded_key(&file, &key) {
+        Ok(()) => println!("Preload: recorded shader key {} in {}.", &key[..8], file.display()),
+        Err(e) => println!("Preload: could not record shader key in {} ({e}).", file.display()),
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -318,5 +366,26 @@ mod tests {
         assert_eq!(names(pick(&keys, &done, &bad, &early, false, false)), ["c", "d", "e"]);
         // No early list (a PC no run has written one on): nothing to make with `--used`.
         assert!(pick(&keys, &none, &none, &none, false, true).is_empty());
+    }
+
+    #[test]
+    fn shader_key_warm_records_preloaded_key_stamp() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-warm-preloaded-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(victory_hle::shader_key::PRELOADED_KEYS_FILE);
+        let older = "c".repeat(64);
+        victory_hle::shader_key::record_preloaded_key(&file, &older).unwrap();
+        record_preloaded_key(&dir);
+        record_preloaded_key(&dir);
+        let keys = victory_hle::shader_key::read_preloaded_keys(&file);
+        let current = victory_hle::shader_key::current_hex();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(keys.len(), 2, "must retain prior key and deduplicate current key: {keys:?}");
+        assert_eq!(keys[0], older);
+        assert_eq!(keys[1], current);
     }
 }

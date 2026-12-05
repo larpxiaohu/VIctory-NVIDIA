@@ -32,7 +32,10 @@ fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
 }
 
 fn main() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // Read when the script runs, not baked in when it is compiled: worktrees sharing a target
+    // folder can be given one compiled script, which then scanned another tree's sources.
+    // Port of Darner `a1c3ea3` (Darner contributors, GPL-3.0-or-later).
+    let src = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("src");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     let mut list = Vec::new();

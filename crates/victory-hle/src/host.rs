@@ -86,6 +86,10 @@ impl HostPolicy {
             if ours != address {
                 return Some(ours);
             }
+            let fast_addr = crate::fast::spin::import(name, address);
+            if fast_addr != address {
+                return Some(fast_addr);
+            }
         }
         // With a timeline asked for, what threads wait with is wrapped.
         #[cfg(all(windows, feature = "diagnostics"))]

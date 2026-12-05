@@ -1,4 +1,4 @@
-﻿# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
+# Xiaohu launcher script: starts your own copy of the title (foxhound base) with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
@@ -35,11 +35,12 @@ param(
     [switch]$FrameGenReady,
     # (The default now; still taken.)
     [switch]$NoFrameGenReady,
-    # Which frame generation: auto (DLSS Frame Generation where it runs, else AMD's FSR 3), dlss, fsr (FSR 3
-    # even on an RTX 40/50; 2X only), or vfg (optional NVIDIA Video Effects, 2X-6X on RTX + CUDA 12). FSR 3
-    # needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else amd-sdk\FidelityFX\bin here, where Get-AMD-FSR.cmd
-    # puts them) and DLSS upscaling on either console.
-    [ValidateSet('auto', 'dlss', 'fsr', 'vfg')][string]$FgType = 'auto',
+    # Which frame generation: auto (DLSS Frame Generation where it runs, AMD PC FSR 4 / FSR 3 on Radeon
+    # RDNA 2/3/3.5/4, else AMD's FSR 3), dlss, fsr (FSR 3 even on an RTX 40/50; 2X only), fsr4 (AMD PC
+    # FidelityFX FSR 3.1/4 upscaler + FSR 4 / FSR 3 FG; 2X only), or vfg (optional NVIDIA Video Effects,
+    # 2X-6X on RTX + CUDA 12). Needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else
+    # amd-sdk\FidelityFX\bin here, where Get-AMD-FSR.cmd puts them).
+    [ValidateSet('auto', 'dlss', 'fsr', 'fsr4', 'vfg')][string]$FgType = 'auto',
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
     # begins as soon as the last is done. 30: the title's own rate.
     [ValidateRange(1, 1000)][int]$Fps = 1000,
@@ -50,6 +51,9 @@ param(
     # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
     [switch]$Preload,
+    # Run `victory preload` with this start's full settings and exit without starting the game (used by the
+    # launcher's "Preload Shaders" button and `PLAY_FRAMEGEN.cmd preload`).
+    [switch]$PreloadOnly,
     # The picture fixes, on by default since v1.9 ($settings below): VICTORY_BVH_MISS=1, VICTORY_NAN_SCRUB=1 and
     # VICTORY_BVH_MISS_SHADE=1. -PictureFixes (the default now; still taken). -NoPictureFixes leaves the fixes
     # unset, as before v1.9 (and wins over -PictureFixes); the fixes are keys of the shader cache, so switching
@@ -62,7 +66,11 @@ param(
     # -Card8GB turns it on on any card, -NoCard8GB off on any card (and wins over -Card8GB).
     [switch]$Card8GB,
     [switch]$NoCard8GB,
-    # The 16 GB RAM profile ($ram16Settings below): Series S, frame generation off, lower texture/worker/staging caps.
+    # Extra Private RAM savings ($ram16Auto below), on by itself on a PC with less than $ram16BelowMB MB (20 GiB)
+    # of physical RAM: -Ram16GB turns it on on any PC, -NoRam16GB off on any PC (and wins over -Ram16GB).
+    [switch]$Ram16GB,
+    [switch]$NoRam16GB,
+    # The 16 GB RAM profile ($ram16Settings + Set-Ram16Settings below): Series S, frame generation off, adaptive VRAM/BAR balance and lower RAM caps.
     # Also turned on by VICTORY_RAM16_PROFILE=1 in victory-settings.txt or the environment; off by default.
     [switch]$Ram16,
     # Skip the VICTORY_SMALL_RAM_WINDOWS=1 profile, including on F1 restarts.
@@ -94,6 +102,7 @@ function Format-RestartArgs([hashtable]$Given, [hashtable]$More) {
     if ($Given.NoPictureFixes) { $a += '-NoPictureFixes' } elseif ($Given.PictureFixes) { $a += '-PictureFixes' }
     if ($Given.LowWaterLight) { $a += '-LowWaterLight' }
     if ($Given.NoCard8GB) { $a += '-NoCard8GB' } elseif ($Given.Card8GB) { $a += '-Card8GB' }
+    if ($Given.NoRam16GB) { $a += '-NoRam16GB' } elseif ($Given.Ram16GB) { $a += '-Ram16GB' }
     if ($Given.Ram16) { $a += '-Ram16' }
     if ($More -and $More.Count) { $a += '-More @{' + (@($More.Keys | Sort-Object | ForEach-Object { "$(& $q $_)=$(& $q $More[$_])" }) -join ';') + '}' }
     $a -join ' '
@@ -107,11 +116,101 @@ function Set-WindowsReadDefaults([hashtable]$Settings, [int]$WindowsBuild) {
 # (above), and a switch that is also a menu item (VICTORY_LEAVE_OUT, which PLAY_FRAMEGEN's -FaceMeshFix puts in
 # -More) would otherwise undo the player's choice at SAVE AND RESTART.
 function Join-Settings([hashtable]$Settings, $Menu, [hashtable]$More) {
-    foreach ($k in $More.Keys) { $Settings[$k] = $More[$k] }
+    foreach ($k in $More.Keys) {
+        if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $Settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
+        $Settings[$k] = $More[$k]
+    }
     foreach ($k in $Menu.Keys) {
         if ($k -like 'VICTORY_MENU_*') { continue }
+        if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $Settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
         if ($Menu[$k]) { $Settings[$k] = $Menu[$k] } else { $Settings.Remove($k) }
     }
+}
+# Applies $Card8 switches to $Settings without ever raising VICTORY_TEXTURE_ROOM_PERCENT upward
+# (e.g., RTX 5060 8 GB with 4x MFG sets 74 %; $card8's 80 % must not clobber 74 -> 80).
+function Set-Card8Settings([hashtable]$Settings, $Card8) {
+    foreach ($k in $Card8.Keys) {
+        if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT' -and $Settings.ContainsKey($k)) {
+            $cur = 0; $next = 0
+            if ([int]::TryParse([string]$Settings[$k], [ref]$cur) -and [int]::TryParse([string]$Card8[$k], [ref]$next) -and $cur -lt $next) {
+                continue
+            }
+        }
+        $Settings[$k] = $Card8[$k]
+    }
+}
+# Whether Frame Generation is active for Mode 16 BAR/headroom decisions (covers NVIDIA DLSS-G,
+# FSR 3 on RTX 20/30, AMD PC FSR 4/3.1 on RDNA 2/3/3.5/4 where $noDlss=$true and $pcFsr=$true,
+# and optional NVIDIA VFG).
+function Test-Ram16FgOn([hashtable]$Settings, [bool]$NoDlss, [bool]$PcFsr) {
+    return (-not $NoDlss -or $PcFsr) -and (
+        ($Settings.VICTORY_FRAMEGEN -eq '1') -or
+        ($Settings.VICTORY_FSR_FRAMEGEN -in @('1', '4')) -or
+        ($Settings.VICTORY_VFG_X -and $Settings.VICTORY_VFG_X -ne '0')
+    )
+}
+# Apply the 16 GB RAM profile with GPU-VRAM-aware and Frame-Generation-aware VRAM/BAR balance:
+# - FG OFF + 8 GB (7,000-9,999 MB or -Card8GB): 92% texture room, 256 MB keep-free & first-upload
+#   margins, 1280 MB BAR windows (up to 88% VRAM) so ~1.25 GB of loose windows move out of 16 GB RAM.
+# - FG OFF + <=6 GB (1-6,999 MB): 90% room, 256 MB margins, 512 MB BAR windows (up to 85% VRAM).
+# - FG OFF + 10-12 GB (10,000-13,999 MB): uncapped room (exe line_for ~91.5-93%), no keep-free
+#   throttle, 1536 MB BAR windows (up to 88% VRAM).
+# - FG OFF + 16+ GB (>=14,000 MB): uncapped room (exe line_for ~94.7-95%), no keep-free throttle,
+#   2048 MB BAR windows (up to 88% VRAM).
+# - FG OFF + unknown VRAM (0): conservative 90% room, 256 MB margins, 512 MB BAR windows (up to 85%).
+# - FG ON (user re-enabled FG via F1): keep FG's own VRAM headroom (74% for 3x-6x, 80% on 8 GB 2x
+#   or AMD FSR 4, 90%/86% on 10+ GB) and keep VICTORY_WINDOWS_BAR_MB=0 so FG never starves for VRAM.
+function Set-Ram16Settings([hashtable]$Settings, $Ram16Base, [int64]$CardMB, [bool]$Card8On, [bool]$FgOn) {
+    foreach ($k in $Ram16Base.Keys) { $Settings[$k] = $Ram16Base[$k] }
+    if ($FgOn) {
+        $Settings.VICTORY_WINDOWS_BAR_MB = '0'
+        $Settings.Remove('VICTORY_WINDOWS_BAR_CEIL_PERCENT')
+        if ($Card8On) {
+            $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '512'
+        } elseif ($CardMB -ge 10000) {
+            $Settings.Remove('VICTORY_TEXTURE_KEEP_FREE_MB')
+        } else {
+            $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '256'
+        }
+        return
+    }
+    if ($Card8On) {
+        if ($CardMB -gt 0 -and $CardMB -lt 7000) {
+            $Settings.VICTORY_TEXTURE_ROOM_PERCENT = '90'
+            $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '256'
+            $Settings.VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB = '256'
+            $Settings.VICTORY_WINDOWS_BAR_MB = '512'
+            $Settings.VICTORY_WINDOWS_BAR_CEIL_PERCENT = '85'
+        } else {
+            $Settings.VICTORY_TEXTURE_ROOM_PERCENT = '92'
+            $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '256'
+            $Settings.VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB = '256'
+            $Settings.VICTORY_WINDOWS_BAR_MB = '1280'
+            $Settings.VICTORY_WINDOWS_BAR_CEIL_PERCENT = '88'
+        }
+    } elseif ($CardMB -ge 14000) {
+        $Settings.Remove('VICTORY_TEXTURE_ROOM_PERCENT')
+        $Settings.Remove('VICTORY_TEXTURE_KEEP_FREE_MB')
+        $Settings.VICTORY_WINDOWS_BAR_MB = '2048'
+        $Settings.VICTORY_WINDOWS_BAR_CEIL_PERCENT = '88'
+    } elseif ($CardMB -ge 10000) {
+        $Settings.Remove('VICTORY_TEXTURE_ROOM_PERCENT')
+        $Settings.Remove('VICTORY_TEXTURE_KEEP_FREE_MB')
+        $Settings.VICTORY_WINDOWS_BAR_MB = '1536'
+        $Settings.VICTORY_WINDOWS_BAR_CEIL_PERCENT = '88'
+    } else {
+        $Settings.VICTORY_TEXTURE_ROOM_PERCENT = '90'
+        $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '256'
+        $Settings.VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB = '256'
+        $Settings.VICTORY_WINDOWS_BAR_MB = '512'
+        $Settings.VICTORY_WINDOWS_BAR_CEIL_PERCENT = '85'
+    }
+}
+# Keep VICTORY_UPLOAD_GUARD / VICTORY_PLACED_COPIED / VICTORY_THIN_UPLOAD_ORDER strictly opt-in
+# via victory-settings.txt or -More (do not auto-force under VICTORY_HW_RT=1, avoiding SetPredication
+# GPU bubbles, submit-thread batch stalls, and extra twin copies).
+function Set-HwRtDefaults([hashtable]$Settings, $Menu, [hashtable]$More) {
+    $null = $Settings, $Menu, $More
 }
 # End of Format-RestartArgs.
 # As given, before the menu's saved choices stand in for them below.
@@ -119,6 +218,7 @@ $given = @{
     NoSmallRamWindows = [bool]$NoSmallRamWindows
     NoD3D12 = [bool]$NoD3D12
     Ram16 = [bool]$Ram16
+    Ram16GB = [bool]$Ram16GB; NoRam16GB = [bool]$NoRam16GB
     Build = $Build; SeriesS = [bool]$SeriesS; Res = $Res; Dlss = $Dlss; FrameGen = [bool]$FrameGen; FrameGenX = $FrameGenX
     FrameGenReady = [bool]$FrameGenReady; NoFrameGenReady = [bool]$NoFrameGenReady; FgType = $FgType; Fps = $Fps
     FixedStep = [bool]$FixedStep; PictureFixes = [bool]$PictureFixes; NoPictureFixes = [bool]$NoPictureFixes; LowWaterLight = [bool]$LowWaterLight; Card8GB = [bool]$Card8GB; NoCard8GB = [bool]$NoCard8GB
@@ -159,10 +259,10 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     $FrameGen = $menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$'
     if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$menu['VICTORY_MENU_FRAMEGEN'] }
 }
-if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr', 'vfg') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
-# AMD FidelityFX FSR 3 frame generation generates at most one frame per rendered frame (2X max).
+if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr', 'fsr4', 'vfg') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
+# AMD FidelityFX FSR 3 / FSR 4 frame generation generates at most one frame per rendered frame (2X max).
 # Cap before choosing VICTORY_TEXTURE_ROOM_PERCENT so FSR never gets DLSS 3X-6X's tighter 74% budget.
-if ($FgType -eq 'fsr' -and $FrameGen -and $timesWanted -gt 2) {
+if ($FgType -in 'fsr', 'fsr4' -and $FrameGen -and $timesWanted -gt 2) {
     $timesWanted = 2
     Write-Host 'FSR: 2X MAX (capped from higher frame generation multiplier).'
 }
@@ -194,11 +294,11 @@ $settings = @{
     # On upstream's recorded walk (d7c2d8a7), 262,144 dynamic slots dropped up to 1,900 draws in
     # 5 s; 393,216 dropped none. A capped heap leaves 606,783 view slots for the title, down from 737,855.
     VICTORY_DYNAMIC_SLOTS = '393216'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Light without the title's ray tracing: an estimate of indirect light (specular off, matching rt-tester-6)
+    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '0'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
-    # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
+    # Skip face-relocation and heat-haze by default; PLAY_FACES_FIX enables the Wave32 face-relocation path.
     # Left out: the face-relocation compute and the heat-haze pass
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
@@ -290,7 +390,15 @@ $settings = @{
     VICTORY_MARKS_HONOUR = '1'
     # v1.8.3: where the card and the title both wrote the same bytes since the last landing, the title's bytes are
     # kept when the card's copy lands (VICTORY_LAND_TITLE_WINS; '0' or unset: the card's, as before).
-    VICTORY_LAND_TITLE_WINS = '1'
+    # v2.3: OFF. With it on, landing pushed the title's bytes back over the card's (GPU skinning output) while
+    # later frames were in flight: black / torn skinned meshes (owner's PC, 5 Dec; tester 7B/4B bisect).
+    VICTORY_LAND_TITLE_WINS = '0'
+    # v2.3: GPU-written card buffers (skinned vertices) take exact dword-diff uploads, never blind copies or whole
+    # pages over the GPU's output, plus the HW RT refit/TLAS ordering fixes: the black / torn character flicker.
+    VICTORY_SKIN_ORDER = '1'
+    # v2.3: card buffers by owner (Larp-style): GPU-only buffers skip write-back, refresh and watch; CPU-only
+    # buffers go up one way; only shared ones merge (owner's PC, 5 Dec: 82% of card copy traffic skipped).
+    VICTORY_CARD_OWNER = '1'
     # v1.8.3: title memory read-only for the card left out of the planner's read test for fills only, still compared
     # and merged; the first difference found there turns it off for the run ('0' turns it off). In-run A/B: planning
     # -36 %, 0 differences in 3 runs, pictures the same.
@@ -410,42 +518,148 @@ $settings = @{
     # Frames in flight paced so the submit thread no longer waits on the relay lock: HEAVY turn frames > 50 ms 7 -> 0,
     # longest 73 -> 30 ms.
     VICTORY_FLIGHT_PACE = '1'
+    # v2.3: verified RT-OFF/shared picture, flicker, ambient, RAM, streaming, CPU, and latency fixes.
+    # (VICTORY_SEND_MOST_MB=128 stays restricted to $ram16Auto / $ram16Settings to prevent 16-29 ms
+    # relay landing stutters on >=24 GB PCs; VICTORY_UPLOAD_GUARD / VICTORY_PLACED_COPIED /
+    # VICTORY_THIN_UPLOAD_ORDER stay opt-in via victory-settings.txt / -More so RT-ON avoids
+    # SetPredication / batch-stall / twin-copy overhead; VICTORY_RAYMISS_KEEP=0 restores the
+    # verified v2.2-rt-tester base FPS (-21% FPS when enabled); VICTORY_INDIRECT_POOL=1 cuts
+    # indirect batch buffer allocs across Mode 3 and RT-ON; VICTORY_HW_RT /
+    # VICTORY_PLACED_WAIT / VICTORY_PRESENT_OVERLAP stay unset.)
+    VICTORY_DLSSG_FIX_CONSTANTS = '1'
+    VICTORY_PARTLY_CLAMP = '1'
+    VICTORY_NEUTRAL_ALL_KINDS = '1'
+    VICTORY_AMBIENT_FILTER = '2'
+    VICTORY_STATE_SYNC_FIX = '1'
+    VICTORY_SPLIT_HEAP_SYNC = '1'
+    VICTORY_DESC_DEFER_CLEAR = '1'
+    VICTORY_KEEP_SHOWN_SAFE = '1'
+    VICTORY_DESC_PAGE_BOUNDARY = '1'
+    VICTORY_TEX_SLOT_SAFE = '1'
+    VICTORY_AHEAD_FINISH_SAFE = '1'
+    VICTORY_TEXPAR_BATCH_SAFE = '1'
+    VICTORY_ALIAS_CACHE_SAFE = '1'
+    VICTORY_RES_RETRY_TRANSIENT = '1'
+    VICTORY_AMBIENT_FAST = '1'
+    VICTORY_AMBIENT_HOLD = '0.6'
+    VICTORY_AMBIENT_GUARD = '1'
+    VICTORY_AMBIENT_AIR_ROOM = '1'
+    VICTORY_VEHICLE_STREAM_SAFE = '1'
+    VICTORY_RESIDENT_FAST = '1'
+    VICTORY_CACHE_DIET = '1'
+    VICTORY_NO_MIRROR = '1'
+    VICTORY_TEX_COPIES_RELEASE = '1'
+    VICTORY_TEXTURE_SUPERSEDED = '1'
+    VICTORY_LIST_FAST_V2 = '1'
+    VICTORY_REFRESH_FAST = '1'
+    VICTORY_SUBMIT_STEPS_FAST = '1'
+    VICTORY_WIDE_FAST = '1'
+    VICTORY_RELAY_HITCH_FIX = '1'
+    VICTORY_INPUT_FAST = '1'
+    VICTORY_SUBMIT_HOTPATH_V2 = '1'
+    VICTORY_LIST_WORKERS_SMART = '1'
+    VICTORY_HLE_FAST = '1'
+    VICTORY_TEX_SIMD_FAST = '1'
+    VICTORY_WC_STREAM_FAST = '1'
+    VICTORY_SENDER_FAST = '1'
+    VICTORY_COMPARE_FETCH_FAST = '1'
+    VICTORY_REMAP_FAST = '1'
+    VICTORY_WATCH_ASK_FAST = '1'
+    VICTORY_PM4_FAST = '1'
+    VICTORY_PSO_LOOKUP_FAST = '1'
+    VICTORY_INDIRECT_HEAP_FAST = '1'
+    VICTORY_DESC_SLOT_FAST = '1'
+    VICTORY_REFLEX_BOOST = '1'
+    VICTORY_ALIAS_CAST = '1'
+    VICTORY_CLAMP_AHEAD = '1'
+    VICTORY_INDOOR_BLOOM_FIX = '1'
+    VICTORY_HYBRID_PCORE = '1'
+    VICTORY_X3D_CCD_PIN = '1'
+    VICTORY_SLOT_EVICT_ON_FULL = '1'
+    VICTORY_INDIRECT_POOL = '1'
+    VICTORY_RAYMISS_KEEP = '0'
+    # v2.3: verified RT-ON-only switches (zero effect when VICTORY_HW_RT is unset/0).
+    VICTORY_RT_SHADOW_FIX = '1'
+    VICTORY_HWRT_MIN_T = '1'
+    VICTORY_HW_RT_FAST_LOAD = '1'
+    VICTORY_HW_RT_SKIN_SYNC = '1'
+    VICTORY_HW_RT_EVICT_SAFE = '1'
+    VICTORY_HW_RT_PERF = '1'
+    VICTORY_REFLECT_SHADERS = 'rt'
+    VICTORY_EXACT64 = 'rt'
 }
 # The 8 GB profile: switches that go over the ones above on a card with less than $card8BelowMB MB of its own
 # (dedicated) memory (the limit is in scripts\launch-checks.ps1), or with -Card8GB. What the F1 menu saved and -More
 # still go over these. The same table is CARD8 in apps\victory\src\play.rs (a test there reads this file: one
 # NAME = 'value' a line).
 $card8 = [ordered]@{
-    # v1.9.5, the low spec mode: textures get 80 % of the card's budget (about 1 GB less texture memory, a little
-    # softer), and the layer's memory windows stay in system memory instead of card memory (about 1 GB).
+    # v1.9.5, the low spec mode: textures get at most 80 % of the card's budget (never raised above a
+    # tighter setting such as 4x MFG's 74 %), memory windows stay in system memory, and v2.3's VRAM-tight
+    # suite cuts ~450-750 MiB of non-texture/empty-heap VRAM waste with zero texture-quality loss.
     VICTORY_TEXTURE_ROOM_PERCENT = '80'
     VICTORY_WINDOWS_BAR_MB = '0'
+    VICTORY_VRAM_TIGHT = '1'
 }
-# The 16 GB RAM profile (ram16 rank 4): off by default; turned on by -Ram16 (PLAY_16GB.cmd) or
-# VICTORY_RAM16_PROFILE=1 in victory-settings.txt / env. Uses existing switches only: Series S + FG off (above),
-# 80 % texture room, 512 MB VRAM reserve, 4 pipeline workers, 15 s allocator trim, 64 MB DirectStorage staging.
+# Auto-16GB RAM savings: switches layered on top of $settings on PCs with less than $ram16BelowMB MB (20 GiB)
+# of physical RAM, or with -Ram16GB (-NoRam16GB turns them off). Includes 128 MiB upload slicing
+# (VICTORY_SEND_MOST_MB=128), kept off on >=20 GiB PCs so BOAT turns stay free of relay landing stutters.
+# What victory-settings.txt (including NAME=0) and -More set still win over these. The same table is
+# RAM16_AUTO in apps\victory\src\play.rs (a test there reads this file: one NAME = 'value' a line).
+$ram16Auto = [ordered]@{
+    VICTORY_NO_MIRROR = '1'
+    VICTORY_TEX_COPIES_RELEASE = '1'
+    VICTORY_TEXTURE_SUPERSEDED = '1'
+    VICTORY_SEND_MOST_MB = '128'
+}
+# The 16 GB RAM profile (Mode 16 / ram16): off by default; turned on by -Ram16 (PLAY_16GB.cmd) or
+# VICTORY_RAM16_PROFILE=1 in victory-settings.txt / env. Common RAM/VRAM caps here; GPU-VRAM-aware and
+# FG-aware texture room / keep-free / BAR window placement are applied by Set-Ram16Settings.
+# VICTORY_DSTORAGE_STAGING_MB is intentionally left unset so VICTORY_DSTORAGE_BUFFERS=1 keeps its
+# 250 ms adaptive pressure staging (256 -> 64 -> 32 MiB). The same base table is RAM16_PROFILE in
+# apps\victory\src\play.rs (a test there reads this file: one NAME = 'value' a line).
 $ram16Settings = [ordered]@{
-    VICTORY_TEXTURE_ROOM_PERCENT = '80'
-    VICTORY_TEXTURE_KEEP_FREE_MB = '512'
-    VICTORY_PIPELINE_WORKERS = '4'
+    VICTORY_PIPELINE_WORKERS = '6'
+    VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_ALLOCATOR_TRIM_S = '15'
-    VICTORY_DSTORAGE_STAGING_MB = '64'
+    # 128 MiB upload slicing + idle L0 Shared GPU memory pool caps on 16 GB RAM: send spares
+    # (768 -> 128 MB, matching 4x 32 MB chunks), exact buffer pool (256 -> 64 MB), upload/shared
+    # copy-source spare pool (1024x2 -> 128 MB), and VRAM-tight non-texture cuts.
+    VICTORY_SEND_MOST_MB = '128'
+    VICTORY_SEND_SPARE_MB = '128'
+    VICTORY_EXACT_POOL_MB = '64'
+    VICTORY_UPLOAD_POOL_MB = '128'
+    VICTORY_VRAM_TIGHT = '1'
 }
 # The card the game will take: the one the menu file names, else -More, else this window (VICTORY_ADAPTER, kept
 # for the game below).
 $adapter = if ($menu['VICTORY_ADAPTER']) { $menu['VICTORY_ADAPTER'] } elseif ($More.VICTORY_ADAPTER) { $More.VICTORY_ADAPTER } else { $env:VICTORY_ADAPTER }
-$gpuName = if ($checks) { Get-CardOwnMB $adapter -NameOnly }
+$selectedCard = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapter } else { $null }
+$gpuName = if ($selectedCard) { [string]$selectedCard.Name } elseif ($checks) { Get-CardOwnMB $adapter -NameOnly } else { '' }
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
+$amdCard = $checks -and (Test-AmdCard $gpuName)
+$amdFsr4 = $checks -and (Test-AmdFsr4Card $gpuName)
 $vfgDir = if ($checks) { Get-VfgDir $repo } elseif ($env:VICTORY_VFG_RUNTIME) { $env:VICTORY_VFG_RUNTIME } else { Join-Path $repo 'nvidia-sdk\vfg' }
 $hasVfgFiles = if ($checks) { Test-VfgFiles $vfgDir } else { Test-Path -LiteralPath (Join-Path $vfgDir 'NVVideoEffects.dll') -PathType Leaf }
 $fgAsked = $FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)
-$autoVfg = $checks -and $FgType -eq 'auto' -and $fgAsked -and $hasVfgFiles -and (Test-VfgAutoCard $gpuName)
-$effectiveFgType = if ($autoVfg) { 'vfg' } else { $FgType }
-if ($checks) {
-    $fx = Get-FsrDir $repo
-    if ($noDlss -or ($effectiveFgType -ne 'vfg' -and ($FrameGen -or $FrameGenReady))) { Initialize-FsrFiles $gpuName $effectiveFgType $fx }
+# `auto` probes DLSS Frame Generation (RTX 40/50, or RTX 20/30 with user-modified NVIDIA SDK DLLs / MFG Unlocker)
+# and falls back to native AMD FSR 3 on stock RTX 20/30. On AMD RDNA 2/3/3.5/4 cards, `auto` and `fsr` upgrade
+# to AMD PC FidelityFX FSR 4/3.1 (`fsr4`). NVIDIA VFG only ships Ada/Blackwell models, so `auto` never hijacks
+# RTX 20/30 to VFG; explicit `-FgType vfg` / F1 stays available.
+$effectiveFgType = if ($amdFsr4 -and $FgType -in 'auto', 'fsr') { 'fsr4' } else { $FgType }
+if ($amdFsr4 -and $FgType -eq 'fsr') {
+    Write-Host 'AMD card: FSR 3 frame generation needs DLSS, which AMD cards do not have; FSR 4 is used.'
 }
-if ($noDlss) {
+$pcFsr = $effectiveFgType -eq 'fsr4'
+if ($pcFsr -and $FrameGen -and $timesWanted -gt 2) {
+    $timesWanted = 2
+    Write-Host 'FSR: 2X MAX (capped from higher frame generation multiplier).'
+}
+if ($checks) {
+    $fx = Get-FsrDir $repo -IncludeUpscaler:$pcFsr
+    if ($noDlss -or $pcFsr -or ($effectiveFgType -ne 'vfg' -and ($FrameGen -or $FrameGenReady))) { Initialize-FsrFiles $gpuName $effectiveFgType $fx }
+}
+if ($amdCard -and -not $env:VICTORY_AMD_SIZE_HANDLE) { $settings.VICTORY_AMD_SIZE_HANDLE = '1' }
+if ($noDlss -and -not $pcFsr) {
     if ($reportDetails) { $launchReasons += 'Card without DLSS: Series S upscaling, frame generation off.' }
     if (-not $SeriesS) { Write-Host 'Series X modes 1, 2, 4 and 6 need DLSS. Switching this run to Series S.' }
     Write-Host "$gpuName uses the game's Series S upscaling. DLSS and frame generation are off."
@@ -453,15 +667,28 @@ if ($noDlss) {
     $Dlss = 'off'
     $FrameGen = $false
     $FrameGenReady = $false
-    if ($gpuName -match 'Radeon|\bAMD\b') { $settings.VICTORY_AMD_SIZE_HANDLE = '1' }
+    $fgAsked = $false
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
-if ($Dlss -ne 'off') {
-    # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them.
-    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
+if ($pcFsr) {
+    if (-not $checks) {
+        $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else { Join-Path $repo 'amd-sdk\FidelityFX\bin' }
+    }
+    if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
+    $settings.VICTORY_PC_FSR = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
+    $settings.VICTORY_DLSS_MODE = if ($Dlss -eq 'off') { 'quality' } else { $Dlss }
+    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
+        if ($reportDetails) { $launchReasons += 'AMD FidelityFX PC upscaler DLL missing.' }
+        Write-Host "No AMD FidelityFX upscaler DLL in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches it from AMD"
+        Write-Host '(about 85 MB, once, with both the FSR 3.1 / FSR 4 upscaler and FSR 3 / FSR 4 frame generation).'
+    }
+}
+if (-not $pcFsr -and $Dlss -ne 'off') {
+    # NVIDIA's files: where VICTORY_STREAMLINE_DIR says (victory-settings.txt, -More, or env), else where Get-NVIDIA-DLSS.cmd puts them.
+    $sl = if ($menu['VICTORY_STREAMLINE_DIR']) { $menu['VICTORY_STREAMLINE_DIR'] } elseif ($More -and $More['VICTORY_STREAMLINE_DIR']) { $More['VICTORY_STREAMLINE_DIR'] } elseif ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
     if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
@@ -484,6 +711,7 @@ if ($Dlss -ne 'off') {
             # of the world with frame generation (an in-world movie kept it shut); with it 2x, 62-66 fps shown.
             $settings.VICTORY_MOVIE_GATE_SCENE = '1'
             $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '90' } else { '86' }
+            $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
         }
     } else {
         if ($reportDetails) { $launchReasons += 'Missing NVIDIA files: running without DLSS and frame generation.' }
@@ -491,24 +719,27 @@ if ($Dlss -ne 'off') {
         Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
     }
 }
-# AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
-# auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
-if ($effectiveFgType -in 'auto', 'fsr' -and $fgAsked) {
+# AMD FSR 3 / FSR 4 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
+# auto: DLSS Frame Generation where it runs, else FSR 3 (NVIDIA RTX 20/30) or FSR 4/3 with PC upscaler (AMD RDNA 2/3/3.5/4).
+if ($effectiveFgType -in 'auto', 'fsr', 'fsr4' -and $fgAsked) {
     if (-not $checks) {
         $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else { Join-Path $repo 'amd-sdk\FidelityFX\bin' }
     }
     if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
     # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
-    # its first 30 s, and in this window) reports whether it runs. FSR 3 needs DLSS upscaling on both consoles.
-    $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
+    # its first 30 s, and in this window) reports whether it runs.
+    $settings.VICTORY_FSR_FRAMEGEN = if ($pcFsr) { '4' } else { '1' }; $settings.VICTORY_FIDELITYFX_DIR = $fx
     if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
-        if ($reportDetails) { $launchReasons += 'AMD FSR 3 frame generation files missing.' }
-        Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
-        Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
+        if ($reportDetails) { $launchReasons += 'AMD FSR 3 / FSR 4 frame generation files missing.' }
+        Write-Host "No AMD FSR files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
+        Write-Host '85 MB, once, with both the FSR 3.1 / FSR 4 upscaler and FSR 3 / FSR 4 frame generation).'
     }
-    if ($effectiveFgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
+    if ($effectiveFgType -in 'fsr', 'fsr4') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' } }
+    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
+        $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
+        $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+    }
 }
 if ($effectiveFgType -eq 'vfg') {
     $settings.Remove('VICTORY_FRAMEGEN')
@@ -540,15 +771,17 @@ elseif ($PictureFixes) {
     $settings.VICTORY_BVH_MISS_SHADE = '1'
 }
 if ($LowWaterLight) { $settings.VICTORY_WATER_LIGHT = '0' }
-$cardMB = if ($NoCard8GB -or -not $checks) { [int64]0 } else { Get-CardOwnMB $adapter }
+$cardMB = if ($NoCard8GB -or -not $checks) { [int64]0 } elseif ($selectedCard) { [int64]$selectedCard.DedicatedMB } else { Get-CardOwnMB $adapter }
 $cardSmall = $cardMB -gt 0 -and $cardMB -lt $card8BelowMB
 $card8On = -not $NoCard8GB -and ($Card8GB -or $cardSmall)
 $card8How = if ($NoCard8GB) { '(-NoCard8GB)' } elseif ($Card8GB) { '(asked with -Card8GB)' } else { '(-NoCard8GB turns it off)' }
 if ($card8On -and $card8.Count -eq 0) { $card8How += '; no switches in it yet' }
-if ($card8On) { foreach ($k in $card8.Keys) { $settings[$k] = $card8[$k] } }
+if ($card8On) { Set-Card8Settings $settings $card8 }
 if ($ram16On) {
-    foreach ($k in $ram16Settings.Keys) { $settings[$k] = $ram16Settings[$k] }
-    Write-Host 'The 16 GB RAM profile is on (Series S, frame generation off, lower texture/worker/staging memory).'
+    $ram16FgOn = Test-Ram16FgOn $settings $noDlss $pcFsr
+    Set-Ram16Settings $settings $ram16Settings $cardMB $card8On $ram16FgOn
+    $ram16Room = if ($settings.VICTORY_TEXTURE_ROOM_PERCENT) { "$($settings.VICTORY_TEXTURE_ROOM_PERCENT)%" } else { 'auto' }
+    Write-Host "The 16 GB RAM profile is on (Series S, adaptive VRAM/BAR balance: room=$ram16Room, bar=$($settings.VICTORY_WINDOWS_BAR_MB) MB, workers=$($settings.VICTORY_PIPELINE_WORKERS))."
     if ($reportDetails) { $launchReasons += '16 GB RAM profile on (-Ram16 / VICTORY_RAM16_PROFILE=1).' }
 }
 # Asked on a card not under the limit (or not read): said here; under it, the checks below say it.
@@ -556,12 +789,13 @@ if ($card8On -and -not $cardSmall) { Write-Host "The 8 GB profile is on $card8Ho
 # The checks before the game loads (scripts\launch-checks.ps1): a line for each thing wrong, none when all is well.
 $checkLines = @()
 $checkRead = ''
+$readings = $null
 if ($checks) {
     $gameDir = try { Split-Path -Parent (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).ProviderPath } catch { '' }
     $cacheNamed = if ($menu['VICTORY_CACHE_DIR']) { $menu['VICTORY_CACHE_DIR'] } elseif ($More.VICTORY_CACHE_DIR) { $More.VICTORY_CACHE_DIR } else { $env:VICTORY_CACHE_DIR }
     try {
         $readings = Get-LaunchReadings $gameDir (Get-CacheDir $cacheNamed $repo)
-        $checkLines = @(Format-LaunchChecks $readings ($FrameGen -and $effectiveFgType -notin 'fsr', 'vfg') $cardMB $card8On $card8How)
+        $checkLines = @(Format-LaunchChecks $readings ($FrameGen -and $effectiveFgType -notin 'fsr', 'fsr4', 'vfg') $cardMB $card8On $card8How)
         # For the log: what was read (0 or empty: not read).
         $checkRead = 'ram_mb={0} commit_mb={1} card_mb={2} hags={3} battery={4} power_saver={5} cold={6}' -f $readings.RamMB, $readings.CommitMB, $cardMB, $readings.Hags, [int]$readings.OnBattery, [int]$readings.PowerSaver, $(if ($null -eq $readings.Cold) { '' } else { [int]$readings.Cold })
     }
@@ -578,6 +812,19 @@ try {
     }
 } catch { }
 Set-WindowsReadDefaults $settings ([Environment]::OSVersion.Version.Build)
+$ram16LimitMB = if ($checks -and $ram16BelowMB -gt 0) { [int64]$ram16BelowMB } else { [int64]20480 }
+$ramMB = if ($readings -and $readings.RamMB -gt 0) { [int64]$readings.RamMB } else { [int64]0 }
+if (-not $ramMB -and -not $NoRam16GB) {
+    try { $ramMB = [int64]([math]::Floor((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 -ErrorAction Stop).TotalPhysicalMemory / 1MB)) } catch { }
+}
+$ramSmall = $ramMB -gt 0 -and $ramMB -lt $ram16LimitMB
+$ram16AutoOn = -not $NoRam16GB -and ($Ram16GB -or $ramSmall)
+$ram16AutoHow = if ($NoRam16GB) { '(-NoRam16GB)' } elseif ($Ram16GB) { '(asked with -Ram16GB)' } else { '(-NoRam16GB turns it off)' }
+if ($ram16AutoOn) {
+    foreach ($k in $ram16Auto.Keys) { $settings[$k] = $ram16Auto[$k] }
+    Write-Host "Automatic 16 GB RAM savings are on $ram16AutoHow."
+    if ($reportDetails) { $launchReasons += "Auto 16 GB RAM savings on $ram16AutoHow." }
+}
 $smallRamWindows = $false
 $smallRamRequest = if ($menu.Contains('VICTORY_SMALL_RAM_WINDOWS')) { $menu['VICTORY_SMALL_RAM_WINDOWS'] } else { $env:VICTORY_SMALL_RAM_WINDOWS }
 if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
@@ -597,6 +844,86 @@ if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
     }
 }
 Join-Settings $settings $menu $More
+Set-HwRtDefaults $settings $menu $More
+# Mouse and keyboard (VICTORY_MNK=1, F1 > MOUSE AND KEYBOARD): mirror apps/victory/src/play.rs by
+# pointing VICTORY_MNK_BINDINGS at bindings.ini (creating it with defaults on first use) when unset.
+if ($settings['VICTORY_MNK'] -eq '1' -and -not $settings['VICTORY_MNK_BINDINGS']) {
+    $mnkHome = if ($settings['VICTORY_HOME']) { $settings['VICTORY_HOME'] } elseif ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+    $mnkFile = Join-Path $mnkHome 'bindings.ini'
+    if (-not (Test-Path -LiteralPath $mnkFile -PathType Leaf)) {
+        try {
+            New-Item -ItemType Directory -Force $mnkHome | Out-Null
+            $repoBindings = Join-Path $repo 'bindings.ini'
+            if (Test-Path -LiteralPath $repoBindings -PathType Leaf) {
+                Copy-Item -LiteralPath $repoBindings -Destination $mnkFile -Force
+            } else {
+                $defaultBindings = @(
+                    '# Edit while the game is closed, or save for your next launch.',
+                    '# Multiple keys for one button are separated by commas. Mouse1 = left, Mouse2 = right.',
+                    '# A-Z, 0-9, named keys below, or Windows virtual key codes such as 0xA2.',
+                    '# Sensitivity is stick deflection per cursor pixel over an 8 ms polling interval.',
+                    'Sensitivity = 0.135',
+                    'MoveUp = W',
+                    'MoveDown = S',
+                    'MoveLeft = A',
+                    'MoveRight = D',
+                    'RT = Mouse1',
+                    'LT = Mouse2',
+                    'A = Shift, Enter',
+                    'B = R, Backspace',
+                    'X = Space',
+                    'Y = F',
+                    'LB = Tab',
+                    'RB = Q',
+                    'LS = Ctrl',
+                    'RS = Mouse3',
+                    'Menu = Esc',
+                    'View = V',
+                    'DpadUp = Up',
+                    'DpadDown = Down',
+                    'DpadLeft = Left',
+                    'DpadRight = Right'
+                ) -join "`r`n"
+                [IO.File]::WriteAllText($mnkFile, ($defaultBindings + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+            }
+        } catch { }
+    }
+    if (Test-Path -LiteralPath $mnkFile -PathType Leaf) {
+        Write-Host "mouse/keyboard on: keys and sensitivity in $mnkFile"
+        $settings['VICTORY_MNK_BINDINGS'] = $mnkFile
+    }
+}
+# An explicit DLSS or FSR 3 choice must not be hijacked by a stale VICTORY_VFG_X left in victory-settings.txt
+# (an explicit -More @{ VICTORY_VFG_X = '...' } override still wins).
+if ($effectiveFgType -in 'dlss', 'fsr' -and -not ($More -and $More.ContainsKey('VICTORY_VFG_X'))) {
+    $settings.Remove('VICTORY_VFG_X')
+}
+# MFG Unlocker (F1 > MFG UNLOCKER, opt-in): fetch if missing and pass VICTORY_MFG_UNLOCKER_DLL to `victory run`.
+if ($settings.VICTORY_MFG_UNLOCKER -eq '1' -and $settings.VICTORY_DLSS -eq '1' -and -not $settings.VICTORY_MFG_UNLOCKER_DLL) {
+    $mfgHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+    $mfgDir = Join-Path $mfgHome 'mfg-unlocker'
+    $mfgDll = Join-Path $mfgDir 'MFGUnlocker.dll'
+    if (-not (Test-Path -LiteralPath $mfgDll -PathType Leaf)) {
+        $mfgScript = Join-Path $PSScriptRoot 'get-mfg-unlocker.ps1'
+        if (Test-Path -LiteralPath $mfgScript -PathType Leaf) {
+            Write-Host 'MFG UNLOCKER is on and not on this PC yet: downloading it.'
+            try { & $mfgScript -To $mfgDir }
+            catch { Write-Host "MFG Unlocker did not arrive ($($_.Exception.Message)): running without it." }
+        }
+    }
+    if (Test-Path -LiteralPath $mfgDll -PathType Leaf) {
+        $settings.VICTORY_MFG_UNLOCKER_DLL = $mfgDll
+    }
+}
+# AMD breakable-glass alpha prepass fix (Darner `8796899`, GPL-3.0-or-later):
+# leave out pixel shader cad3ecfdcdcf2a7d on AMD cards unless VICTORY_AMD_GLASS_PREPASS=1 keeps it.
+if ($amdCard -and $env:VICTORY_AMD_GLASS_PREPASS -ne '1' -and $settings.VICTORY_AMD_GLASS_PREPASS -ne '1') {
+    $curLeave = "$($settings.VICTORY_LEAVE_OUT)".Trim()
+    $parts = @($curLeave -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not ($parts | Where-Object { $_.Equals('cad3ecfdcdcf2a7d', [StringComparison]::OrdinalIgnoreCase) })) {
+        $settings.VICTORY_LEAVE_OUT = if ($parts.Count) { ($parts + 'cad3ecfdcdcf2a7d') -join ',' } else { 'cad3ecfdcdcf2a7d' }
+    }
+}
 if ($smallRamWindows) {
     $grid = if ($settings.VICTORY_WINDOW_KB) { $settings.VICTORY_WINDOW_KB } else { 'default' }
     $tails = if ($settings.VICTORY_WINDOW_TAILS) { $settings.VICTORY_WINDOW_TAILS } else { 'default' }
@@ -607,9 +934,17 @@ if ($smallRamWindows) {
     $checkLines += "Small-RAM windows selected for $([math]::Round($ramGiB, 2)) GiB RAM. Grid (KiB)=$grid, tails=$tails, unpooled=$unpooled, loose_read=$looseRead, stream_bound=$streamBound, extra mesh reach (KiB)=$reach. -NoSmallRamWindows skips this profile."
 }
 foreach ($line in $checkLines) { Write-Host $line }
-if ($noDlss) {
+if ($noDlss -and -not $pcFsr) {
     foreach ($key in 'VICTORY_DLSS', 'VICTORY_FRAMEGEN', 'VICTORY_FSR_FRAMEGEN', 'VICTORY_NATIVE_1440P', 'VICTORY_RENDER_1080P') {
         $settings.Remove($key)
+    }
+}
+if ($pcFsr) {
+    foreach ($key in 'VICTORY_DLSS', 'VICTORY_FRAMEGEN') {
+        $settings.Remove($key)
+    }
+    if (-not ($More -and $More.ContainsKey('VICTORY_VFG_X'))) {
+        $settings.Remove('VICTORY_VFG_X')
     }
 }
 if ($effectiveFgType -eq 'vfg' -and $settings.VICTORY_DLSS -ne '1') {
@@ -623,10 +958,10 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # (VICTORY_MENU_ARGS below, once the game's path is whole).
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
-$settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
-$settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
+$settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } elseif ($settings.VICTORY_PC_FSR -eq '1') { if ($Dlss -eq 'off') { 'quality' } else { $Dlss } } else { 'off' }
+$settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -in '1', '4') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
 if ($effectiveFgType -eq 'vfg') { $settings.VICTORY_MENU_FRAMEGEN = $settings.VICTORY_VFG_X }
-$settings.VICTORY_MENU_FG_TYPE = $FgType
+$settings.VICTORY_MENU_FG_TYPE = if ($pcFsr) { 'fsr4' } else { $FgType }
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
@@ -718,7 +1053,19 @@ foreach ($line in $checkLines) { $writer.WriteLine("# check: $line") }
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
 try {
-    if ($preload) {
+    if ($PreloadOnly) {
+        # Preload shaders using this start's full settings and exit cleanly without starting the game.
+        Write-Host 'Preloading shaders for your current settings. This takes a while (see the lines below).'
+        $began = Get-Date
+        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
+        $preloadCode = $LASTEXITCODE
+        $how = if ($preloadCode -eq 0) { 'done' } else { "ended with code $preloadCode" }
+        $said = 'Preload {0} after {1:N1} min.' -f $how, ((Get-Date) - $began).TotalMinutes
+        $writer.WriteLine("# $said"); Write-Host $said
+        $writer.Dispose()
+        exit $preloadCode
+    }
+    elseif ($preload) {
         # With this start's switches (the translations depend on them); its lines go to the log too.
         Write-Host 'Preloading shaders before the game starts. This takes a while (see the lines below).'
         $began = Get-Date

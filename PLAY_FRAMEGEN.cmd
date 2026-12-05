@@ -1,8 +1,10 @@
 @echo off
-rem One-click GTA VI on VIctory-NVIDIA (DLSS + frame generation). ASCII only.
+rem One-click GTA VI on Xiaohu (DLSS + frame generation). ASCII only.
+rem Tip: double-click Xiaohu-Launcher.cmd for the Xiaohu Launcher window.
 rem   PLAY_FRAMEGEN.cmd          menu
 rem   PLAY_FRAMEGEN.cmd 1..7     start that mode directly
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
+rem   PLAY_FRAMEGEN.cmd preload  preload shaders for current settings without launching the game
 rem   PLAY_FRAMEGEN.cmd report   a short report of the last run (no names or paths), also on the clipboard
 setlocal
 if not defined VICTORY_REPORT_DETAILS set "VICTORY_REPORT_DETAILS=1"
@@ -24,6 +26,7 @@ if not exist "%PS1%" (
   exit /b 1
 )
 if /i "%~1"=="report" goto :report
+if /i "%~1"=="preload" goto :preload
 if /i "%~1"=="check" (
   %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Check
   pause
@@ -33,12 +36,13 @@ set "PICK=%~1"
 if not "%PICK%"=="" goto :run
 
 echo ================================================
-echo   GTA VI - VIctory-NVIDIA, DLSS + frame generation
+echo   GTA VI - Xiaohu, DLSS + frame generation
 echo   (RTX 50: frame generation 4x automatically)
+echo   (GUI: double-click Xiaohu-Launcher.cmd)
 echo ================================================
 echo   1. Series X 1440p + DLSS Quality + frame gen   (sharper, slower)
 echo   2. Series X 1440p + DLSS Quality, no frame gen
-echo   3. Series S + DLSS Quality + frame gen         (recommended: faster)
+echo   3. Series S + DLSS/FSR Quality + frame gen     (Recommended, default)
 echo   4. Series X 1440p + DLSS Performance + frame gen
 echo   5. EXTREME Series S: DLSS Performance + frame gen + big pools + High priority
 echo   6. EXTREME Series X: 1440p DLSS Performance + frame gen + big pools + High priority
@@ -46,10 +50,20 @@ echo   7. LOW SPEC (8 GB cards): Series S + DLSS Performance + frame gen, less t
 echo   R. Report of the last run, to paste for whoever helps you
 echo   Q. Quit
 echo.
-choice /c 1234567RQ /n /m "Choose 1-7, R or Q: "
-if errorlevel 9 goto :end
-if errorlevel 8 goto :report
-if errorlevel 7 (set "PICK=7") else if errorlevel 6 (set "PICK=6") else if errorlevel 5 (set "PICK=5") else if errorlevel 4 (set "PICK=4") else if errorlevel 3 (set "PICK=3") else if errorlevel 2 (set "PICK=2") else (set "PICK=1")
+set "PICK="
+set /p "PICK=Choose 1-7, R or Q [Enter = 3, Recommended]: "
+if "%PICK%"=="" set "PICK=3"
+if /i "%PICK%"=="Q" goto :end
+if /i "%PICK%"=="R" goto :report
+if "%PICK%"=="1" goto :run
+if "%PICK%"=="2" goto :run
+if "%PICK%"=="3" goto :run
+if "%PICK%"=="4" goto :run
+if "%PICK%"=="5" goto :run
+if "%PICK%"=="6" goto :run
+if "%PICK%"=="7" goto :run
+echo Invalid choice "%PICK%". Starting default Mode 3 (Recommended).
+set "PICK=3"
 
 :run
 echo.
@@ -58,6 +72,18 @@ goto :end
 
 :report
 %PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\report.ps1"
+goto :end
+
+:preload
+if "%~2"=="" (
+  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -PreloadOnly
+) else (
+  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode %~2 -PreloadOnly
+)
+set "PRELOAD_RC=%errorlevel%"
+echo.
+pause
+exit /b %PRELOAD_RC%
 
 :end
 if exist "%RESTARTED%" (

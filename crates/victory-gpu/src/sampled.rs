@@ -154,22 +154,19 @@ fn take(m: &Marks, frame: u64) {
     let from = (COUNTS[0].load(Relaxed) as usize % PARTS) * part;
     let watched = !EVICTED.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     let mut again = Vec::new();
-    for w in (from..from + part).step_by(4) {
-        // SAFETY: inside the mapping (above), 16-byte aligned (a buffer
-        // starts on 64 KiB); the card may be writing it.
-        unsafe { read16(m.data.add(w), &mut chunk) };
-        for (k, &word) in chunk.iter().enumerate() {
+    let mut process_words = |base_w: usize, words: &[u32]| {
+        for (k, &word) in words.iter().enumerate() {
             if word == 0 {
                 continue;
             }
             // SAFETY: as above. A bit the card sets between the read and
             // this store is lost until it marks the slot again (at its
             // next read of the texture, at most a frame later).
-            unsafe { m.data.add(w + k).write_volatile(0) };
+            unsafe { m.data.add(base_w + k).write_volatile(0) };
             let mut bits = word;
             n += u64::from(bits.count_ones());
             while bits != 0 {
-                let slot = (w + k) * 32 + bits.trailing_zeros() as usize;
+                let slot = (base_w + k) * 32 + bits.trailing_zeros() as usize;
                 m.seen[slot].store(stamp, Relaxed);
                 if watched {
                     again.push(slot as u32);
@@ -177,6 +174,26 @@ fn take(m: &Marks, frame: u64) {
                 bits &= bits - 1;
             }
         }
+    };
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2_stream = crate::safecopy::wc_stream_fast() && crate::safecopy::avx2();
+    let end = from + part;
+    let mut w = from;
+    while w < end {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2_stream && w + 8 <= end && (m.data.addr() + w * 4).is_multiple_of(32) {
+            let mut chunk8 = [0u32; 8];
+            // SAFETY: 32-byte aligned, inside mapping, AVX2 checked.
+            unsafe { crate::safecopy::stream_load_wc_32(m.data.add(w), &mut chunk8) };
+            process_words(w, &chunk8);
+            w += 8;
+            continue;
+        }
+        // SAFETY: inside the mapping (above), 16-byte aligned (a buffer
+        // starts on 64 KiB); the card may be writing it.
+        unsafe { read16(m.data.add(w), &mut chunk) };
+        process_words(w, &chunk);
+        w += 4;
     }
     if !again.is_empty() {
         let back: Vec<(u32, Vec<usize>)> = {

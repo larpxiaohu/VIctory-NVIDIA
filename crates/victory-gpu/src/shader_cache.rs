@@ -109,6 +109,14 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
             bytes.push(0);
         }
+        // Strict bitwise NaN/Inf scrub + clamp_hdr NaN->0 + integer-view-guarded
+        // R11G11B10 UAV clamp + bufferStore.f32 scrub (`VICTORY_NAN_SCRUB_STRICT=1`,
+        // opt-in): keyed only while on so default cached translations stay valid.
+        // Tag `1v2` invalidates RT4's unguarded `clamp_uav_hdr` translations that
+        // corrupted `R9G9B9E5` GI/reflection `R32_UINT` stores to `0x477C_0000`.
+        if victory_shader::emit::nan_scrub_strict() {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB_STRICT=1v2\0");
+        }
         // And the trees' instance culling widened (`VICTORY_TREE_CULL=1`), only
         // while it is on, as above.
         if victory_shader::emit::tree_cull() {
@@ -127,11 +135,29 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_LDS_PROOFS=1");
             bytes.push(0);
         }
+        // Opt-in reflection shader quality/correctness bundle (`VICTORY_REFLECT_SHADERS=1`)
+        // and exact wave64 folding for reflection resolves (`VICTORY_EXACT64`), each
+        // appended only while active so unset keeps the rel/v2.2-tester cache key.
+        if victory_shader::emit::reflect_shaders() {
+            bytes.extend_from_slice(b"VICTORY_REFLECT_SHADERS=1");
+            bytes.push(0);
+        }
+        if let Some(exact64) = victory_shader::emit::exact64_key() {
+            bytes.extend_from_slice(b"VICTORY_EXACT64=");
+            bytes.extend_from_slice(exact64.as_bytes());
+            bytes.push(0);
+        }
         // And the LDS analysis' commuting atomics (`VICTORY_LDS_COMMUTE=1`), only
         // while it is on, as above.
         if victory_shader::emit::lds_commute() {
             bytes.extend_from_slice(b"VICTORY_LDS_COMMUTE=1");
             bytes.push(0);
+        }
+        // Packed 32-bit texel stores emitted as integer stores
+        // (`VICTORY_PACKED_TEXEL_STORE=1`, upstream 033c372): keyed only while
+        // on so default cached translations stay valid.
+        if victory_shader::emit::packed_texel_store() {
+            bytes.extend_from_slice(b"VICTORY_PACKED_TEXEL_STORE=1\0");
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
@@ -155,6 +181,17 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::bvh_miss_shade() {
             bytes.extend_from_slice(b"VICTORY_BVH_MISS_SHADE=1\0");
         }
+        // Hardware ray tracing (`VICTORY_HW_RT=1`, opt-in; off by default):
+        // keyed only while on, so non-RT shader caches stay separate.
+        if victory_shader::emit::hw_rt() {
+            bytes.extend_from_slice(b"VICTORY_HW_RT=1\0");
+            if !victory_shader::emit::hw_rt_lift() {
+                bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
+            }
+            if victory_shader::emit::hwrt_min_t() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_MIN_T=1\0");
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -171,6 +208,12 @@ fn build() -> [u8; 32] {
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
+}
+
+/// Hex string of [`build`], used to stamp the RT-isolated host pipeline
+/// library so stale libraries from older translator/RT flags are skipped.
+pub(crate) fn build_key_hex() -> String {
+    blake3::Hash::from_bytes(build()).to_hex().to_string()
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -420,6 +463,20 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    let q = &s.ray_queries;
+    if *q != victory_shader::emit::RayQueries::default() {
+        word(&mut out, q.tlas_srvs.len() as u32);
+        for &(tlas, table, dword) in &q.tlas_srvs {
+            word(&mut out, u32::from(tlas));
+            word(&mut out, u32::from(table));
+            word(&mut out, dword);
+        }
+        word(&mut out, u32::from(q.found[0]) | u32::from(q.found[1]) << 16);
+        word(&mut out, u32::from(q.lifted[0]) | u32::from(q.lifted[1]) << 16);
+        let why = q.why.as_deref().map(str::as_bytes).unwrap_or_default();
+        word(&mut out, why.len() as u32);
+        out.extend(why);
+    }
     out
 }
 
@@ -497,6 +554,27 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut ray_queries = victory_shader::emit::RayQueries::default();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        if n > 256 {
+            return None;
+        }
+        for _ in 0..n {
+            ray_queries.tlas_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+        let (found, lifted) = (r.word()?, r.word()?);
+        ray_queries.found = [found as u16, (found >> 16) as u16];
+        ray_queries.lifted = [lifted as u16, (lifted >> 16) as u16];
+        let why = r.list()?;
+        if !why.is_empty() {
+            ray_queries.why = Some(String::from_utf8(why).ok()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -508,6 +586,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         marks,
+        ray_queries,
     })
 }
 
@@ -572,6 +651,7 @@ mod tests {
                 shift: 5,
             }],
             marks: Default::default(),
+            ray_queries: Default::default(),
         }
     }
 
@@ -776,5 +856,242 @@ shade-cache-key={}", blake3::Hash::from_bytes(build()));
         let default_key = key(None);
         assert_eq!(default_key, key(Some("0")), "off by default and the same as =0");
         assert_ne!(default_key, key(Some("1")), "VICTORY_BVH_MISS_SHADE=1 must use a distinct key");
+    }
+
+    #[test]
+    fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
+        let plain = shader();
+        let mut lifted = shader();
+        lifted.ray_queries = victory_shader::emit::RayQueries {
+            tlas_srvs: vec![(victory_shader::emit::SLOT_TLAS_BASE, 1, 16)],
+            found: [3, 1],
+            lifted: [2, 0],
+            why: Some("callback".to_owned()),
+        };
+        let bytes = encode(&lifted);
+        let back = decode(&bytes).expect("decoded");
+        assert_eq!(back.ray_queries, lifted.ray_queries);
+        assert_eq!(decode(&encode(&plain)).expect("decoded").ray_queries, Default::default());
+        assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
+    }
+
+    /// `VICTORY_HW_RT=1` gets its own shader cache key; unset or `0` keeps the
+    /// non-RT key, `VICTORY_HW_RT_LIFT=0` separates the diagnostic no-lift key,
+    /// and `VICTORY_RT_SHADOW_FIX=1` separates the HW-RT key (matching
+    /// `VICTORY_HWRT_MIN_T=1`) while leaving the non-RT key untouched.
+    #[test]
+    fn hw_rt_changes_the_shader_cache_key() {
+        const CHILD: &str = "VICTORY_CACHE_HW_RT_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("hwrt-cache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let key = |hwrt: Option<&str>, lift: Option<&str>, min_t: Option<&str>, rt_shadow_fix: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "hw_rt_changes_the_shader_cache_key",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_HW_RT")
+            .env_remove("VICTORY_HW_RT_LIFT")
+            .env_remove("VICTORY_HWRT_MIN_T")
+            .env_remove("VICTORY_RT_SHADOW_FIX");
+            if let Some(v) = hwrt {
+                cmd.env("VICTORY_HW_RT", v);
+            }
+            if let Some(v) = lift {
+                cmd.env("VICTORY_HW_RT_LIFT", v);
+            }
+            if let Some(v) = min_t {
+                cmd.env("VICTORY_HWRT_MIN_T", v);
+            }
+            if let Some(v) = rt_shadow_fix {
+                cmd.env("VICTORY_RT_SHADOW_FIX", v);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("hwrt-cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let default_key = key(None, None, None, None);
+        assert_eq!(default_key, key(Some("0"), None, None, None), "off by default and matches VICTORY_HW_RT=0");
+        assert_eq!(
+            default_key,
+            key(None, None, None, Some("1")),
+            "VICTORY_RT_SHADOW_FIX=1 without VICTORY_HW_RT must keep the non-RT key invariant"
+        );
+        let on_key = key(Some("1"), None, None, None);
+        assert_ne!(default_key, on_key, "VICTORY_HW_RT=1 must use a distinct key");
+        assert_eq!(
+            on_key,
+            key(Some("1"), None, None, Some("0")),
+            "VICTORY_RT_SHADOW_FIX=0 must match unset under VICTORY_HW_RT=1"
+        );
+        let fix_key = key(Some("1"), None, None, Some("1"));
+        assert_ne!(on_key, fix_key, "VICTORY_RT_SHADOW_FIX=1 must separate the HW-RT cache key");
+        assert_eq!(
+            fix_key,
+            key(Some("1"), None, Some("1"), None),
+            "VICTORY_RT_SHADOW_FIX=1 must share the VICTORY_HWRT_MIN_T=1 HW-RT cache key"
+        );
+        let no_lift_key = key(Some("1"), Some("0"), None, None);
+        assert_ne!(on_key, no_lift_key, "VICTORY_HW_RT_LIFT=0 must use a distinct key");
+    }
+
+    /// `VICTORY_PACKED_TEXEL_STORE=1` gets its own shader cache key; unset or
+    /// `0` keeps the key of a build without it.
+    #[test]
+    fn packed_texel_store_changes_the_shader_cache_key() {
+        const CHILD: &str = "VICTORY_CACHE_PACKED_TEXEL_STORE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("\npacked-cache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let key = |packed: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "packed_texel_store_changes_the_shader_cache_key",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_PACKED_TEXEL_STORE");
+            if let Some(v) = packed {
+                cmd.env("VICTORY_PACKED_TEXEL_STORE", v);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("packed-cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let default_key = key(None);
+        assert_eq!(default_key, key(Some("0")), "off by default and the same as =0");
+        assert_ne!(
+            default_key,
+            key(Some("1")),
+            "VICTORY_PACKED_TEXEL_STORE=1 must use a distinct key"
+        );
+    }
+
+    /// `VICTORY_NAN_SCRUB_STRICT=1` gets its own shader cache key; unset or
+    /// `0` keeps the key of a build without it.
+    #[test]
+    fn rt_flicker_nan_scrub_strict_changes_the_shader_cache_key() {
+        const CHILD: &str = "VICTORY_CACHE_NAN_SCRUB_STRICT_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("\nnan-strict-cache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let key = |strict: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "rt_flicker_nan_scrub_strict_changes_the_shader_cache_key",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_NAN_SCRUB_STRICT");
+            if let Some(v) = strict {
+                cmd.env("VICTORY_NAN_SCRUB_STRICT", v);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("nan-strict-cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let default_key = key(None);
+        assert_eq!(default_key, key(Some("0")), "off by default and matches =0");
+        assert_ne!(
+            default_key,
+            key(Some("1")),
+            "VICTORY_NAN_SCRUB_STRICT=1 must use a distinct key"
+        );
+    }
+
+    #[test]
+    fn rt_shadow_fix_changes_only_the_hw_rt_shader_cache_key() {
+        hw_rt_changes_the_shader_cache_key();
+    }
+
+    /// `VICTORY_REFLECT_SHADERS` and `VICTORY_EXACT64` alter `build()` ONLY
+    /// when active; unset, empty, `0`, and `rt` without RT share the exact
+    /// RT-OFF key.
+    #[test]
+    fn reflect_shaders_and_exact64_change_the_shader_cache_key() {
+        const CHILD: &str = "VICTORY_CACHE_REFLECT_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("\nreflect-cache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let key = |reflect: Option<&str>, exact64: Option<&str>, bvh: Option<&str>, hw_rt: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "reflect_shaders_and_exact64_change_the_shader_cache_key",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_REFLECT_SHADERS")
+            .env_remove("VICTORY_EXACT64")
+            .env_remove("VICTORY_BVH_BUILDER")
+            .env_remove("VICTORY_HW_RT");
+            if let Some(v) = reflect {
+                cmd.env("VICTORY_REFLECT_SHADERS", v);
+            }
+            if let Some(v) = exact64 {
+                cmd.env("VICTORY_EXACT64", v);
+            }
+            if let Some(v) = bvh {
+                cmd.env("VICTORY_BVH_BUILDER", v);
+            }
+            if let Some(v) = hw_rt {
+                cmd.env("VICTORY_HW_RT", v);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("reflect-cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let off = key(None, None, None, None);
+        assert_eq!(off, key(Some("0"), Some("0"), None, None), "0 matches unset");
+        assert_eq!(off, key(Some(""), Some(""), None, None), "empty matches unset");
+        assert_eq!(
+            off,
+            key(Some("rt"), Some("rt"), None, None),
+            "VICTORY_REFLECT_SHADERS=rt and VICTORY_EXACT64=rt without HW_RT must keep RT-OFF cache key invariant"
+        );
+        let two = key(None, Some("71883e40620a567a+7168dd781ca7efb9"), None, None);
+        let all = key(None, Some("1"), None, None);
+        assert_ne!(off, two, "EXACT64 two-hash gets its own key");
+        assert_ne!(off, all, "EXACT64=1 gets its own key");
+        assert_ne!(two, all, "two-hash and =1 keys differ");
+        assert_eq!(two, key(None, Some("auto"), None, None), "auto without RT matches two-hash");
+        assert_eq!(all, key(None, Some("auto"), Some("1"), None), "auto with BVH matches =1");
+        assert_eq!(
+            key(None, Some("1"), None, Some("1")),
+            key(None, Some("auto"), None, Some("1")),
+            "auto with HW_RT matches =1 under HW_RT"
+        );
+        let refl_auto = key(Some("1"), None, None, None);
+        let refl_no_exact = key(Some("1"), Some("0"), None, None);
+        let refl_rt = key(Some("rt"), Some("rt"), None, Some("1"));
+        assert_ne!(off, refl_auto, "VICTORY_REFLECT_SHADERS=1 gets its own key");
+        assert_ne!(refl_auto, two, "VICTORY_REFLECT_SHADERS=1 differs from EXACT64 alone");
+        assert_ne!(refl_auto, refl_no_exact, "EXACT64=0 override changes key");
+        assert_ne!(refl_auto, refl_rt, "HW_RT=1 + rt mode has its own RT-ON key");
     }
 }

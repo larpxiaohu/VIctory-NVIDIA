@@ -116,6 +116,9 @@ static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
 static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// Lock-free 4-slot cache for `VICTORY_HLE_FAST=1`: stores `(movie_ptr | skip_bit)`
+/// (0 = empty; invalidated under `MOVIES` in `close()` before freeing the movie handle).
+static FAST_CACHE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 
 /// The address an import of `dll!name` found at `address` is bound to: a
 /// wrapper for a wrapped Bink export (whether or not movies are skipped).
@@ -171,10 +174,31 @@ fn skipped(movie: *mut Movie) -> bool {
     if movie.is_null() {
         return false;
     }
+    let addr = movie as usize;
+    let fast = crate::fast::enabled() && (addr & 1) == 0;
+    if fast {
+        for slot in &FAST_CACHE {
+            let entry = slot.load(Ordering::Acquire);
+            if (entry & !1) == addr {
+                let skip = (entry & 1) != 0;
+                if skip {
+                    // SAFETY: as below; the title reads these fields, the DLL does not
+                    // run for this movie any more (except to close it).
+                    unsafe {
+                        let frames = (*movie).frames;
+                        (*movie).frame_num = frames;
+                        (*movie).last_frame_num = frames;
+                    }
+                    victory_gpu::streamline::note_bink_movie();
+                }
+                return skip;
+            }
+        }
+    }
     let mode = MODE.load(Ordering::Relaxed);
-    let mut movies = movies();
-    let movies = movies.get_or_insert_with(HashMap::new);
-    let skip = *movies.entry(movie as usize).or_insert_with(|| {
+    let mut movies_guard = movies();
+    let movies = movies_guard.get_or_insert_with(HashMap::new);
+    let skip = *movies.entry(addr).or_insert_with(|| {
         // SAFETY: the title passes the handle the DLL opened; it points at
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
@@ -196,6 +220,22 @@ fn skipped(movie: *mut Movie) -> bool {
         );
         skip
     });
+    if fast {
+        let encoded = addr | usize::from(skip);
+        let mut placed = false;
+        for slot in &FAST_CACHE {
+            let cur = slot.load(Ordering::Relaxed);
+            if cur == 0 || (cur & !1) == addr {
+                slot.store(encoded, Ordering::Release);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            FAST_CACHE[(addr >> 6) & 3].store(encoded, Ordering::Release);
+        }
+    }
+    drop(movies_guard);
     if skip {
         // SAFETY: as above; the title reads these fields, the DLL does not
         // run for this movie any more (except to close it).
@@ -214,10 +254,20 @@ fn skipped(movie: *mut Movie) -> bool {
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-    if movies()
-        .as_mut()
-        .is_some_and(|movies| movies.remove(&(movie as usize)).is_some())
-    {
+    let addr = movie as usize;
+    let removed = {
+        let mut guard = movies();
+        for slot in &FAST_CACHE {
+            let cur = slot.load(Ordering::Relaxed);
+            if (cur & !1) == addr {
+                slot.store(0, Ordering::Release);
+            }
+        }
+        guard
+            .as_mut()
+            .is_some_and(|movies| movies.remove(&addr).is_some())
+    };
+    if removed {
         victory_gpu::streamline::bink_movie_closed();
     }
     forward(CLOSE, movie, a, b, c)
@@ -386,4 +436,79 @@ mod tests {
         // A null handle (a failed open) goes to the DLL.
         assert_eq!(wait(std::ptr::null_mut(), 0, 0, 0), 7);
     }
+
+    #[test]
+    fn fast_bink_cache_matches_legacy_and_invalidates_on_close() {
+        let _mode_lock = crate::fast::test_mode_lock();
+        let _guard = crate::fast::FastOverrideGuard::set(true);
+        extern "system" fn dummy(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+            0
+        }
+        let prev_close = ORIGINALS[CLOSE].swap(dummy as *const () as usize, Ordering::SeqCst);
+        let prev_mode = MODE.swap(Mode::NotLooping as u8, Ordering::SeqCst);
+        let mut m = Box::new(Movie {
+            width: 1920,
+            height: 1080,
+            frames: 100,
+            frame_num: 1,
+            last_frame_num: 0,
+            frame_rate: 30,
+            frame_rate_div: 1,
+            read_error: 0,
+            open_flags: 0,
+        });
+        let ptr: *mut Movie = &mut *m;
+        // First call populates MOVIES + FAST_CACHE -> skipped.
+        assert!(skipped(ptr));
+        // Second call hits FAST_CACHE lock-free.
+        assert!(skipped(ptr));
+        assert_eq!(m.frame_num, 100);
+        // Close invalidates both MOVIES and FAST_CACHE.
+        close(ptr, 0, 0, 0);
+        // Reusing the exact same address with WILL_LOOP must re-evaluate to NOT skipped!
+        m.open_flags = WILL_LOOP;
+        m.frame_num = 1;
+        assert!(!skipped(ptr));
+        assert!(!skipped(ptr));
+        close(ptr, 0, 0, 0);
+        MODE.store(prev_mode, Ordering::SeqCst);
+        ORIGINALS[CLOSE].store(prev_close, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_bink_pair() -> (f64, f64) {
+    extern "system" fn dummy(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+        0
+    }
+    let prev_close = ORIGINALS[CLOSE].swap(dummy as *const () as usize, Ordering::SeqCst);
+    let mut m = Box::new(Movie {
+        width: 1920,
+        height: 1080,
+        frames: 100,
+        frame_num: 1,
+        last_frame_num: 0,
+        frame_rate: 30,
+        frame_rate_div: 1,
+        read_error: 0,
+        open_flags: WILL_LOOP,
+    });
+    let ptr: *mut Movie = &mut *m;
+    let run = |fast: bool| -> f64 {
+        let _g = crate::fast::FastOverrideGuard::set(fast);
+        let _ = skipped(ptr); // warm
+        const N: usize = 300_000;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..N {
+            acc += usize::from(skipped(ptr));
+        }
+        std::hint::black_box(acc);
+        let ns = t0.elapsed().as_secs_f64() * 1e9 / N as f64;
+        close(ptr, 0, 0, 0);
+        ns
+    };
+    let out = (run(false), run(true));
+    ORIGINALS[CLOSE].store(prev_close, Ordering::SeqCst);
+    out
 }

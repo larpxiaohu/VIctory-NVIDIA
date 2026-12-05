@@ -48,6 +48,7 @@ impl Limit {
 }
 
 static LIMIT: Limit = Limit::new();
+static UNTAGGED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -59,18 +60,29 @@ fn now_ms() -> u64 {
 /// (inline or on the present thread, a movie plane), `why` what left the
 /// tags out.
 pub(crate) fn untagged(frame: u64, path: &'static str, why: &str) {
+    let total = UNTAGGED_TOTAL.fetch_add(1, Relaxed) + 1;
     if let Some(count) = LIMIT.note(now_ms()) {
         tracing::warn!(
             frame,
             path,
             why,
             count,
+            total,
             "DLSS Frame Generation asked for a present without depth or motion vectors tagged (count: since the last such line)"
         );
     }
 }
 
 static ONE_SHOWN: Limit = Limit::new();
+static ONE_SHOWN_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative generated-frame drop counts since startup: `(one_shown_total, untagged_total)`.
+pub(crate) fn totals() -> (u64, u64) {
+    (
+        ONE_SHOWN_TOTAL.load(Relaxed),
+        UNTAGGED_TOTAL.load(Relaxed),
+    )
+}
 
 /// Present calls with frame generation in the system now (the inline path
 /// and the present thread can both present), kept around the call itself by
@@ -94,6 +106,7 @@ pub(crate) fn present_in(begins: bool) {
 /// Called after the present returned: `presents_in` counts the present
 /// calls of the other path still in the system.
 pub(crate) fn one_shown(frame: u64, path: &'static str, shown: u32) {
+    let total = ONE_SHOWN_TOTAL.fetch_add(1, Relaxed) + 1;
     if let Some(count) = ONE_SHOWN.note(now_ms()) {
         let thread = std::thread::current();
         // SAFETY: no arguments.
@@ -109,6 +122,7 @@ pub(crate) fn one_shown(frame: u64, path: &'static str, shown: u32) {
             thread = thread.name().unwrap_or("unnamed"),
             presents_in = PRESENTS_IN.load(Relaxed),
             count,
+            total,
             "DLSS Frame Generation: a present with it on showed no generated frame (count: since the last such line)"
         );
     }

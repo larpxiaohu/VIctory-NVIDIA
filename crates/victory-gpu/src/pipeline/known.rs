@@ -21,15 +21,124 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// Read-only `(offset, len)` index over `known-shaders.bin` used by
+/// `VICTORY_CACHE_DIET=1` to keep shader containers on disk instead of RAM.
+/// `FileExt::seek_read` is thread-safe on Windows (`OVERLAPPED` offset), so
+/// concurrent shader translations read without serializing on a mutex.
+pub(super) struct ShaderArchive {
+    file: std::fs::File,
+    offsets: RwLock<HashMap<[u8; 32], (u64, u32)>>,
+}
+
+impl ShaderArchive {
+    pub(super) fn open_dir(dir: &Path) -> Option<Self> {
+        let path = dir.join(SHADERS);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .ok()?;
+        let mut offsets = HashMap::new();
+        walk_shaders(dir, |_, hash, at, len| {
+            offsets.insert(hash, (at, len));
+        });
+        tracing::info!(
+            shaders = offsets.len(),
+            "cache diet: indexed known-shaders.bin for disk-backed shader containers (VICTORY_CACHE_DIET=1)"
+        );
+        Some(Self {
+            file,
+            offsets: RwLock::new(offsets),
+        })
+    }
+
+    pub(super) fn location(&self, hash: &[u8; 32], expected_len: usize) -> Option<(u64, u32)> {
+        let &(offset, len) = self.offsets.read().unwrap_or_else(|e| e.into_inner()).get(hash)?;
+        (len as usize == expected_len).then_some((offset, len))
+    }
+
+    pub(super) fn insert_many(&self, entries: &[([u8; 32], u64, u32)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut map = self.offsets.write().unwrap_or_else(|e| e.into_inner());
+        for &(hash, offset, len) in entries {
+            map.entry(hash).or_insert((offset, len));
+        }
+    }
+
+    pub(super) fn read(&self, offset: u64, len: u32) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; len as usize];
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = self.file.seek_read(&mut buf[done..], offset + done as u64).ok()?;
+            if n == 0 {
+                return None;
+            }
+            done += n;
+        }
+        Some(buf)
+    }
+}
+
+static ARCHIVE: OnceLock<ShaderArchive> = OnceLock::new();
+
+fn archive() -> Option<&'static ShaderArchive> {
+    if let Some(a) = ARCHIVE.get() {
+        return Some(a);
+    }
+    let dir = super::library::folder()?;
+    if !dir.join(SHADERS).exists() {
+        return None;
+    }
+    // Race-safe lazy open: if two threads race, `OnceLock::get_or_init` drops
+    // the loser after opening, or we serialize via a small init lock.
+    static OPENING: Mutex<()> = Mutex::new(());
+    let _g = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = ARCHIVE.get() {
+        return Some(a);
+    }
+    let opened = ShaderArchive::open_dir(&dir)?;
+    let _ = ARCHIVE.set(opened);
+    ARCHIVE.get()
+}
+
+pub(super) fn archived_location(hash: &[u8; 32], expected_len: usize) -> Option<(u64, u32)> {
+    archive()?.location(hash, expected_len)
+}
+
+pub(super) fn read_archived(offset: u64, len: u32) -> Option<Vec<u8>> {
+    archive()?.read(offset, len)
+}
+
+fn parse_appended_shaders(bytes: &[u8], base_offset: u64) -> Vec<([u8; 32], u64, u32)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 37 <= bytes.len() {
+        let len = u32::from_le_bytes([bytes[pos + 33], bytes[pos + 34], bytes[pos + 35], bytes[pos + 36]]);
+        let end = pos + 37 + len as usize;
+        if end > bytes.len() {
+            break;
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&bytes[pos + 1..pos + 33]);
+        out.push((hash, base_offset + pos as u64 + 37, len));
+        pos = end;
+    }
+    out
+}
 
 pub(super) const SHADERS: &str = "known-shaders.bin";
 pub(super) const PIPELINES: &str = "known-pipelines.bin";
@@ -109,16 +218,18 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
+        let hash = s.full_hash;
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
         entry.extend(hash);
         if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
+            s.with_container(|bytes| {
+                let new = &mut book.new[0];
+                new.push(stage);
+                new.extend(hash);
+                new.extend((bytes.len() as u32).to_le_bytes());
+                new.extend(bytes);
+            });
         }
     }
     entry.push(u8::from(graphics.is_some()));
@@ -140,15 +251,30 @@ fn flush() {
         }
         (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
     };
+    let mut shader_base = None;
     for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join(file))
-            .and_then(|mut f| f.write_all(bytes));
+            .and_then(|mut f| {
+                if *file == SHADERS && super::cache_diet() && !bytes.is_empty() {
+                    shader_base = f.metadata().ok().map(|m| m.len());
+                }
+                f.write_all(bytes)
+            });
         if let Err(e) = written {
             tracing::warn!(error = %e, file, "title pipelines not written down");
             return;
+        }
+    }
+    if super::cache_diet()
+        && let Some(base) = shader_base
+    {
+        let appended = parse_appended_shaders(&new[0], base);
+        if let Some(a) = archive() {
+            a.insert_many(&appended);
+            super::spill_shaders_to_disk(&appended);
         }
     }
     tracing::info!(pipelines = added, "title pipelines written down");
@@ -176,17 +302,29 @@ pub(super) fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)
 }
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
-/// ends.
+/// ends. Streams through a `BufReader` so reading a 50+ MiB `known-pipelines.bin`
+/// never allocates a contiguous whole-file buffer.
 fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
-    let (mut at, mut n) = (0, 0);
-    while let Some(head) = bytes.get(at..at + 4) {
-        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        let Some(entry) = bytes.get(at + 4..at + 4 + size) else { break };
-        f(n, entry);
-        (at, n) = (at + 4 + size, n + 1);
+    let Ok(file) = std::fs::File::open(dir.join(PIPELINES)) else { return 0 };
+    let file_len = file.metadata().map_or(0, |m| m.len());
+    let mut file = std::io::BufReader::new(file);
+    let (mut at, mut n) = (0u64, 0usize);
+    let mut head = [0u8; 4];
+    let mut entry = Vec::new();
+    while file.read_exact(&mut head).is_ok() {
+        let size = u32::from_le_bytes(head) as usize;
+        if at + 4 + size as u64 > file_len {
+            break;
+        }
+        entry.resize(size, 0);
+        if file.read_exact(&mut entry).is_err() {
+            break;
+        }
+        f(n, &entry);
+        at += 4 + size as u64;
+        n += 1;
     }
-    at as u64
+    at
 }
 
 /// How many pipelines are known in `dir`.
@@ -238,7 +376,7 @@ pub fn preload_auto() -> bool {
 /// the list grows as runs meet new samplers).
 pub fn library_stamp() -> Option<String> {
     let host = crate::host::host()?;
-    let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    let card = crate::host::adapter::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
     let mut h = blake3::Hasher::new();
     h.update(b"library stamp 1\n");
     h.update(&crate::shader_cache::translation());
@@ -670,5 +808,87 @@ mod tests {
         assert!(matches!(decide(), AutoPreload::Run(_)));
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 2, "{left:?}");
+    }
+
+    #[test]
+    fn ram_tex_deep_shader_archive_disk_roundtrip_and_streaming_walk_pipelines() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_rec = |stage: u8, payload: &[u8]| -> ([u8; 32], Vec<u8>) {
+            let hash = *blake3::hash(payload).as_bytes();
+            let mut rec = Vec::with_capacity(37 + payload.len());
+            rec.push(stage);
+            rec.extend_from_slice(&hash);
+            rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            rec.extend_from_slice(payload);
+            (hash, rec)
+        };
+        let p1 = b"container-alpha-0123456789".to_vec();
+        let p2 = vec![0x5Au8; 8192];
+        let (h1, r1) = make_rec(0, &p1);
+        let (h2, r2) = make_rec(1, &p2);
+        let mut initial = Vec::new();
+        initial.extend_from_slice(&r1);
+        initial.extend_from_slice(&r2);
+        let base_len = initial.len() as u64;
+        std::fs::write(dir.path().join(SHADERS), &initial).unwrap();
+
+        let archive = std::sync::Arc::new(ShaderArchive::open_dir(dir.path()).expect("archive opens"));
+        let (o1, l1) = archive.location(&h1, p1.len()).expect("h1 indexed");
+        let (o2, l2) = archive.location(&h2, p2.len()).expect("h2 indexed");
+        assert!(archive.location(&h1, p1.len() + 1).is_none());
+
+        // Concurrent seek_read across 4 threads returns byte-exact containers.
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let a = archive.clone();
+                let exp1 = p1.clone();
+                let exp2 = p2.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..16 {
+                        if t % 2 == 0 {
+                            assert_eq!(a.read(o1, l1).as_deref(), Some(exp1.as_slice()));
+                            assert_eq!(a.read(o2, l2).as_deref(), Some(exp2.as_slice()));
+                        } else {
+                            assert_eq!(a.read(o2, l2).as_deref(), Some(exp2.as_slice()));
+                            assert_eq!(a.read(o1, l1).as_deref(), Some(exp1.as_slice()));
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        // Appended shader registration + readback.
+        let p3 = b"newly-flushed-compute-shader".to_vec();
+        let (h3, r3) = make_rec(5, &p3);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(SHADERS))
+            .unwrap()
+            .write_all(&r3)
+            .unwrap();
+        let appended = parse_appended_shaders(&r3, base_len);
+        assert_eq!(appended.len(), 1);
+        archive.insert_many(&appended);
+        let (o3, l3) = archive.location(&h3, p3.len()).expect("h3 indexed");
+        assert_eq!(archive.read(o3, l3).as_deref(), Some(p3.as_slice()));
+
+        // Streaming walk_pipelines parity with torn end.
+        let mut pbytes = Vec::new();
+        for n in 0..4u8 {
+            pbytes.extend_from_slice(&24u32.to_le_bytes());
+            pbytes.extend_from_slice(&[n; 24]);
+        }
+        // Append a torn header claiming 100 bytes with only 10 present.
+        pbytes.extend_from_slice(&100u32.to_le_bytes());
+        pbytes.extend_from_slice(&[0xFF; 10]);
+        std::fs::write(dir.path().join(PIPELINES), &pbytes).unwrap();
+        let mut got = Vec::new();
+        let end = walk_pipelines(dir.path(), |idx, entry| got.push((idx, entry.to_vec())));
+        assert_eq!(end, 4 * 28);
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[3], (3, vec![3u8; 24]));
     }
 }

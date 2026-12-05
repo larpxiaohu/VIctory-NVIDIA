@@ -657,47 +657,369 @@ fn batch_clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// Whether `VICTORY_CLAMP_AHEAD=1` is enabled (opt-in; unset = off, exact
+/// `rel/v2.2-tester` inline clamp path). Hoists pre-write batched indirect
+/// clamps and their `card_budget` zero/readback out of the graphics draw stream
+/// into pooled submission-time compute command lists, eliminating inline
+/// graphics<->compute context switches and batching transitions across
+/// consecutive pure-draw lists.
+pub(crate) fn clamp_ahead_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = CLAMP_AHEAD_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CLAMP_AHEAD");
+        if on {
+            tracing::info!(
+                "VICTORY_CLAMP_AHEAD=1: hoisting pre-write indirect argument clamps into pooled compute command lists"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLAMP_AHEAD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_clamp_ahead<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CLAMP_AHEAD_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = CLAMP_AHEAD_TEST.with(|c| c.replace(Some(on)));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// A pre-write batched indirect clamp deferred from `HostList::list` to a
+/// submission-time pooled compute command list (`VICTORY_CLAMP_AHEAD=1`).
+pub(crate) struct HoistedClamp {
+    pub(crate) dst: ID3D12Resource,
+    pub(crate) budget: u64,
+    pub(crate) sources: [u64; batch::SOURCES],
+    pub(crate) jobs: u64,
+    pub(crate) job_count: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// Per-list descriptor passed to [`record_hoisted_group`].
+pub(crate) struct HoistGroupList<'a> {
+    pub(crate) clamps: &'a [HoistedClamp],
+    /// `(card_budget, (mapped_budget, mapped_offset))` if this list uses a
+    /// device-local `card_budget` buffer (`VICTORY_CARD_BUDGET=1`).
+    pub(crate) card_budget: Option<(&'a ID3D12Resource, (&'a ID3D12Resource, u64))>,
+    /// Whether this list also recorded an inline clamp after a buffer write
+    /// (if true, `card_budget` stays in `UNORDERED_ACCESS` and `HostList::close`
+    /// runs `card_budget_out`; if false, the hoist pass runs `card_budget_out`
+    /// and leaves `card_budget` in `COMMON`).
+    pub(crate) had_inline_clamp: bool,
+}
+
+/// Resource-scoped UAV barrier on `res`.
+pub(crate) fn uav_barrier_for(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed COM pointer that the barrier never releases.
+                pResource: std::mem::ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(res) })),
+            }),
+        },
+    }
+}
+
+/// Records all hoisted batches of a contiguous hoist group into a single
+/// compute section on `l` using `c` (root signature & PSO bound ONCE, all
+/// `card_budget` zeroing/readbacks and `dst` transitions batched).
+pub(crate) fn record_hoisted_group_with(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    group: &[HoistGroupList<'_>],
+) -> u64 {
+    use windows::core::Interface;
+    let mut card_to_copy: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut card_zeros: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = Vec::new();
+    let mut pre_dispatch: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut post_dispatch: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut card_out_copies: Vec<(&ID3D12Resource, u64, &ID3D12Resource)> = Vec::new();
+    let mut card_to_common: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut seen_dst: Vec<usize> = Vec::new();
+
+    let mut post_global_uav = false;
+    // 1. Collect all unique `card_budget` zeroes and all unique `dst` scratch buffers.
+    pre_dispatch.push(uav_barrier());
+    for entry in group {
+        if entry.clamps.is_empty() {
+            continue;
+        }
+        if let Some((card, (mapped, offset))) = entry.card_budget {
+            card_to_copy.push(crate::host::transition(
+                card,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ));
+            // SAFETY: live D3D12 buffer resource.
+            let at = unsafe { card.GetGPUVirtualAddress() };
+            for off in [0u64, 4, 8, 12, 16] {
+                card_zeros.push(D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: at + off,
+                    Value: 0,
+                });
+            }
+            pre_dispatch.push(crate::host::transition(
+                card,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+            if !entry.had_inline_clamp {
+                post_dispatch.push(crate::host::transition(
+                    card,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+                card_out_copies.push((mapped, offset, card));
+                card_to_common.push(crate::host::transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            } else {
+                // Keep `card` in UAV for the list's later inline clamp(s),
+                // syncing its writes before the title list starts even if
+                // `VICTORY_QUIET_WAITS` elides the inline leading UAV barrier.
+                post_dispatch.push(uav_barrier_for(card));
+            }
+        } else if entry.had_inline_clamp && !post_global_uav {
+            post_global_uav = true;
+            post_dispatch.push(uav_barrier());
+        }
+        for clamp in entry.clamps {
+            let raw = clamp.dst.as_raw() as usize;
+            if !seen_dst.contains(&raw) {
+                seen_dst.push(raw);
+                pre_dispatch.push(crate::host::transition(
+                    &clamp.dst,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                post_dispatch.push(crate::host::transition(
+                    &clamp.dst,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ));
+            }
+        }
+    }
+
+    if seen_dst.is_empty() {
+        return 0;
+    }
+
+    let mut dispatched = 0u64;
+    // SAFETY: `l` is an open graphics command list; all referenced buffers are
+    // live and held by the owning `HostList`s for the duration of the flight.
+    unsafe {
+        if !card_to_copy.is_empty()
+            && let Ok(list2) = l.cast::<ID3D12GraphicsCommandList2>()
+        {
+            l.ResourceBarrier(&card_to_copy);
+            list2.WriteBufferImmediate(card_zeros.len() as u32, card_zeros.as_ptr(), None);
+        }
+        l.ResourceBarrier(&pre_dispatch);
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        for entry in group {
+            let mut ran_in_list = false;
+            for clamp in entry.clamps {
+                let job_count = clamp.job_count.load(std::sync::atomic::Ordering::Relaxed);
+                if job_count == 0 {
+                    continue;
+                }
+                if ran_in_list {
+                    // Preserve exact per-list budget atomic ordering between
+                    // consecutive hoisted batches of the SAME HostList.
+                    let b = match entry.card_budget {
+                        Some((card, _)) => uav_barrier_for(card),
+                        None => uav_barrier(),
+                    };
+                    l.ResourceBarrier(&[b]);
+                }
+                let dst_gpu = clamp.dst.GetGPUVirtualAddress();
+                batch::record_hoisted_dispatch(
+                    l,
+                    dst_gpu,
+                    clamp.budget,
+                    clamp.sources,
+                    clamp.jobs,
+                    job_count,
+                );
+                ran_in_list = true;
+                dispatched += 1;
+            }
+        }
+        if !post_dispatch.is_empty() {
+            l.ResourceBarrier(&post_dispatch);
+        }
+        for (mapped, offset, card) in card_out_copies {
+            l.CopyBufferRegion(mapped, offset + 4, card, 4, 16);
+        }
+        if !card_to_common.is_empty() {
+            l.ResourceBarrier(&card_to_common);
+        }
+    }
+    dispatched
+}
+
+/// Records all hoisted batches of a group using the host's cached `batch_clamp` PSO.
+pub(crate) fn record_hoisted_group(
+    l: &ID3D12GraphicsCommandList,
+    group: &[HoistGroupList<'_>],
+) -> u64 {
+    let Some(c) = batch_clamp() else {
+        return 0;
+    };
+    record_hoisted_group_with(c, l, group)
+}
+
+/// `VICTORY_CLAMP_AHEAD=1` counters: [0] hoisted batches dispatched, [1] hoist
+/// groups recorded, [2] inline batches recorded while `VICTORY_CLAMP_AHEAD=1`.
+static CLAMP_AHEAD_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(crate) fn note_clamp_ahead_group(dispatched: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    CLAMP_AHEAD_STATS[0].fetch_add(dispatched, Relaxed);
+    CLAMP_AHEAD_STATS[1].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn clamp_ahead_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !clamp_ahead_on() || frames <= 0.0 {
+        return;
+    }
+    let [hoisted, groups, inline] = [0, 1, 2].map(|i| CLAMP_AHEAD_STATS[i].swap(0, Relaxed));
+    if hoisted + groups + inline == 0 {
+        return;
+    }
+    tracing::info!(
+        "indirect clamps per frame (VICTORY_CLAMP_AHEAD=1): {:.1} hoisted batches in {:.1} groups, {:.1} inline",
+        hoisted as f64 / frames,
+        groups as f64 / frames,
+        inline as f64 / frames
+    );
+}
+
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
 /// the executions recorded after it, of `source` (a host copy's number and
-/// buffer) and of the `recent` ones after it. The table to add them to,
-/// and the scratch buffer its places are in. Replaces the list's compute
-/// root signature and pipeline (callers bind theirs after). `None` if the
-/// clamp is not available.
+/// buffer) and of the `recent` ones after it. Returns `(table, dst, hoisted)`.
+/// When `hoisted` is `false`, the pass was recorded inline into `list.list`
+/// (replacing its compute root signature and pipeline). When `hoisted` is
+/// `true` (`VICTORY_CLAMP_AHEAD=1` before any buffer write in `list`), the
+/// compute pass is deferred to a submission-time hoist command list and
+/// `list.list`'s compute state is untouched.
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
-) -> Option<(batch::Table, ID3D12Resource)> {
+) -> Option<(batch::Table, ID3D12Resource, bool)> {
+    open_batch_inner(
+        list,
+        source,
+        recent.iter().map(|(id, buf)| (*id, buf)),
+        false,
+        None,
+    )
+}
+
+/// Zero-allocation fast variant of [`open_batch`] (`VICTORY_INDIRECT_HEAP_FAST=1`):
+/// accepts a stack slice of recent sources and reuses a [`batch::FastTable`].
+pub(crate) fn open_batch_fast(
+    list: &HostList,
+    source: (u64, &ID3D12Resource),
+    recent: &[Option<(u64, ID3D12Resource)>],
+    spare: Option<Box<batch::FastTable>>,
+) -> Option<(batch::Table, ID3D12Resource, bool)> {
+    open_batch_inner(
+        list,
+        source,
+        recent.iter().flatten().map(|(id, buf)| (*id, buf)),
+        true,
+        spare,
+    )
+}
+
+fn open_batch_inner<'a>(
+    list: &HostList,
+    source: (u64, &ID3D12Resource),
+    recent: impl Iterator<Item = (u64, &'a ID3D12Resource)>,
+    fast: bool,
+    spare: Option<Box<batch::FastTable>>,
+) -> Option<(batch::Table, ID3D12Resource, bool)> {
     let c = batch_clamp()?;
-    let budget = list.budget()?;
-    let (jobs, at) = list.scratch(batch::TABLE)?;
-    let (dst, base, before) = list.batch_place()?;
+    let hoist = clamp_ahead_on() && !list.ever_wrote_buffer();
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
     };
+    let first_src_gpu = gpu(source.1)?;
+    let budget = if hoist { list.budget_gpu_only()? } else { list.budget()? };
+    let (jobs, at) = list.scratch(batch::TABLE)?;
+    let (dst, base, before) = list.batch_place()?;
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
-    let mut sources = [gpu(source.1)?; batch::SOURCES];
+    let mut sources = [first_src_gpu; batch::SOURCES];
     ids[0] = source.0;
-    let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
+    let others = recent.filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
-            (ids[i + 1], sources[i + 1]) = (*id, at);
+            (ids[i + 1], sources[i + 1]) = (id, at);
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    if hoist {
+        let job_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        list.push_hoisted_clamp(HoistedClamp {
+            dst: dst.clone(),
+            budget,
+            sources,
+            jobs,
+            job_count: job_count.clone(),
+        });
+        // SAFETY: the list's own upload memory of that many bytes, 256-byte
+        // aligned, until it is reset.
+        let table = if fast {
+            unsafe { batch::Table::new_fast_with_count(at, base, ids, spare, job_count) }
+        } else {
+            unsafe { batch::Table::new_with_count(at, base, ids, job_count) }
+        };
+        return Some((table, dst, true));
+    }
+    if clamp_ahead_on() {
+        CLAMP_AHEAD_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     list.card_kind(crate::host::card_times::Kind::OwnClamp, 0);
     let wait = list.quiet_waits.keep();
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs, wait);
     list.quiet_waits.work();
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+    let table = if fast {
+        unsafe { batch::Table::new_fast(at, base, ids, spare) }
+    } else {
+        unsafe { batch::Table::new(at, base, ids) }
+    };
+    Some((table, dst, false))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
@@ -3972,7 +4294,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let mut expected = 0;
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
-                let (mut table, scratch) =
+                let (mut table, scratch, _) =
                     open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())]).unwrap();
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
@@ -4033,7 +4355,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             std::ptr::write_bytes(hits_ptr, 0, 256);
             hits_buf.GetGPUVirtualAddress()
         };
-        let (mut table, scratch) = open_batch(&list, (1, &source), &[(1, source.clone())]).unwrap();
+        let (mut table, scratch, _) = open_batch(&list, (1, &source), &[(1, source.clone())]).unwrap();
         // SAFETY: an open list; the worker's root signature and pipeline;
         // buffers the test holds until the list has run.
         unsafe {
@@ -4147,6 +4469,391 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             let what = if run == 0 { "each clamped on its own".to_owned() } else { format!("a batch every {run}") };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
+        }
+    }
+
+    /// Live D3D12 parity + GPU timestamp benchmark for `VICTORY_CLAMP_AHEAD=1`:
+    /// 1) Runs on WARP to verify bit-exact clamped indirect outputs & budget words
+    ///    between `record_hoisted_group_with` and inline `batch::record`, covering:
+    ///    - List 0: 2 hoisted batches sharing `card_budget` (inter-batch UAV barrier)
+    ///    - List 1: empty hoisted batch (`job_count == 0`, valid transitions, 0 dispatches)
+    ///    - List 2: hoisted batch (`had_inline_clamp == true`) + subsequent inline batch
+    ///    - Repeated `[A, B, A]` re-execution using the same buffers after `COMMON` reset
+    /// 2) Runs on hardware GPU (if available) to measure real GPU timestamp delta of
+    ///    interleaved inline `OwnClamp` (baseline) vs `VICTORY_CLAMP_AHEAD=1` hoisted group.
+    #[test]
+    fn alias_cast_clamp_ahead_parity_and_gpu_bench() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU32;
+
+        // Part 1: Bit-exact parity on WARP across all hoist-group edge cases.
+        if let Some(mut gpu) = WarpHarness::new() {
+            let batch_c = make_from(&gpu.device, batch::SOURCE).expect("batch clamp shader");
+            let sig = gpu.signature(2, batch::SLOT);
+
+            // Source buffer: records 0..16 are dispatch records (x = i+1, 1, 1),
+            // records 16..20 are mesh records (x = 12, 25, 15, 40; 1, 1) used to
+            // assert exact `card_budget` accumulation & `card_budget_out` readback.
+            let (src_buf, src_ptr, src_gpu) = gpu.shared_buffer(4096);
+            for i in 0..16u32 {
+                unsafe {
+                    let p = src_ptr.cast::<u32>().add(i as usize * 8);
+                    p.add(0).write_volatile(i + 1);
+                    p.add(1).write_volatile(1);
+                    p.add(2).write_volatile(1);
+                }
+            }
+            for (k, &mesh_x) in [12u32, 25, 15, 40].iter().enumerate() {
+                unsafe {
+                    let p = src_ptr.cast::<u32>().add((16 + k) * 8);
+                    p.add(0).write_volatile(mesh_x);
+                    p.add(1).write_volatile(1);
+                    p.add(2).write_volatile(1);
+                }
+            }
+            let sources = [src_gpu; batch::SOURCES];
+
+            // Job tables (mapped shared buffers, 256-byte aligned).
+            let (_j0a_buf, j0a_ptr, j0a_gpu) = gpu.shared_buffer(batch::TABLE);
+            let (_j0b_buf, j0b_ptr, j0b_gpu) = gpu.shared_buffer(batch::TABLE);
+            let (_j1_buf, j1_ptr, j1_gpu) = gpu.shared_buffer(batch::TABLE);
+            let (_j2h_buf, j2h_ptr, j2h_gpu) = gpu.shared_buffer(batch::TABLE);
+            let (_j2i_buf, j2i_ptr, j2i_gpu) = gpu.shared_buffer(batch::TABLE);
+
+            let cnt0a = Arc::new(AtomicU32::new(0));
+            let cnt0b = Arc::new(AtomicU32::new(0));
+            let cnt1 = Arc::new(AtomicU32::new(0));
+            let cnt2h = Arc::new(AtomicU32::new(0));
+            let cnt2i = Arc::new(AtomicU32::new(0));
+
+            let mut t0a = unsafe { batch::Table::new_with_count(j0a_ptr, 0, [1, 0, 0, 0], cnt0a.clone()) };
+            let mut t0b = unsafe { batch::Table::new_with_count(j0b_ptr, batch::JOBS * batch::SLOT, [1, 0, 0, 0], cnt0b.clone()) };
+            let _t1_empty = unsafe { batch::Table::new_with_count(j1_ptr, 0, [1, 0, 0, 0], cnt1.clone()) };
+            let mut t2h = unsafe { batch::Table::new_with_count(j2h_ptr, 0, [1, 0, 0, 0], cnt2h.clone()) };
+            let mut t2i = unsafe { batch::Table::new_with_count(j2i_ptr, batch::JOBS * batch::SLOT, [1, 0, 0, 0], cnt2i.clone()) };
+
+            let mut expected_hits = 0u32;
+            let mut offsets_0a = Vec::new();
+            for r in [0u32, 3, 7] {
+                offsets_0a.push(t0a.place(1, u64::from(r) * 32, 2).unwrap());
+                expected_hits += r + 1;
+            }
+            t0a.place(1, 16 * 32, 10).unwrap(); // mesh x=12
+            let mut offsets_0b = Vec::new();
+            for r in [2u32, 5] {
+                offsets_0b.push(t0b.place(1, u64::from(r) * 32, 2).unwrap());
+                expected_hits += r + 1;
+            }
+            t0b.place(1, 17 * 32, 10).unwrap(); // mesh x=25
+            let mut offsets_2h = Vec::new();
+            for r in [1u32, 4] {
+                offsets_2h.push(t2h.place(1, u64::from(r) * 32, 2).unwrap());
+                expected_hits += r + 1;
+            }
+            t2h.place(1, 18 * 32, 10).unwrap(); // mesh x=15
+            let mut offsets_2i = Vec::new();
+            for r in [6u32, 8] {
+                offsets_2i.push(t2i.place(1, u64::from(r) * 32, 2).unwrap());
+                expected_hits += r + 1;
+            }
+            t2i.place(1, 19 * 32, 10).unwrap(); // mesh x=40
+
+            let dst0 = gpu.default_uav(u64::from(batch::JOBS * batch::SLOT * 2));
+            let dst1 = gpu.default_uav(u64::from(batch::JOBS * batch::SLOT));
+            let dst2 = gpu.default_uav(u64::from(batch::JOBS * batch::SLOT * 2));
+
+            let card_b0 = gpu.default_uav(256);
+            let card_b1 = gpu.default_uav(256);
+            let card_b2 = gpu.default_uav(256);
+            let (map_b0, map_b0_ptr, _) = gpu.shared_buffer(256);
+            let (map_b1, _, _) = gpu.shared_buffer(256);
+            let (map_b2, map_b2_ptr, _) = gpu.shared_buffer(256);
+            let (_hits_buf, hits_ptr, hits_gpu) = gpu.shared_buffer(256);
+
+            let card_b0_gpu = unsafe { card_b0.GetGPUVirtualAddress() };
+            let card_b1_gpu = unsafe { card_b1.GetGPUVirtualAddress() };
+            let card_b2_gpu = unsafe { card_b2.GetGPUVirtualAddress() };
+
+            // Run TWICE back-to-back (simulates repeated `[A, B, A]` reuse after COMMON reset).
+            for rep in 0..2u32 {
+                unsafe {
+                    std::ptr::write_bytes(hits_ptr, 0, 256);
+                    std::ptr::write_bytes(map_b0_ptr, 0, 256);
+                    std::ptr::write_bytes(map_b2_ptr, 0, 256);
+                }
+                let clamps_0 = [
+                    HoistedClamp { dst: dst0.clone(), budget: card_b0_gpu, sources, jobs: j0a_gpu, job_count: cnt0a.clone() },
+                    HoistedClamp { dst: dst0.clone(), budget: card_b0_gpu, sources, jobs: j0b_gpu, job_count: cnt0b.clone() },
+                ];
+                let clamps_1 = [
+                    HoistedClamp { dst: dst1.clone(), budget: card_b1_gpu, sources, jobs: j1_gpu, job_count: cnt1.clone() },
+                ];
+                let clamps_2 = [
+                    HoistedClamp { dst: dst2.clone(), budget: card_b2_gpu, sources, jobs: j2h_gpu, job_count: cnt2h.clone() },
+                ];
+                let group = [
+                    HoistGroupList {
+                        clamps: &clamps_0,
+                        card_budget: Some((&card_b0, (&map_b0, 0))),
+                        had_inline_clamp: false,
+                    },
+                    HoistGroupList {
+                        clamps: &clamps_1,
+                        card_budget: Some((&card_b1, (&map_b1, 0))),
+                        had_inline_clamp: false,
+                    },
+                    HoistGroupList {
+                        clamps: &clamps_2,
+                        card_budget: Some((&card_b2, (&map_b2, 0))),
+                        had_inline_clamp: true,
+                    },
+                ];
+                let dispatched = record_hoisted_group_with(&batch_c, &gpu.list, &group);
+                assert_eq!(dispatched, 3, "empty batch (list 1) must be skipped; 3 non-empty hoisted batches run");
+
+                // Now execute list 0's draws, list 2's pre-write draws, list 2's inline batch, and list 2's post-write draws.
+                unsafe {
+                    gpu.list.SetComputeRootSignature(&gpu.worker.root);
+                    gpu.list.SetPipelineState(&gpu.worker.pso);
+                    gpu.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    for &at in offsets_0a.iter().chain(&offsets_0b) {
+                        gpu.list.ExecuteIndirect(&sig, 1, &dst0, at, None, 0);
+                    }
+                    for &at in &offsets_2h {
+                        gpu.list.ExecuteIndirect(&sig, 1, &dst2, at, None, 0);
+                    }
+                    // List 2's post-write inline batch: dst2 is currently INDIRECT_ARGUMENT, card_b2 is still UAV!
+                    batch::record(
+                        &batch_c,
+                        &gpu.list,
+                        (&dst2, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                        card_b2_gpu,
+                        sources,
+                        j2i_gpu,
+                        true,
+                    );
+                    gpu.list.SetComputeRootSignature(&gpu.worker.root);
+                    gpu.list.SetPipelineState(&gpu.worker.pso);
+                    gpu.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    for &at in &offsets_2i {
+                        gpu.list.ExecuteIndirect(&sig, 1, &dst2, at, None, 0);
+                    }
+                    // Simulate `HostList::close()` (`batches_common` + `card_budget_out` for list 2 only).
+                    gpu.list.ResourceBarrier(&[
+                        crate::host::transition(&dst0, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+                        crate::host::transition(&dst1, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+                        crate::host::transition(&dst2, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+                        crate::host::transition(&card_b2, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    ]);
+                    gpu.list.CopyBufferRegion(&map_b2, 4, &card_b2, 4, 16);
+                    gpu.list.ResourceBarrier(&[
+                        crate::host::transition(&card_b2, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                    ]);
+                }
+                gpu.submit_and_wait();
+                let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
+                assert_eq!(hits, expected_hits, "rep {rep}: hoisted + mixed inline indirect hits must be exact");
+                // List 0 ran two hoisted batches with mesh asked 12 and 25 (largest=25, all=37).
+                // List 2 ran hoisted (mesh 15) + inline (mesh 40) sharing card_b2 (largest=40, all=55).
+                // Checking both on `rep == 0` and `rep == 1` also proves `WriteBufferImmediate` zeroed
+                // `card_b0` and `card_b2` cleanly on every repeat submission.
+                let l0_largest = unsafe { map_b0_ptr.cast::<u32>().add(1).read_volatile() };
+                let l0_all = unsafe { map_b0_ptr.cast::<u32>().add(2).read_volatile() };
+                let l2_largest = unsafe { map_b2_ptr.cast::<u32>().add(1).read_volatile() };
+                let l2_all = unsafe { map_b2_ptr.cast::<u32>().add(2).read_volatile() };
+                assert_eq!((l0_largest, l0_all), (25, 37), "rep {rep}: list 0 card_budget_out from hoist list");
+                assert_eq!((l2_largest, l2_all), (40, 55), "rep {rep}: list 2 mixed hoist+inline card_budget_out");
+            }
+            if let Ok(iq) = gpu.device.cast::<ID3D12InfoQueue>() {
+                let msgs = unsafe { iq.GetNumStoredMessagesAllowedByRetrievalFilter() };
+                assert_eq!(msgs, 0, "WARP debug layer reported messages in clamp_ahead parity test");
+            }
+            let _ = src_buf;
+            eprintln!("alias_cast clamp_ahead WARP parity: PASS (2-batch + empty + mixed hoist/inline + repeat)");
+        }
+
+        // Part 2: Hardware GPU timestamp benchmark — 32 interleaved inline clamps vs 1 hoisted group
+        // (simulating BOAT's `OwnClamp` interleaved between indirect executions).
+        if let Some(mut gpu) = WarpHarness::on(false) {
+            let batch_c = make_from(&gpu.device, batch::SOURCE).expect("hw batch clamp shader");
+            let sig = gpu.signature(2, batch::SLOT);
+            let freq = unsafe { gpu.queue.GetTimestampFrequency() }.unwrap_or(1).max(1) as f64;
+            let (src_buf, src_ptr, src_gpu) = gpu.shared_buffer(4096);
+            for i in 0..32u32 {
+                unsafe {
+                    let p = src_ptr.cast::<u32>().add(i as usize * 8);
+                    p.add(0).write_volatile(1);
+                    p.add(1).write_volatile(1);
+                    p.add(2).write_volatile(1);
+                }
+            }
+            let sources = [src_gpu; batch::SOURCES];
+            let (_hits_buf, _hits_ptr, hits_gpu) = gpu.shared_buffer(256);
+
+            const BATCHES_N: usize = 32;
+            const JOBS_PER: u32 = 8;
+            let mut job_bufs = Vec::with_capacity(BATCHES_N);
+            let mut job_gpus = Vec::with_capacity(BATCHES_N);
+            let mut job_counts = Vec::with_capacity(BATCHES_N);
+            let mut dsts = Vec::with_capacity(BATCHES_N);
+            let mut cards = Vec::with_capacity(BATCHES_N);
+            let mut maps = Vec::with_capacity(BATCHES_N);
+            let mut offsets = Vec::with_capacity(BATCHES_N);
+
+            for _ in 0..BATCHES_N {
+                let (jb, jp, jg) = gpu.shared_buffer(batch::TABLE);
+                let cnt = Arc::new(AtomicU32::new(0));
+                let mut tbl = unsafe { batch::Table::new_with_count(jp, 0, [1, 0, 0, 0], cnt.clone()) };
+                let mut offs = Vec::new();
+                for j in 0..JOBS_PER {
+                    offs.push(tbl.place(1, u64::from(j) * 32, 2).unwrap());
+                }
+                job_bufs.push(jb);
+                job_gpus.push(jg);
+                job_counts.push(cnt);
+                dsts.push(gpu.default_uav(u64::from(batch::JOBS * batch::SLOT)));
+                cards.push(gpu.default_uav(256));
+                let (mb, _, _) = gpu.shared_buffer(256);
+                maps.push(mb);
+                offsets.push(offs);
+            }
+
+            let mut qheap: Option<ID3D12QueryHeap> = None;
+            unsafe {
+                gpu.device
+                    .CreateQueryHeap(
+                        &D3D12_QUERY_HEAP_DESC {
+                            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                            Count: 4,
+                            NodeMask: 0,
+                        },
+                        &mut qheap,
+                    )
+                    .unwrap();
+            }
+            let qheap = qheap.unwrap();
+            let readback_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let mut ts_buf: Option<ID3D12Resource> = None;
+            unsafe {
+                gpu.device
+                    .CreateCommittedResource(
+                        &readback_heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 32,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT(0),
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut ts_buf,
+                    )
+                    .unwrap();
+            }
+            let ts_buf = ts_buf.unwrap();
+
+            let mut inline_ms = Vec::new();
+            let mut hoisted_ms = Vec::new();
+            for iter in 0..10 {
+                // Baseline inline: each of 32 lists zeroes card_budget, runs 4-group batch::record,
+                // binds worker, executes 8 indirects, copies card_budget_out, resets dst -> COMMON.
+                unsafe {
+                    gpu.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    let list2 = gpu.list.cast::<ID3D12GraphicsCommandList2>().unwrap();
+                    for i in 0..BATCHES_N {
+                        let card_gpu = cards[i].GetGPUVirtualAddress();
+                        let zeros = [0u64, 4, 8, 12, 16].map(|off| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                            Dest: card_gpu + off,
+                            Value: 0,
+                        });
+                        gpu.list.ResourceBarrier(&[crate::host::transition(&cards[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                        gpu.list.ResourceBarrier(&[crate::host::transition(&cards[i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        batch::record(&batch_c, &gpu.list, (&dsts[i], D3D12_RESOURCE_STATE_COMMON), card_gpu, sources, job_gpus[i], true);
+                        gpu.list.SetComputeRootSignature(&gpu.worker.root);
+                        gpu.list.SetPipelineState(&gpu.worker.pso);
+                        gpu.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                        for &at in &offsets[i] {
+                            gpu.list.ExecuteIndirect(&sig, 1, &dsts[i], at, None, 0);
+                        }
+                        gpu.list.ResourceBarrier(&[
+                            crate::host::transition(&dsts[i], D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+                            crate::host::transition(&cards[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        ]);
+                        gpu.list.CopyBufferRegion(&maps[i], 4, &cards[i], 4, 16);
+                        gpu.list.ResourceBarrier(&[
+                            crate::host::transition(&cards[i], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                        ]);
+                    }
+                    gpu.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+
+                    // VICTORY_CLAMP_AHEAD=1: 1 hoisted group for all 32 batches, then uninterrupted indirects.
+                    let clamps: Vec<[HoistedClamp; 1]> = (0..BATCHES_N)
+                        .map(|i| [HoistedClamp {
+                            dst: dsts[i].clone(),
+                            budget: cards[i].GetGPUVirtualAddress(),
+                            sources,
+                            jobs: job_gpus[i],
+                            job_count: job_counts[i].clone(),
+                        }])
+                        .collect();
+                    let group: Vec<HoistGroupList<'_>> = (0..BATCHES_N)
+                        .map(|i| HoistGroupList {
+                            clamps: &clamps[i],
+                            card_budget: Some((&cards[i], (&maps[i], 0))),
+                            had_inline_clamp: false,
+                        })
+                        .collect();
+                    gpu.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+                    record_hoisted_group_with(&batch_c, &gpu.list, &group);
+                    gpu.list.SetComputeRootSignature(&gpu.worker.root);
+                    gpu.list.SetPipelineState(&gpu.worker.pso);
+                    gpu.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    for i in 0..BATCHES_N {
+                        for &at in &offsets[i] {
+                            gpu.list.ExecuteIndirect(&sig, 1, &dsts[i], at, None, 0);
+                        }
+                        gpu.list.ResourceBarrier(&[
+                            crate::host::transition(&dsts[i], D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+                        ]);
+                    }
+                    gpu.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+                    gpu.list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, &ts_buf, 0);
+                }
+                gpu.submit_and_wait();
+                let mut ptr = std::ptr::null_mut();
+                unsafe {
+                    ts_buf.Map(0, None, Some(&mut ptr)).unwrap();
+                    let ts = std::slice::from_raw_parts(ptr.cast::<u64>(), 4);
+                    if iter >= 2 {
+                        inline_ms.push((ts[1].saturating_sub(ts[0]) as f64) * 1000.0 / freq);
+                        hoisted_ms.push((ts[3].saturating_sub(ts[2]) as f64) * 1000.0 / freq);
+                    }
+                    ts_buf.Unmap(0, None);
+                }
+            }
+            inline_ms.sort_by(|a, b| a.total_cmp(b));
+            hoisted_ms.sort_by(|a, b| a.total_cmp(b));
+            let med_in = inline_ms[inline_ms.len() / 2];
+            let med_ho = hoisted_ms[hoisted_ms.len() / 2];
+            // Extrapolate 32 batches -> BOAT's ~285 OwnClamp passes/f
+            let scale = 285.0 / (BATCHES_N as f64);
+            eprintln!(
+                "alias_cast clamp_ahead HW GPU ({BATCHES_N} batches x {JOBS_PER} jobs): inline={med_in:.4} ms vs hoisted={med_ho:.4} ms (saved {:.4} ms; ~{:.3} ms/f at 285 passes/f)",
+                med_in - med_ho,
+                (med_in - med_ho) * scale
+            );
+            let _ = (src_buf, job_bufs);
+            if let Ok(iq) = gpu.device.cast::<ID3D12InfoQueue>() {
+                let msgs = unsafe { iq.GetNumStoredMessagesAllowedByRetrievalFilter() };
+                assert_eq!(msgs, 0, "HW debug layer reported messages in clamp_ahead bench");
+            }
         }
     }
 }

@@ -19,11 +19,13 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
+use crate::fast::StripedRwLock;
 use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -61,6 +63,79 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     free: BTreeMap::new(),
     created: false,
 });
+
+/// Read-mostly sorted mirror of [`HEAP`] for lock-free-reader / zero-contention
+/// APU address lookups under `VICTORY_HLE_FAST=1`.
+struct FastHeapMap {
+    /// `(host_start, size, apu_start)` sorted by `host_start`.
+    by_host: Vec<(usize, usize, u32)>,
+    /// `(apu_start, size, host_start)` sorted by `apu_start`.
+    by_apu: Vec<(u32, usize, usize)>,
+}
+
+impl FastHeapMap {
+    const EMPTY: Self = Self {
+        by_host: Vec::new(),
+        by_apu: Vec::new(),
+    };
+
+    fn insert(&mut self, host: usize, size: usize, apu: u32) {
+        let idx = self.by_host.partition_point(|&(h, _, _)| h < host);
+        self.by_host.insert(idx, (host, size, apu));
+        let idx = self.by_apu.partition_point(|&(a, _, _)| a < apu);
+        self.by_apu.insert(idx, (apu, size, host));
+    }
+
+    fn remove(&mut self, host: usize, apu: u32) {
+        if let Ok(idx) = self.by_host.binary_search_by_key(&host, |&(h, _, _)| h) {
+            self.by_host.remove(idx);
+        }
+        if let Ok(idx) = self.by_apu.binary_search_by_key(&apu, |&(a, _, _)| a) {
+            self.by_apu.remove(idx);
+        }
+    }
+
+    #[inline]
+    fn map(&self, ptr: usize) -> u32 {
+        let idx = self.by_host.partition_point(|&(h, _, _)| h <= ptr);
+        if idx == 0 {
+            return 0;
+        }
+        let (start, size, apu) = self.by_host[idx - 1];
+        if ptr < start + size.max(1) {
+            apu + (ptr - start) as u32
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn unmap(&self, apu: u32) -> Option<*mut u8> {
+        let idx = self.by_apu.partition_point(|&(a, _, _)| a <= apu);
+        if idx == 0 {
+            return None;
+        }
+        let (start, size, host) = self.by_apu[idx - 1];
+        (apu < start.saturating_add(size.max(1) as u32))
+            .then(|| (host + (apu - start) as usize) as *mut u8)
+    }
+
+    #[inline]
+    fn bytes<'a>(&self, apu: u32, len: usize) -> Option<&'a mut [u8]> {
+        let idx = self.by_apu.partition_point(|&(a, _, _)| a <= apu);
+        if idx == 0 {
+            return None;
+        }
+        let (start, size, host) = self.by_apu[idx - 1];
+        let offset = (apu - start) as usize;
+        (offset.checked_add(len).is_some_and(|end| end <= size))
+            // SAFETY: inside a live heap block shared with the title.
+            .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    }
+}
+
+/// Lock order: always acquired inside [`HEAP`] when writing, standalone when reading.
+static FAST_HEAP: StripedRwLock<FastHeapMap> = StripedRwLock::new(FastHeapMap::EMPTY);
 
 /// Device addresses start above 0, which means "none" to titles.
 const APU_BASE: u32 = 0x0001_0000;
@@ -114,6 +189,9 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     heap.blocks
         .insert(ptr as usize, Block { size, apu, layout });
     heap.by_apu.insert(apu, ptr as usize);
+    if crate::fast::enabled() {
+        FAST_HEAP.write().insert(ptr as usize, size, apu);
+    }
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -129,6 +207,9 @@ fn heap_free(ptr: *mut u8) {
     };
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    if crate::fast::enabled() {
+        FAST_HEAP.write().remove(ptr as usize, block.apu);
+    }
     drop(heap);
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
@@ -160,6 +241,12 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
+    if crate::fast::enabled() {
+        let fast = FAST_HEAP.read();
+        if !fast.by_host.is_empty() {
+            return fast.map(ptr);
+        }
+    }
     let heap = lock(&HEAP);
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
@@ -171,6 +258,12 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
+    if crate::fast::enabled() {
+        let fast = FAST_HEAP.read();
+        if !fast.by_apu.is_empty() {
+            return fast.unmap(apu);
+        }
+    }
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
@@ -181,6 +274,12 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+    if crate::fast::enabled() {
+        let fast = FAST_HEAP.read();
+        if !fast.by_apu.is_empty() {
+            return fast.bytes(apu, len);
+        }
+    }
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
@@ -274,6 +373,10 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    xma.active_mask = (0..(counts[4] as usize).div_ceil(64))
+        .map(|_| AtomicU64::new(0))
+        .collect();
+    xma.active_count.store(0, Ordering::Release);
     S_OK
 }
 
@@ -326,6 +429,8 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Reusable per-frame decode scratch (`VICTORY_HLE_FAST=1`, empty when off).
+    decode_buf: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -357,12 +462,17 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// Atomic bitset of enabled voice indices (`VICTORY_HLE_FAST=1` skips disabled voices lock-free).
+    active_mask: Vec<AtomicU64>,
+    active_count: AtomicU32,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        active_mask: Vec::new(),
+        active_count: AtomicU32::new(0),
     };
 }
 
@@ -422,9 +532,11 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        let was_some = slot.is_some();
         *slot = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            decode_buf: Vec::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -439,6 +551,15 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        if crate::fast::enabled() {
+            let idx = index as usize;
+            if let Some(word) = self.active_mask.get(idx / 64) {
+                word.fetch_or(1u64 << (idx % 64), Ordering::SeqCst);
+            }
+            if !was_some {
+                self.active_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         drop(slot);
         wake_decoder();
     }
@@ -447,7 +568,19 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let voice = {
+            let mut slot = lock(&self.voices[index as usize]);
+            let voice = slot.take();
+            if voice.is_some() && crate::fast::enabled() {
+                let idx = index as usize;
+                if let Some(word) = self.active_mask.get(idx / 64) {
+                    word.fetch_and(!(1u64 << (idx % 64)), Ordering::SeqCst);
+                }
+                self.active_count.fetch_sub(1, Ordering::SeqCst);
+            }
+            voice
+        };
+        let Some(voice) = voice else {
             return;
         };
         let t = &voice.trace;
@@ -493,7 +626,36 @@ impl Xma {
     }
 
     /// Fills every enabled context's output as far as it has room.
-    fn pump(&self) {
+    fn pump(&self) -> usize {
+        if crate::fast::enabled() {
+            if self.active_count.load(Ordering::SeqCst) == 0 {
+                return 0;
+            }
+            let debug_on = tracing::enabled!(tracing::Level::DEBUG);
+            let start = debug_on.then(Instant::now);
+            let mut active = 0usize;
+            for (w_idx, word) in self.active_mask.iter().enumerate() {
+                let mut bits = word.load(Ordering::Acquire);
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let index = (w_idx * 64 + bit) as u32;
+                    if let (Some(context), Some(voice)) =
+                        (self.context(index), &mut *lock(&self.voices[index as usize]))
+                    {
+                        pump(context, voice);
+                        active += 1;
+                    }
+                }
+            }
+            if let Some(start) = start {
+                let took = start.elapsed();
+                if took.as_millis() >= 4 {
+                    tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+                }
+            }
+            return active;
+        }
         let start = Instant::now();
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
@@ -508,6 +670,7 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        active
     }
 }
 
@@ -612,9 +775,20 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let mut legacy_pcm = Vec::new();
+    let pcm = if crate::fast::enabled() {
+        voice.decode_buf.clear();
+        let need = xma::FRAME_SAMPLES * channels;
+        if voice.decode_buf.capacity() < need {
+            voice.decode_buf.reserve(need);
+        }
+        &mut voice.decode_buf
+    } else {
+        legacy_pcm.reserve(xma::FRAME_SAMPLES * channels);
+        &mut legacy_pcm
+    };
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -682,24 +856,43 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// Coalesces redundant `wake_decoder` unparks while a pass is already scheduled (`VICTORY_HLE_FAST=1`).
+static DECODER_NOTIFIED: AtomicBool = AtomicBool::new(false);
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("victory XMA decoder".into())
-                .spawn(|| {
-                    loop {
+    let thread = DECODER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("victory XMA decoder".into())
+            .spawn(|| {
+                loop {
+                    if crate::fast::enabled() {
+                        DECODER_NOTIFIED.store(false, Ordering::SeqCst);
+                        let active = xma().pump();
+                        if active == 0 && !DECODER_NOTIFIED.load(Ordering::SeqCst) {
+                            std::thread::park();
+                        } else {
+                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        }
+                    } else {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                }
+            })
+            .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+    });
+    if crate::fast::enabled() {
+        if !DECODER_NOTIFIED.swap(true, Ordering::SeqCst) {
+            thread.unpark();
+        }
+    } else {
+        thread.unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -852,10 +1045,22 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
+    if crate::fast::enabled() {
+        static SEEN_FAST: AtomicU64 = AtomicU64::new(0);
+        if command < 64 {
+            let bit = 1u64 << command;
+            if SEEN_FAST.load(Ordering::Relaxed) & bit == 0
+                && SEEN_FAST.fetch_or(bit, Ordering::Relaxed) & bit == 0
+            {
+                tracing::info!(command, "first coprocessor command of this kind");
+            }
+        }
+    } else {
+        static SEEN: Mutex<u64> = Mutex::new(0);
+        if command < 64 && *lock(&SEEN) & 1 << command == 0 {
+            *lock(&SEEN) |= 1 << command;
+            tracing::info!(command, "first coprocessor command of this kind");
+        }
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
@@ -1308,6 +1513,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            decode_buf: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -1427,4 +1633,256 @@ mod tests {
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
+
+    #[test]
+    fn fast_heap_map_and_xma_active_mask_equivalence() {
+        // 1. Differential test of FastHeapMap vs Heap BTreeMap across adjacent/unaligned lookups.
+        let mut fast_map = FastHeapMap::EMPTY;
+        let mut legacy = Heap {
+            blocks: BTreeMap::new(),
+            by_apu: BTreeMap::new(),
+            free: BTreeMap::new(),
+            created: true,
+        };
+        let mut entries = Vec::new();
+        for i in 0..64usize {
+            let host = 0x1000_0000 + i * 0x4000;
+            let size = 0x1000 + (i % 4) * 0x400;
+            let apu = APU_BASE + (i as u32) * 0x4000;
+            fast_map.insert(host, size, apu);
+            legacy.blocks.insert(
+                host,
+                Block {
+                    size,
+                    apu,
+                    layout: Layout::from_size_align(size, 64).unwrap(),
+                },
+            );
+            legacy.by_apu.insert(apu, host);
+            entries.push((host, size, apu));
+        }
+        for &(host, size, apu) in &entries {
+            for off in [0usize, 1, size / 2, size - 1, size, size + 64] {
+                let got_apu = fast_map.map(host + off);
+                let want_apu = legacy
+                    .blocks
+                    .range(..=host + off)
+                    .next_back()
+                    .filter(|&(&start, b)| host + off < start + b.size.max(1))
+                    .map_or(0, |(&start, b)| b.apu + (host + off - start) as u32);
+                assert_eq!(got_apu, want_apu, "host={host:#x} off={off:#x}");
+
+                let got_host = fast_map.unmap(apu + off as u32);
+                let want_host = legacy
+                    .by_apu
+                    .range(..=apu + off as u32)
+                    .next_back()
+                    .and_then(|(&start, &h)| {
+                        let b = legacy.blocks.get(&h)?;
+                        let target = apu + off as u32;
+                        (target < start + b.size.max(1) as u32)
+                            .then(|| (h + (target - start) as usize) as *mut u8)
+                    });
+                assert_eq!(got_host, want_host, "apu={apu:#x} off={off:#x}");
+            }
+        }
+        // Remove half the entries and verify remaining lookups stay exact.
+        for &(host, _, apu) in entries.iter().step_by(2) {
+            fast_map.remove(host, apu);
+            assert_eq!(fast_map.map(host), 0);
+            assert_eq!(fast_map.unmap(apu), None);
+        }
+        for &(host, size, apu) in entries.iter().skip(1).step_by(2) {
+            assert_eq!(fast_map.map(host + size - 1), apu + (size - 1) as u32);
+            assert_eq!(fast_map.unmap(apu + 16), Some((host + 16) as *mut u8));
+        }
+
+        // 2. Multi-threaded 8-reader + 1-writer stress test on StripedRwLock<FastHeapMap>.
+        let shared = std::sync::Arc::new(StripedRwLock::new(FastHeapMap::EMPTY));
+        for i in 0..32usize {
+            shared
+                .write()
+                .insert(0x2000_0000 + i * 0x2000, 0x1000, 0x0010_0000 + (i as u32) * 0x2000);
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..8)
+            .map(|t| {
+                let s = shared.clone();
+                let st = stop.clone();
+                std::thread::spawn(move || {
+                    let mut ok = 0u64;
+                    while !st.load(Ordering::Relaxed) {
+                        let idx = (t + ok as usize) & 31;
+                        let host = 0x2000_0000 + idx * 0x2000 + 128;
+                        let want = 0x0010_0000 + (idx as u32) * 0x2000 + 128;
+                        assert_eq!(s.read().map(host), want);
+                        ok += 1;
+                    }
+                    ok
+                })
+            })
+            .collect();
+        for round in 0..400usize {
+            let h = 0x4000_0000 + (round & 15) * 0x2000;
+            let a = 0x0080_0000 + ((round & 15) as u32) * 0x2000;
+            shared.write().insert(h, 0x1000, a);
+            assert_eq!(shared.read().map(h + 4), a + 4);
+            shared.write().remove(h, a);
+        }
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+
+        // 3. Xma active_mask bitset invariants across word boundaries (0, 63, 64, 127, 255).
+        let mut backing = vec![0u32; 256 * 16];
+        let xma = Xma {
+            array: backing.as_mut_ptr() as usize,
+            voices: (0..256).map(|_| Mutex::new(None)).collect(),
+            active_mask: (0..4).map(|_| AtomicU64::new(0)).collect(),
+            active_count: AtomicU32::new(0),
+        };
+        let _mode_lock = crate::fast::test_mode_lock();
+        let _guard = crate::fast::FastOverrideGuard::set(true);
+        let chosen = [0u32, 1, 63, 64, 127, 191, 255];
+        for &idx in &chosen {
+            // Manually set slot + active_mask the same way enable() does without waking global decoder.
+            let mut slot = lock(&xma.voices[idx as usize]);
+            let was = slot.is_some();
+            *slot = Some(Voice {
+                decoder: None,
+                pcm: VecDeque::new(),
+                decode_buf: Vec::new(),
+                skip: 0,
+                ended: false,
+                trace: Trace {
+                    since: Instant::now(),
+                    produced: 0,
+                    taken: 0,
+                    takes: 0,
+                    partial_takes: 0,
+                    frames: 0,
+                    bad_frames: 0,
+                    peak: 0,
+                    ended_ms: None,
+                },
+            });
+            xma.active_mask[idx as usize / 64].fetch_or(1u64 << (idx as usize % 64), Ordering::SeqCst);
+            if !was {
+                xma.active_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(xma.active_count.load(Ordering::SeqCst), chosen.len() as u32);
+        let mut visited = Vec::new();
+        for (w, word) in xma.active_mask.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                visited.push((w * 64 + b) as u32);
+            }
+        }
+        assert_eq!(visited, chosen);
+        for &idx in &chosen {
+            xma.disable(idx);
+        }
+        assert_eq!(xma.active_count.load(Ordering::SeqCst), 0);
+        assert!(xma.active_mask.iter().all(|w| w.load(Ordering::SeqCst) == 0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_audio_pair() -> (f64, f64, f64, f64) {
+    use std::sync::Arc;
+    // 1. 8-thread heap_map lookup: Mutex<BTreeMap> vs StripedRwLock<FastHeapMap>.
+    let legacy_heap = Arc::new(Mutex::new(BTreeMap::<usize, (usize, u32)>::new()));
+    let fast_heap = Arc::new(StripedRwLock::new(FastHeapMap::EMPTY));
+    for i in 0..64usize {
+        let h = 0x1000_0000 + i * 0x4000;
+        let a = APU_BASE + (i as u32) * 0x4000;
+        legacy_heap.lock().unwrap().insert(h, (0x2000, a));
+        fast_heap.write().insert(h, 0x2000, a);
+    }
+    const THREADS: usize = 8;
+    const OPS: usize = 40_000;
+    let t0 = Instant::now();
+    let handles: Vec<_> = (0..THREADS)
+        .map(|tid| {
+            let m = legacy_heap.clone();
+            std::thread::spawn(move || {
+                let mut acc = 0u64;
+                for i in 0..OPS {
+                    let h = 0x1000_0000 + ((tid + i) & 63) * 0x4000 + 64;
+                    let g = m.lock().unwrap();
+                    if let Some((&s, &(sz, apu))) = g.range(..=h).next_back()
+                        && h < s + sz
+                    {
+                        acc += u64::from(apu + (h - s) as u32);
+                    }
+                }
+                std::hint::black_box(acc);
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let heap_legacy_ns = t0.elapsed().as_secs_f64() * 1e9 / (THREADS * OPS) as f64;
+
+    let t1 = Instant::now();
+    let handles: Vec<_> = (0..THREADS)
+        .map(|tid| {
+            let f = fast_heap.clone();
+            std::thread::spawn(move || {
+                let mut acc = 0u64;
+                for i in 0..OPS {
+                    let h = 0x1000_0000 + ((tid + i) & 63) * 0x4000 + 64;
+                    acc += u64::from(f.read().map(h));
+                }
+                std::hint::black_box(acc);
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let heap_fast_ns = t1.elapsed().as_secs_f64() * 1e9 / (THREADS * OPS) as f64;
+
+    // 2. XMA 256-voice pump scan with 4 active voices: full mutex scan vs active_mask bitset.
+    let voices: Vec<Mutex<Option<u32>>> = (0..256)
+        .map(|i| Mutex::new((matches!(i, 3 | 47 | 129 | 210)).then_some(i as u32)))
+        .collect();
+    let mask: [AtomicU64; 4] = [
+        AtomicU64::new((1u64 << 3) | (1u64 << 47)),
+        AtomicU64::new(0),
+        AtomicU64::new(1u64 << (129 - 128)),
+        AtomicU64::new(1u64 << (210 - 192)),
+    ];
+    const PASSES: usize = 20_000;
+    let t2 = Instant::now();
+    let mut sum = 0u64;
+    for _ in 0..PASSES {
+        for v in &voices {
+            if let Some(x) = *lock(v) {
+                sum += u64::from(x);
+            }
+        }
+    }
+    let xma_legacy_ns = t2.elapsed().as_secs_f64() * 1e9 / PASSES as f64;
+    let t3 = Instant::now();
+    for _ in 0..PASSES {
+        for (w, word) in mask.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(x) = *lock(&voices[w * 64 + b]) {
+                    sum += u64::from(x);
+                }
+            }
+        }
+    }
+    let xma_fast_ns = t3.elapsed().as_secs_f64() * 1e9 / PASSES as f64;
+    std::hint::black_box(sum);
+    (heap_legacy_ns, heap_fast_ns, xma_legacy_ns, xma_fast_ns)
 }

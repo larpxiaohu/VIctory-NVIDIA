@@ -109,7 +109,20 @@ pub(super) fn begin(what: What, at: usize, len: usize) -> InCall {
     let word = (started.saturating_duration_since(*EPOCH).as_millis() as u64 + 1) << 8 | what as u64;
     // Taken with a word no kind reads back from, then the address and bytes,
     // then the call's word: never read with the last call's address.
-    let slot = (0..SLOTS).find(|&i| IN[i].compare_exchange(0, TAKEN, Ordering::Acquire, Ordering::Relaxed).is_ok());
+    let slot = if crate::fast::enabled() {
+        let base = (crate::fast::thread_stripe() * 7) & (SLOTS - 1);
+        (0..SLOTS).find_map(|off| {
+            let i = (base + off) & (SLOTS - 1);
+            // Read-before-CAS avoids bus lock contention across parallel mapping threads.
+            (IN[i].load(Ordering::Relaxed) == 0
+                && IN[i]
+                    .compare_exchange(0, TAKEN, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok())
+            .then_some(i)
+        })
+    } else {
+        (0..SLOTS).find(|&i| IN[i].compare_exchange(0, TAKEN, Ordering::Acquire, Ordering::Relaxed).is_ok())
+    };
     if let Some(i) = slot {
         AT[i].store(at, Ordering::Relaxed);
         LEN[i].store(len, Ordering::Relaxed);

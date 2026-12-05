@@ -10,11 +10,13 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::fast::{CachePadded, FxHashMap};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
@@ -190,11 +192,138 @@ impl Pool {
     }
 }
 
+/// Shared min-heap timer thread for `Queue::submit(delay_ms > 0)` under `VICTORY_HLE_FAST=1`,
+/// eliminating per-timer OS thread creation/teardown and DLL_THREAD_ATTACH churn.
+struct Due {
+    at: Instant,
+    seq: u64,
+    queue: Arc<Queue>,
+    id: u64,
+    port: u32,
+}
+
+impl PartialEq for Due {
+    fn eq(&self, other: &Self) -> bool {
+        (self.at, self.seq) == (other.at, other.seq)
+    }
+}
+
+impl Eq for Due {}
+
+impl PartialOrd for Due {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Due {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Min-heap: earliest `(at, seq)` compares greatest for `BinaryHeap`.
+        (other.at, other.seq).cmp(&(self.at, self.seq))
+    }
+}
+
+struct DelayTimer {
+    heap: Mutex<BinaryHeap<Due>>,
+    wake: Condvar,
+}
+
+impl DelayTimer {
+    fn global() -> &'static DelayTimer {
+        static TIMER: OnceLock<DelayTimer> = OnceLock::new();
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        let timer = TIMER.get_or_init(|| DelayTimer {
+            heap: Mutex::new(BinaryHeap::new()),
+            wake: Condvar::new(),
+        });
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory-xasync-timer".into())
+                .spawn(move || Self::run(timer));
+        });
+        timer
+    }
+
+    fn schedule(&self, queue: Arc<Queue>, id: u64, port: u32, delay_ms: u32) {
+        let at = Instant::now() + Duration::from_millis(delay_ms.into());
+        let mut heap = lock(&self.heap);
+        let notify = heap.peek().is_none_or(|top| at < top.at);
+        heap.push(Due {
+            at,
+            seq: id,
+            queue,
+            id,
+            port,
+        });
+        if notify {
+            self.wake.notify_one();
+        }
+    }
+
+    fn run(timer: &'static DelayTimer) {
+        let mut due_now: Vec<Due> = Vec::new();
+        let mut heap = lock(&timer.heap);
+        loop {
+            let Some(top) = heap.peek() else {
+                heap = timer.wake.wait(heap).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if top.at > now {
+                let wait = top.at.saturating_duration_since(now);
+                heap = timer
+                    .wake
+                    .wait_timeout(heap, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            while heap.peek().is_some_and(|e| e.at <= now) {
+                if let Some(entry) = heap.pop() {
+                    due_now.push(entry);
+                }
+            }
+            drop(heap);
+            for entry in due_now.drain(..) {
+                let task = lock(&entry.queue.delayed).remove(&entry.id);
+                if let Some(task) = task {
+                    let needs_pool = entry.queue.ports[entry.port as usize].mode == Mode::Immediate
+                        || entry.queue.has_monitors.load(Ordering::Acquire);
+                    if needs_pool {
+                        struct DelayedDeliver {
+                            queue: Arc<Queue>,
+                            port: u32,
+                            task: Task,
+                        }
+                        extern "system" fn run_deliver(ctx: *mut c_void, _canceled: bool) {
+                            // SAFETY: boxed below; runs once.
+                            let DelayedDeliver { queue, port, task } =
+                                *unsafe { Box::from_raw(ctx.cast::<DelayedDeliver>()) };
+                            queue.deliver(port, task);
+                        }
+                        let boxed = Box::into_raw(Box::new(DelayedDeliver {
+                            queue: entry.queue,
+                            port: entry.port,
+                            task,
+                        }));
+                        POOL.submit(Task::new(boxed.cast(), run_deliver));
+                    } else {
+                        entry.queue.deliver(entry.port, task);
+                    }
+                }
+            }
+            heap = lock(&timer.heap);
+        }
+    }
+}
+
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
+    /// Lock-free mirror of `!monitors.is_empty()` for `Queue::deliver` (`VICTORY_HLE_FAST=1`).
+    has_monitors: AtomicBool,
     terminated: AtomicBool,
     /// Delayed callbacks still waiting out their delay, in submission
     /// order: terminating the queue cancels them with the queued ones.
@@ -206,6 +335,7 @@ impl Queue {
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
+            has_monitors: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
             delayed: Mutex::default(),
         })
@@ -233,6 +363,10 @@ impl Queue {
             }
             delayed.insert(id, task);
         }
+        if crate::fast::enabled() {
+            DelayTimer::global().schedule(self.clone(), id, port, delay_ms);
+            return S_OK;
+        }
         let queue = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
@@ -247,6 +381,9 @@ impl Queue {
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
         self.ports[port as usize].submit(task);
+        if crate::fast::enabled() && !self.has_monitors.load(Ordering::Acquire) {
+            return;
+        }
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
@@ -435,7 +572,11 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    {
+        let mut monitors = lock(&queue.monitors);
+        monitors.push((id, context as usize, callback as usize));
+        queue.has_monitors.store(true, Ordering::Release);
+    }
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -443,7 +584,9 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let mut monitors = lock(&queue.monitors);
+        monitors.retain(|m| m.0 != token);
+        queue.has_monitors.store(!monitors.is_empty(), Ordering::Release);
     }
 }
 
@@ -517,19 +660,41 @@ impl Call {
     }
 }
 
-/// Calls by block address.
+/// Calls by block address (legacy single-mutex table when `VICTORY_HLE_FAST` unset).
 static CALLS: LazyLock<Mutex<HashMap<usize, Arc<Call>>>> = LazyLock::new(Default::default);
 
+/// Sharded call table for `VICTORY_HLE_FAST=1` (16 cache-line-padded FxHashMap shards).
+const CALL_SHARDS: usize = 16;
+static FAST_CALLS: LazyLock<[CachePadded<Mutex<FxHashMap<usize, Arc<Call>>>>; CALL_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| CachePadded::new(Mutex::new(FxHashMap::default()))));
+
+#[inline]
+fn call_shard(addr: usize) -> usize {
+    ((addr >> 6) ^ (addr >> 13)) & (CALL_SHARDS - 1)
+}
+
 fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
-    lock(&CALLS).get(&(block as usize)).cloned()
+    let addr = block as usize;
+    if crate::fast::enabled() {
+        lock(&FAST_CALLS[call_shard(addr)].0).get(&addr).cloned()
+    } else {
+        lock(&CALLS).get(&addr).cloned()
+    }
 }
 
 /// Whether `call` is still the call in flight on `block`: once it is over,
 /// the title may begin another call on the same block.
 fn is_current(call: &Arc<Call>, block: *mut AsyncBlock) -> bool {
-    lock(&CALLS)
-        .get(&(block as usize))
-        .is_some_and(|current| Arc::ptr_eq(current, call))
+    let addr = block as usize;
+    if crate::fast::enabled() {
+        lock(&FAST_CALLS[call_shard(addr)].0)
+            .get(&addr)
+            .is_some_and(|current| Arc::ptr_eq(current, call))
+    } else {
+        lock(&CALLS)
+            .get(&addr)
+            .is_some_and(|current| Arc::ptr_eq(current, call))
+    }
 }
 
 /// The block's status and result-size words.
@@ -552,8 +717,13 @@ fn zeroed(block: *mut AsyncBlock) -> bool {
 }
 
 fn release(block: *mut AsyncBlock) {
+    let addr = block as usize;
     // Unlocked before the provider runs: it may call back into us.
-    let removed = lock(&CALLS).remove(&(block as usize));
+    let removed = if crate::fast::enabled() {
+        lock(&FAST_CALLS[call_shard(addr)].0).remove(&addr)
+    } else {
+        lock(&CALLS).remove(&addr)
+    };
     if let Some(call) = removed {
         call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
@@ -596,7 +766,12 @@ pub fn XAsyncBegin(
         done: Mutex::new(false),
         finished: Condvar::new(),
     });
-    lock(&CALLS).insert(block as usize, call.clone());
+    let addr = block as usize;
+    if crate::fast::enabled() {
+        lock(&FAST_CALLS[call_shard(addr)].0).insert(addr, call.clone());
+    } else {
+        lock(&CALLS).insert(addr, call.clone());
+    }
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
     if hr < 0 {
@@ -699,6 +874,12 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
 pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
     if block.is_null() {
         return E_INVALIDARG;
+    }
+    if crate::fast::enabled() {
+        let hr = status(block);
+        if !wait || hr != E_PENDING {
+            return hr;
+        }
     }
     if wait && let Some(call) = call(block) {
         let done = lock(&call.done);
@@ -1758,4 +1939,166 @@ mod tests {
         assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
         XTaskQueueCloseHandle(q);
     }
+
+    #[test]
+    fn fast_xasync_sharded_calls_shared_timer_and_cancellation() {
+        let _mode_lock = crate::fast::test_mode_lock();
+        let _guard = crate::fast::FastOverrideGuard::set(true);
+
+        // 1. 8-thread concurrent XAsyncBegin/Schedule/Complete/GetStatus across sharded CALLS.
+        extern "system" fn prov(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: valid provider data from xasync.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => XAsyncSchedule(data.block, 0),
+                OP_DO_WORK => {
+                    XAsyncComplete(data.block, S_OK, 4);
+                    S_OK
+                }
+                OP_GET_RESULT => {
+                    // SAFETY: caller provides 4 bytes.
+                    unsafe { data.buffer.cast::<u32>().write(data.context as u32) };
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        let q_addr = q as usize;
+        let threads: Vec<_> = (0..8u32)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    for iter in 0..40u32 {
+                        let val = tid * 1000 + iter;
+                        let mut block = AsyncBlock {
+                            queue: q_addr as *const Queue,
+                            context: std::ptr::null_mut(),
+                            callback: None,
+                            internal: [0; 4],
+                        };
+                        assert_eq!(
+                            XAsyncBegin(
+                                &mut block,
+                                val as usize as *mut c_void,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                Some(prov),
+                            ),
+                            S_OK
+                        );
+                        assert_eq!(XAsyncGetStatus(&mut block, true), S_OK);
+                        // Second wait hits lock-free fast path.
+                        assert_eq!(XAsyncGetStatus(&mut block, true), S_OK);
+                        let mut out = 0u32;
+                        let mut used = 0usize;
+                        assert_eq!(
+                            XAsyncGetResult(
+                                &mut block,
+                                std::ptr::null(),
+                                4,
+                                (&mut out as *mut u32).cast(),
+                                &mut used,
+                            ),
+                            S_OK
+                        );
+                        assert_eq!((out, used), (val, 4));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        XTaskQueueCloseHandle(q);
+
+        // 2. Shared timer thread: delayed callbacks on Manual + Immediate ports & cancellation.
+        let mut qm = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut qm), S_OK);
+        let fired = Arc::new(AtomicUsize::new(0));
+        extern "system" fn bump(ctx: *mut c_void, canceled: bool) {
+            if !canceled {
+                // SAFETY: points to Arc::as_ptr(&fired) alive for this test.
+                unsafe { &*ctx.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        for delay in [5u32, 10, 15] {
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(
+                    qm,
+                    WORK,
+                    delay,
+                    Arc::as_ptr(&fired).cast_mut().cast(),
+                    Some(bump),
+                ),
+                S_OK
+            );
+        }
+        for _ in 0..3 {
+            assert!(XTaskQueueDispatch(qm, WORK, 500));
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 3);
+
+        // Immediate port delayed callback (runs off timer thread via POOL).
+        let mut qi = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut qi), S_OK);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                qi,
+                WORK,
+                8,
+                Arc::as_ptr(&fired).cast_mut().cast(),
+                Some(bump),
+            ),
+            S_OK
+        );
+        let start = Instant::now();
+        while fired.load(Ordering::SeqCst) < 4 && start.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 4);
+
+        // Cancellation under shared timer.
+        let canceled_flag = Arc::new(AtomicBool::new(false));
+        extern "system" fn on_cancel(ctx: *mut c_void, canceled: bool) {
+            if canceled {
+                // SAFETY: points to `canceled_flag`.
+                unsafe { &*ctx.cast::<AtomicBool>() }.store(true, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                qm,
+                WORK,
+                100,
+                Arc::as_ptr(&canceled_flag).cast_mut().cast(),
+                Some(on_cancel),
+            ),
+            S_OK
+        );
+        assert_eq!(XTaskQueueTerminate(qm, true, std::ptr::null_mut(), None), S_OK);
+        assert!(canceled_flag.load(Ordering::SeqCst));
+        XTaskQueueCloseHandle(qm);
+        XTaskQueueCloseHandle(qi);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_xasync_pair() -> (f64, f64) {
+    let run = |fast: bool| -> f64 {
+        let _guard = crate::fast::FastOverrideGuard::set(fast);
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        extern "system" fn noop(_: *mut c_void, _: bool) {}
+        const N: usize = 50_000;
+        let t0 = Instant::now();
+        for _ in 0..N {
+            let _ = XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(noop));
+            let _ = XTaskQueueDispatch(q, WORK, 0);
+        }
+        let ns = t0.elapsed().as_secs_f64() * 1e9 / N as f64;
+        XTaskQueueCloseHandle(q);
+        ns
+    };
+    (run(false), run(true))
 }

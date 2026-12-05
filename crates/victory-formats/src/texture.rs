@@ -1071,6 +1071,571 @@ impl Layout {
         self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
     }
 
+    /// Runtime-dispatched AVX2 SIMD detiling (`VICTORY_TEX_SIMD_FAST=1`, off by
+    /// default), with an exact scalar fallback when AVX2 is unavailable.
+    /// Produces 100% bit-identical output bytes to [`Layout::detile`] across
+    /// every format, swizzle mode (`LINEAR`, `256B_S/D`, `4KB_S/D`, `64KB_S/D`,
+    /// thick 3D, and XOR `_X`/`_T` modes), mip tail, and non-multiple-of-4
+    /// dimension, with zero heap allocations per subresource in steady state:
+    /// - Reuses thread-local run/offset LUTs (zero `Vec` alloc per subresource).
+    /// - Uses shift/mask power-of-two block addressing (zero integer division).
+    /// - Vectorizes 4-row `quad16` (`256B_S`/`4KB_S`/`64KB_S` 1–16 B and
+    ///   `D` 2–4 B), 2-row `pair16` (`4KB_D`/`64KB_D` 8 B), 2-row `pair32`
+    ///   (`4KB_D`/`64KB_D` 16 B), 4-row `quad8_d` (`4KB_D`/`64KB_D` 1 B),
+    ///   single-row 16/32/64 B copies, and XOR X-LUT runs with AVX2 256-bit
+    ///   loads, in-register transposes, and 64-byte cache-line WC stores.
+    pub fn detile_simd(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        self.detile_simd_with(tiled, mip, slice, linear, row_pitch, depth_pitch, has_avx2())
+    }
+
+    fn detile_simd_with(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+        use_avx2: bool,
+    ) -> Result<(), Error> {
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let depth = m.depth;
+        let first = if self.desc.dimension == Dimension::Tex3d {
+            if slice != 0 {
+                return Err(Error::Invalid);
+            }
+            0
+        } else {
+            slice
+        };
+        if first >= self.slices {
+            return Err(Error::Invalid);
+        }
+        if !self.addressable() {
+            return Err(Error::Unsupported);
+        }
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let slice_bytes = (m.height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|offset| offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
+        if depth > 1 && depth_pitch < slice_bytes {
+            return Err(Error::TooSmall);
+        }
+        let need = (depth as usize - 1)
+            .checked_mul(depth_pitch)
+            .and_then(|offset| offset.checked_add(slice_bytes))
+            .ok_or(Error::TooSmall)?;
+        let tiled_need = self.bytes_from(mip);
+        if tiled.len() < tiled_need as usize || linear.len() < need || row_pitch < bytes {
+            return Err(Error::TooSmall);
+        }
+        if let Some(pattern) = self.xor {
+            self.detile_xor_simd(pattern, tiled, linear, m, first, row_pitch, depth_pitch, use_avx2);
+            return Ok(());
+        }
+        if self.desc.swizzle == Swizzle::LINEAR {
+            let src_pitch = m.pitch as usize * n;
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let base = (u64::from(s) * self.slice_size + m.offset) as usize;
+                let dst_slice = z as usize * depth_pitch;
+                if src_pitch == bytes && row_pitch == bytes {
+                    let len = m.height as usize * bytes;
+                    linear[dst_slice..dst_slice + len].copy_from_slice(&tiled[base..base + len]);
+                } else {
+                    for y in 0..m.height as usize {
+                        let s_off = base + y * src_pitch;
+                        let d_off = dst_slice + y * row_pitch;
+                        linear[d_off..d_off + bytes].copy_from_slice(&tiled[s_off..s_off + bytes]);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let [bw, bh, _] = self.block;
+        if !bw.is_power_of_two() || !bh.is_power_of_two() {
+            return self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch);
+        }
+        let bw_log2 = bw.trailing_zeros();
+        let bw_mask = bw - 1;
+        let bh_log2 = bh.trailing_zeros();
+        let bh_mask = bh - 1;
+        let log2 = self.alignment.trailing_zeros();
+        let pitch_blocks = (m.pitch >> bw_log2) as usize;
+        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        let pat_x = &self.pattern[0];
+        let pat_y = &self.pattern[1];
+        let pat_z = &self.pattern[2];
+
+        thread_local! {
+            static SIMD_RUNS: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SIMD_OFFSETS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        SIMD_RUNS.with(|runs_cell| {
+            SIMD_OFFSETS.with(|offs_cell| {
+                let mut runs = runs_cell.borrow_mut();
+                let mut offs = offs_cell.borrow_mut();
+                runs.clear();
+                offs.clear();
+
+                // Build contiguous X runs using shifts/masks (zero divisions).
+                let col_off = |x: u32| -> usize {
+                    let tx = x + tail_x;
+                    ((u64::from(tx >> bw_log2) << log2) + u64::from(pat_x[(tx & bw_mask) as usize])) as usize
+                };
+                let mut first_linear = 0usize;
+                let mut first_tiled = col_off(0);
+                for x in 1..m.width {
+                    let offset = col_off(x);
+                    let at = x as usize * n;
+                    if offset != first_tiled + (at - first_linear) {
+                        runs.push((first_tiled, first_linear, at - first_linear));
+                        first_tiled = offset;
+                        first_linear = at;
+                    }
+                }
+                runs.push((first_tiled, first_linear, bytes - first_linear));
+
+                let (body, last) = runs.split_at(runs.len().saturating_sub(1));
+                let mut chunk_size = body.first().map(|r| r.2);
+                let mut max_body_off = 0usize;
+                if let Some(sz) = chunk_size {
+                    offs.reserve(body.len());
+                    for &(offset, _, len) in body {
+                        if len != sz {
+                            chunk_size = None;
+                            break;
+                        }
+                        offs.push(offset);
+                        if offset > max_body_off {
+                            max_body_off = offset;
+                        }
+                    }
+                }
+                let body_offs = if chunk_size.is_some() { offs.as_slice() } else { &[] };
+                let body_bytes = chunk_size.map_or(0, |sz| body_offs.len() * sz);
+                let height = m.height;
+                let tiled_ptr = tiled.as_ptr();
+                let tiled_len = tiled.len();
+                let lin_len = linear.len();
+
+                let copy_last = |linear: &mut [u8], tiled_row: usize, linear_row: usize| {
+                    for &(t_off, l_off, len) in last {
+                        linear[linear_row + l_off..linear_row + l_off + len]
+                            .copy_from_slice(&tiled[tiled_row + t_off..tiled_row + t_off + len]);
+                    }
+                };
+
+                for z in 0..depth {
+                    let (s, inner) = self.split(first + z);
+                    let base = (u64::from(s) * self.slice_size + m.offset) as usize;
+                    let pz = pat_z[inner as usize];
+                    let dst_slice = z as usize * depth_pitch;
+                    let row_off = |y: u32| -> usize {
+                        let ty = y + tail_y;
+                        let blocks = (ty >> bh_log2) as usize * pitch_blocks;
+                        base + (blocks << log2) + (pat_y[(ty & bh_mask) as usize] | pz) as usize
+                    };
+
+                    let mut y = 0u32;
+                    while y < height {
+                        let r0 = row_off(y);
+                        let d0 = dst_slice + y as usize * row_pitch;
+                        match chunk_size {
+                            Some(16) if !body_offs.is_empty() => {
+                                // 4-row cache-line batch (`256B_S`, `4KB_S`, `64KB_S` all 1–16 B; `D` 2–4 B).
+                                if y + 3 < height {
+                                    let r1 = row_off(y + 1);
+                                    let r2 = row_off(y + 2);
+                                    let r3 = row_off(y + 3);
+                                    if r1 == r0 + 16 && r2 == r0 + 32 && r3 == r0 + 48 {
+                                        let d1 = d0 + row_pitch;
+                                        let d2 = d1 + row_pitch;
+                                        let d3 = d2 + row_pitch;
+                                        if r0
+                                            .checked_add(max_body_off)
+                                            .and_then(|v| v.checked_add(64))
+                                            .is_some_and(|end| end <= tiled_len)
+                                            && d3 + body_bytes <= lin_len
+                                        {
+                                            // SAFETY: `r0 + off + 64 <= tiled_len` for all `off in body_offs`
+                                            // and `d0..=d3 + body_bytes <= lin_len`, non-overlapping slices.
+                                            unsafe {
+                                                detile_quad16_dispatch(
+                                                    tiled_ptr.add(r0),
+                                                    linear.as_mut_ptr(),
+                                                    d0,
+                                                    d1,
+                                                    d2,
+                                                    d3,
+                                                    body_offs,
+                                                    use_avx2,
+                                                );
+                                            }
+                                            copy_last(linear, r0, d0);
+                                            copy_last(linear, r1, d1);
+                                            copy_last(linear, r2, d2);
+                                            copy_last(linear, r3, d3);
+                                            y += 4;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                // 2-row batch (`256B_D`/`4KB_D`/`64KB_D` 8 B BC1/BC4/RGBA16F, and 2-row `S` tails).
+                                if y + 1 < height {
+                                    let r1 = row_off(y + 1);
+                                    if r1 == r0 + 16 {
+                                        let d1 = d0 + row_pitch;
+                                        if r0
+                                            .checked_add(max_body_off)
+                                            .and_then(|v| v.checked_add(32))
+                                            .is_some_and(|end| end <= tiled_len)
+                                            && d1 + body_bytes <= lin_len
+                                        {
+                                            // SAFETY: `r0 + off + 32 <= tiled_len` for all `off in body_offs`
+                                            // and `d0..=d1 + body_bytes <= lin_len`, non-overlapping slices.
+                                            unsafe {
+                                                detile_pair16_dispatch(
+                                                    tiled_ptr.add(r0),
+                                                    linear.as_mut_ptr(),
+                                                    d0,
+                                                    d1,
+                                                    body_offs,
+                                                    use_avx2,
+                                                );
+                                            }
+                                            copy_last(linear, r0, d0);
+                                            copy_last(linear, r1, d1);
+                                            y += 2;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                // Single-row 16-byte runs.
+                                if r0
+                                    .checked_add(max_body_off)
+                                    .and_then(|v| v.checked_add(16))
+                                    .is_some_and(|end| end <= tiled_len)
+                                    && d0 + body_bytes <= lin_len
+                                {
+                                    // SAFETY: `r0 + off + 16 <= tiled_len` and `d0 + body_bytes <= lin_len`.
+                                    unsafe {
+                                        detile_row16_dispatch(
+                                            tiled_ptr.add(r0),
+                                            linear.as_mut_ptr().add(d0),
+                                            body_offs,
+                                            use_avx2,
+                                        );
+                                    }
+                                } else {
+                                    copy_runs::<0, true>(tiled, linear, body, r0, d0);
+                                }
+                                copy_last(linear, r0, d0);
+                                y += 1;
+                            }
+                            Some(32) if !body_offs.is_empty() => {
+                                // 2-row 32-byte cache-line batch (`256B_D`/`4KB_D`/`64KB_D` 16 B BC2/BC3/BC5/BC6H/BC7).
+                                if y + 1 < height {
+                                    let r1 = row_off(y + 1);
+                                    if r1 == r0 + 32 {
+                                        let d1 = d0 + row_pitch;
+                                        if r0
+                                            .checked_add(max_body_off)
+                                            .and_then(|v| v.checked_add(64))
+                                            .is_some_and(|end| end <= tiled_len)
+                                            && d1 + body_bytes <= lin_len
+                                        {
+                                            // SAFETY: `r0 + off + 64 <= tiled_len` and `d0..=d1 + body_bytes <= lin_len`.
+                                            unsafe {
+                                                detile_pair32_dispatch(
+                                                    tiled_ptr.add(r0),
+                                                    linear.as_mut_ptr(),
+                                                    d0,
+                                                    d1,
+                                                    body_offs,
+                                                    use_avx2,
+                                                );
+                                            }
+                                            copy_last(linear, r0, d0);
+                                            copy_last(linear, r1, d1);
+                                            y += 2;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if r0
+                                    .checked_add(max_body_off)
+                                    .and_then(|v| v.checked_add(32))
+                                    .is_some_and(|end| end <= tiled_len)
+                                    && d0 + body_bytes <= lin_len
+                                {
+                                    // SAFETY: `r0 + off + 32 <= tiled_len` and `d0 + body_bytes <= lin_len`.
+                                    unsafe {
+                                        detile_row32_dispatch(
+                                            tiled_ptr.add(r0),
+                                            linear.as_mut_ptr().add(d0),
+                                            body_offs,
+                                            use_avx2,
+                                        );
+                                    }
+                                } else {
+                                    copy_runs::<0, true>(tiled, linear, body, r0, d0);
+                                }
+                                copy_last(linear, r0, d0);
+                                y += 1;
+                            }
+                            Some(8) if !body_offs.is_empty() => {
+                                // 4-row `D`-mode R8 micro-tile (`[r0, r0+16, r0+8, r0+24]` = 32 contiguous bytes).
+                                if y + 3 < height {
+                                    let r1 = row_off(y + 1);
+                                    let r2 = row_off(y + 2);
+                                    let r3 = row_off(y + 3);
+                                    if r1 == r0 + 16 && r2 == r0 + 8 && r3 == r0 + 24 {
+                                        let d1 = d0 + row_pitch;
+                                        let d2 = d1 + row_pitch;
+                                        let d3 = d2 + row_pitch;
+                                        if r0
+                                            .checked_add(max_body_off)
+                                            .and_then(|v| v.checked_add(32))
+                                            .is_some_and(|end| end <= tiled_len)
+                                            && d3 + body_bytes <= lin_len
+                                        {
+                                            // SAFETY: `r0 + off + 32 <= tiled_len` and `d0..=d3 + body_bytes <= lin_len`.
+                                            unsafe {
+                                                detile_quad8_d_dispatch(
+                                                    tiled_ptr.add(r0),
+                                                    linear.as_mut_ptr(),
+                                                    d0,
+                                                    d1,
+                                                    d2,
+                                                    d3,
+                                                    body_offs,
+                                                    use_avx2,
+                                                );
+                                            }
+                                            copy_last(linear, r0, d0);
+                                            copy_last(linear, r1, d1);
+                                            copy_last(linear, r2, d2);
+                                            copy_last(linear, r3, d3);
+                                            y += 4;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if r0
+                                    .checked_add(max_body_off)
+                                    .and_then(|v| v.checked_add(8))
+                                    .is_some_and(|end| end <= tiled_len)
+                                    && d0 + body_bytes <= lin_len
+                                {
+                                    // SAFETY: `r0 + off + 8 <= tiled_len` and `d0 + body_bytes <= lin_len`.
+                                    unsafe {
+                                        detile_row8_unchecked(tiled_ptr.add(r0), linear.as_mut_ptr().add(d0), body_offs);
+                                    }
+                                } else {
+                                    copy_runs::<0, true>(tiled, linear, body, r0, d0);
+                                }
+                                copy_last(linear, r0, d0);
+                                y += 1;
+                            }
+                            Some(64) if !body_offs.is_empty() => {
+                                if r0
+                                    .checked_add(max_body_off)
+                                    .and_then(|v| v.checked_add(64))
+                                    .is_some_and(|end| end <= tiled_len)
+                                    && d0 + body_bytes <= lin_len
+                                {
+                                    // SAFETY: `r0 + off + 64 <= tiled_len` and `d0 + body_bytes <= lin_len`.
+                                    unsafe {
+                                        detile_row64_dispatch(
+                                            tiled_ptr.add(r0),
+                                            linear.as_mut_ptr().add(d0),
+                                            body_offs,
+                                            use_avx2,
+                                        );
+                                    }
+                                } else {
+                                    copy_runs::<0, true>(tiled, linear, body, r0, d0);
+                                }
+                                copy_last(linear, r0, d0);
+                                y += 1;
+                            }
+                            _ => {
+                                copy_runs::<0, true>(tiled, linear, body, r0, d0);
+                                copy_last(linear, r0, d0);
+                                y += 1;
+                            }
+                        }
+                    }
+                }
+
+                // Cap thread-local buffers so rare huge textures do not hold excess TLS memory.
+                if runs.capacity() > 4096 {
+                    runs.clear();
+                    runs.shrink_to(4096);
+                }
+                if offs.capacity() > 4096 {
+                    offs.clear();
+                    offs.shrink_to(4096);
+                }
+            });
+        });
+        Ok(())
+    }
+
+    /// Precomputed-LUT SIMD detiling for XOR modes (`_X`, `_T`): eliminates
+    /// per-row `axis.x(tx)` lookups, heap allocations, and per-run bounds checks.
+    #[allow(clippy::too_many_arguments)]
+    fn detile_xor_simd(
+        &self,
+        pattern: &XorPattern,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        use_avx2: bool,
+    ) {
+        let n = self.desc.element_bytes as usize;
+        let element_log2 = n.trailing_zeros();
+        let bits = self.alignment.trailing_zeros() as usize;
+        let plain = |i: u32| {
+            let at = (element_log2 + i) as usize;
+            at < bits
+                && pattern[..bits].iter().enumerate().all(|(b, &[px, py, pz])| {
+                    let mine = (px >> i) & 1 != 0;
+                    if b == at {
+                        mine && px == 1 << i && py == 0 && pz == 0
+                    } else {
+                        !mine
+                    }
+                })
+        };
+        let run = 1u32 << (0..16).take_while(|&i| plain(i)).count();
+        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        CPU_XOR_DETILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let axis = XorAxes::new(pattern, bits as u32);
+        let [bw, bh, _] = self.block;
+        let log2 = bits as u32;
+        let block_bytes = 1usize << bits;
+        let columns = u64::from(m.pitch / bw);
+        debug_assert!(bw.is_power_of_two() && bh.is_power_of_two() && run.is_power_of_two());
+        let bw_log2 = bw.trailing_zeros();
+        let bh_log2 = bh.trailing_zeros();
+
+        thread_local! {
+            static XOR_RUNS: std::cell::RefCell<Vec<(usize, u64, usize, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static XOR_16: std::cell::RefCell<Vec<(usize, u64)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        XOR_RUNS.with(|runs_cell| {
+            XOR_16.with(|r16_cell| {
+                let mut runs = runs_cell.borrow_mut();
+                let mut r16 = r16_cell.borrow_mut();
+                runs.clear();
+                r16.clear();
+                let mut x = 0u32;
+                while x < m.width {
+                    let len = if (x + tail_x) & (run - 1) == 0 && x + run <= m.width {
+                        run
+                    } else {
+                        1
+                    };
+                    let tx = x + tail_x;
+                    let bx = (u64::from(tx >> bw_log2) << log2) as usize;
+                    let ax = axis.x(tx);
+                    let lx = x as usize * n;
+                    let bytes = len as usize * n;
+                    runs.push((bx, ax, lx, bytes));
+                    x += len;
+                }
+                let all_16 = !runs.is_empty() && runs.iter().all(|r| r.3 == 16 && (r.1 & 15) == 0);
+                let mut max_bx = 0usize;
+                if all_16 {
+                    r16.reserve(runs.len());
+                    for &(bx, ax, _, _) in runs.iter() {
+                        r16.push((bx, ax));
+                        if bx > max_bx {
+                            max_bx = bx;
+                        }
+                    }
+                }
+                let r16_slice = r16.as_slice();
+                let r16_bytes = r16_slice.len() * 16;
+                let src_ptr = src.as_ptr();
+                let src_len = src.len();
+                let dst_len = dst.len();
+
+                for z in 0..m.depth {
+                    let (slice, _) = self.split(first + z);
+                    let slice_base = (u64::from(slice) * self.slice_size + m.offset) as usize;
+                    let oz = axis.part(2, first + z);
+                    for y in 0..m.height {
+                        let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                        let ty = y + tail_y;
+                        let row_base = slice_base + ((u64::from(ty >> bh_log2) * columns) << log2) as usize;
+                        let oyz = axis.part(1, ty) ^ oz;
+                        if all_16
+                            && (oyz & 15) == 0
+                            && row_base
+                                .checked_add(max_bx)
+                                .and_then(|v| v.checked_add(block_bytes))
+                                .is_some_and(|end| end <= src_len)
+                            && linear_row + r16_bytes <= dst_len
+                        {
+                            // SAFETY: for every `(bx, ax)` in `r16_slice`, `(ax ^ oyz) <= block_bytes - 16`
+                            // because `(ax & 15) == 0 && (oyz & 15) == 0` and `XorAxes` only sets
+                            // bits `< bits`, so `row_base + bx + (ax ^ oyz) + 16 <= row_base + max_bx + block_bytes <= src_len`,
+                            // and `linear_row + r16_bytes <= dst_len`.
+                            unsafe {
+                                detile_xor16_dispatch(
+                                    src_ptr.add(row_base),
+                                    dst.as_mut_ptr().add(linear_row),
+                                    r16_slice,
+                                    oyz,
+                                    use_avx2,
+                                );
+                            }
+                        } else {
+                            for &(bx, ax, lx, bytes) in runs.iter() {
+                                let tiled = row_base + bx + (ax ^ oyz) as usize;
+                                let at = linear_row + lx;
+                                if bytes == 16 {
+                                    copy_fixed::<16, true>(src, dst, tiled, at);
+                                } else {
+                                    copy_run::<true>(src, dst, tiled, at, bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if runs.capacity() > 4096 {
+                    runs.clear();
+                    runs.shrink_to(4096);
+                }
+                if r16.capacity() > 4096 {
+                    r16.clear();
+                    r16.shrink_to(4096);
+                }
+            });
+        });
+    }
+
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
         &self,
@@ -1379,6 +1944,678 @@ fn copy_runs<const N: usize, const DETILE: bool>(
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
             tiled[(tiled_row + offset) / N] = *input;
         }
+    }
+}
+
+#[inline]
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AVX2: OnceLock<bool> = OnceLock::new();
+        *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// 4-row 16-byte run detile (`[r0, r0+16, r0+32, r0+48]` -> 4 linear rows):
+/// dispatches to AVX2 256-bit in-register transpose (full 64-byte cache-line
+/// WC stores) when `use_avx2` is true, else exact scalar fallback.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn detile_quad16_dispatch(
+    src_row: *const u8,
+    dst_base: *mut u8,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+    d3: usize,
+    offs: &[usize],
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified `use_avx2` (`is_x86_feature_detected!("avx2")`) and all bounds.
+        unsafe {
+            detile_quad16_avx2(
+                src_row,
+                dst_base.add(d0),
+                dst_base.add(d1),
+                dst_base.add(d2),
+                dst_base.add(d3),
+                offs,
+            );
+        }
+        return;
+    }
+    let _ = use_avx2;
+    // SAFETY: caller verified `src_row + off + 64` and `dst_base + d_k + offs.len() * 16` are in bounds.
+    unsafe {
+        let mut p0 = dst_base.add(d0);
+        let mut p1 = dst_base.add(d1);
+        let mut p2 = dst_base.add(d2);
+        let mut p3 = dst_base.add(d3);
+        for &off in offs {
+            let s = src_row.add(off);
+            std::ptr::copy_nonoverlapping(s, p0, 16);
+            std::ptr::copy_nonoverlapping(s.add(16), p1, 16);
+            std::ptr::copy_nonoverlapping(s.add(32), p2, 16);
+            std::ptr::copy_nonoverlapping(s.add(48), p3, 16);
+            p0 = p0.add(16);
+            p1 = p1.add(16);
+            p2 = p2.add(16);
+            p3 = p3.add(16);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_quad16_avx2(
+    src_row: *const u8,
+    mut p0: *mut u8,
+    mut p1: *mut u8,
+    mut p2: *mut u8,
+    mut p3: *mut u8,
+    offs: &[usize],
+) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n = offs.len();
+    // 4 runs at a time = 256 tiled bytes -> 4 complete 64-byte cache lines to linear rows!
+    while i + 4 <= n {
+        // SAFETY: caller proved every `off in offs` has 64 readable bytes and `p0..=p3` have `n * 16` writable bytes.
+        unsafe {
+            let s0 = src_row.add(*offs.get_unchecked(i));
+            let s1 = src_row.add(*offs.get_unchecked(i + 1));
+            let s2 = src_row.add(*offs.get_unchecked(i + 2));
+            let s3 = src_row.add(*offs.get_unchecked(i + 3));
+
+            let a0 = _mm256_loadu_si256(s0.cast());
+            let a1 = _mm256_loadu_si256(s0.add(32).cast());
+            let b0 = _mm256_loadu_si256(s1.cast());
+            let b1 = _mm256_loadu_si256(s1.add(32).cast());
+            let c0 = _mm256_loadu_si256(s2.cast());
+            let c1 = _mm256_loadu_si256(s2.add(32).cast());
+            let d0 = _mm256_loadu_si256(s3.cast());
+            let d1 = _mm256_loadu_si256(s3.add(32).cast());
+
+            let r0_lo = _mm256_permute2x128_si256::<0x20>(a0, b0);
+            let r0_hi = _mm256_permute2x128_si256::<0x20>(c0, d0);
+            _mm256_storeu_si256(p0.cast(), r0_lo);
+            _mm256_storeu_si256(p0.add(32).cast(), r0_hi);
+
+            let r1_lo = _mm256_permute2x128_si256::<0x31>(a0, b0);
+            let r1_hi = _mm256_permute2x128_si256::<0x31>(c0, d0);
+            _mm256_storeu_si256(p1.cast(), r1_lo);
+            _mm256_storeu_si256(p1.add(32).cast(), r1_hi);
+
+            let r2_lo = _mm256_permute2x128_si256::<0x20>(a1, b1);
+            let r2_hi = _mm256_permute2x128_si256::<0x20>(c1, d1);
+            _mm256_storeu_si256(p2.cast(), r2_lo);
+            _mm256_storeu_si256(p2.add(32).cast(), r2_hi);
+
+            let r3_lo = _mm256_permute2x128_si256::<0x31>(a1, b1);
+            let r3_hi = _mm256_permute2x128_si256::<0x31>(c1, d1);
+            _mm256_storeu_si256(p3.cast(), r3_lo);
+            _mm256_storeu_si256(p3.add(32).cast(), r3_hi);
+
+            p0 = p0.add(64);
+            p1 = p1.add(64);
+            p2 = p2.add(64);
+            p3 = p3.add(64);
+        }
+        i += 4;
+    }
+    if i + 2 <= n {
+        // SAFETY: `i + 2 <= n` and caller proved bounds.
+        unsafe {
+            let s0 = src_row.add(*offs.get_unchecked(i));
+            let s1 = src_row.add(*offs.get_unchecked(i + 1));
+            let a0 = _mm256_loadu_si256(s0.cast());
+            let a1 = _mm256_loadu_si256(s0.add(32).cast());
+            let b0 = _mm256_loadu_si256(s1.cast());
+            let b1 = _mm256_loadu_si256(s1.add(32).cast());
+
+            _mm256_storeu_si256(p0.cast(), _mm256_permute2x128_si256::<0x20>(a0, b0));
+            _mm256_storeu_si256(p1.cast(), _mm256_permute2x128_si256::<0x31>(a0, b0));
+            _mm256_storeu_si256(p2.cast(), _mm256_permute2x128_si256::<0x20>(a1, b1));
+            _mm256_storeu_si256(p3.cast(), _mm256_permute2x128_si256::<0x31>(a1, b1));
+
+            p0 = p0.add(32);
+            p1 = p1.add(32);
+            p2 = p2.add(32);
+            p3 = p3.add(32);
+        }
+        i += 2;
+    }
+    if i < n {
+        // SAFETY: `i < n` and caller proved bounds.
+        unsafe {
+            let s0 = src_row.add(*offs.get_unchecked(i));
+            _mm_storeu_si128(p0.cast(), _mm_loadu_si128(s0.cast()));
+            _mm_storeu_si128(p1.cast(), _mm_loadu_si128(s0.add(16).cast()));
+            _mm_storeu_si128(p2.cast(), _mm_loadu_si128(s0.add(32).cast()));
+            _mm_storeu_si128(p3.cast(), _mm_loadu_si128(s0.add(48).cast()));
+        }
+    }
+}
+
+/// 2-row 16-byte run detile (`[r0, r0+16]` -> 2 linear rows; hot for
+/// `64KB_D`/`4KB_D`/`256B_D` 8 B BC1/BC4/RGBA16F and 2-row `S` remainders).
+#[inline]
+unsafe fn detile_pair16_dispatch(
+    src_row: *const u8,
+    dst_base: *mut u8,
+    d0: usize,
+    d1: usize,
+    offs: &[usize],
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 and bounds.
+        unsafe {
+            detile_pair16_avx2(src_row, dst_base.add(d0), dst_base.add(d1), offs);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    // SAFETY: caller verified bounds.
+    unsafe {
+        let mut p0 = dst_base.add(d0);
+        let mut p1 = dst_base.add(d1);
+        for &off in offs {
+            let s = src_row.add(off);
+            std::ptr::copy_nonoverlapping(s, p0, 16);
+            std::ptr::copy_nonoverlapping(s.add(16), p1, 16);
+            p0 = p0.add(16);
+            p1 = p1.add(16);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_pair16_avx2(src_row: *const u8, mut p0: *mut u8, mut p1: *mut u8, offs: &[usize]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n = offs.len();
+    // 4 runs at a time = 128 tiled bytes -> 2 complete 64-byte cache lines.
+    while i + 4 <= n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let a = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i)).cast());
+            let b = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 1)).cast());
+            let c = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 2)).cast());
+            let d = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 3)).cast());
+
+            _mm256_storeu_si256(p0.cast(), _mm256_permute2x128_si256::<0x20>(a, b));
+            _mm256_storeu_si256(p0.add(32).cast(), _mm256_permute2x128_si256::<0x20>(c, d));
+            _mm256_storeu_si256(p1.cast(), _mm256_permute2x128_si256::<0x31>(a, b));
+            _mm256_storeu_si256(p1.add(32).cast(), _mm256_permute2x128_si256::<0x31>(c, d));
+
+            p0 = p0.add(64);
+            p1 = p1.add(64);
+        }
+        i += 4;
+    }
+    if i + 2 <= n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let a = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i)).cast());
+            let b = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 1)).cast());
+            _mm256_storeu_si256(p0.cast(), _mm256_permute2x128_si256::<0x20>(a, b));
+            _mm256_storeu_si256(p1.cast(), _mm256_permute2x128_si256::<0x31>(a, b));
+            p0 = p0.add(32);
+            p1 = p1.add(32);
+        }
+        i += 2;
+    }
+    if i < n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let s = src_row.add(*offs.get_unchecked(i));
+            _mm_storeu_si128(p0.cast(), _mm_loadu_si128(s.cast()));
+            _mm_storeu_si128(p1.cast(), _mm_loadu_si128(s.add(16).cast()));
+        }
+    }
+}
+
+/// Single-row 16-byte run detile: pairs 16-byte loads into 32-byte/64-byte AVX2 WC stores.
+#[inline]
+unsafe fn detile_row16_dispatch(src_row: *const u8, dst_row: *mut u8, offs: &[usize], use_avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 and bounds.
+        unsafe {
+            detile_row16_avx2(src_row, dst_row, offs);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    // SAFETY: caller verified bounds.
+    unsafe {
+        let mut p = dst_row;
+        for &off in offs {
+            std::ptr::copy_nonoverlapping(src_row.add(off), p, 16);
+            p = p.add(16);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_row16_avx2(src_row: *const u8, mut p: *mut u8, offs: &[usize]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n = offs.len();
+    while i + 4 <= n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let v0 = _mm_loadu_si128(src_row.add(*offs.get_unchecked(i)).cast());
+            let v1 = _mm_loadu_si128(src_row.add(*offs.get_unchecked(i + 1)).cast());
+            let v2 = _mm_loadu_si128(src_row.add(*offs.get_unchecked(i + 2)).cast());
+            let v3 = _mm_loadu_si128(src_row.add(*offs.get_unchecked(i + 3)).cast());
+            let w0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v0), v1);
+            let w1 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v2), v3);
+            _mm256_storeu_si256(p.cast(), w0);
+            _mm256_storeu_si256(p.add(32).cast(), w1);
+            p = p.add(64);
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let v = _mm_loadu_si128(src_row.add(*offs.get_unchecked(i)).cast());
+            _mm_storeu_si128(p.cast(), v);
+            p = p.add(16);
+        }
+        i += 1;
+    }
+}
+
+/// 2-row 32-byte run detile (`[r0, r0+32]` -> 2 linear rows; hot for
+/// `64KB_D`/`4KB_D`/`256B_D` 16 B BC2/BC3/BC5/BC6H/BC7/RGBA32F).
+#[inline]
+unsafe fn detile_pair32_dispatch(
+    src_row: *const u8,
+    dst_base: *mut u8,
+    d0: usize,
+    d1: usize,
+    offs: &[usize],
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 and bounds.
+        unsafe {
+            detile_pair32_avx2(src_row, dst_base.add(d0), dst_base.add(d1), offs);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    // SAFETY: caller verified bounds.
+    unsafe {
+        let mut p0 = dst_base.add(d0);
+        let mut p1 = dst_base.add(d1);
+        for &off in offs {
+            let s = src_row.add(off);
+            std::ptr::copy_nonoverlapping(s, p0, 32);
+            std::ptr::copy_nonoverlapping(s.add(32), p1, 32);
+            p0 = p0.add(32);
+            p1 = p1.add(32);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_pair32_avx2(src_row: *const u8, mut p0: *mut u8, mut p1: *mut u8, offs: &[usize]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n = offs.len();
+    // 2 runs at a time = 128 tiled bytes -> 2 complete 64-byte cache lines, zero shuffles.
+    while i + 2 <= n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let s0 = src_row.add(*offs.get_unchecked(i));
+            let s1 = src_row.add(*offs.get_unchecked(i + 1));
+            let a0 = _mm256_loadu_si256(s0.cast());
+            let a1 = _mm256_loadu_si256(s0.add(32).cast());
+            let b0 = _mm256_loadu_si256(s1.cast());
+            let b1 = _mm256_loadu_si256(s1.add(32).cast());
+            _mm256_storeu_si256(p0.cast(), a0);
+            _mm256_storeu_si256(p0.add(32).cast(), b0);
+            _mm256_storeu_si256(p1.cast(), a1);
+            _mm256_storeu_si256(p1.add(32).cast(), b1);
+            p0 = p0.add(64);
+            p1 = p1.add(64);
+        }
+        i += 2;
+    }
+    if i < n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let s = src_row.add(*offs.get_unchecked(i));
+            _mm256_storeu_si256(p0.cast(), _mm256_loadu_si256(s.cast()));
+            _mm256_storeu_si256(p1.cast(), _mm256_loadu_si256(s.add(32).cast()));
+        }
+    }
+}
+
+/// Single-row 32-byte run detile (AVX2 4× unrolled `vmovdqu`).
+#[inline]
+unsafe fn detile_row32_dispatch(src_row: *const u8, dst_row: *mut u8, offs: &[usize], use_avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 and bounds.
+        unsafe {
+            detile_row32_avx2(src_row, dst_row, offs);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    // SAFETY: caller verified bounds.
+    unsafe {
+        let mut p = dst_row;
+        for &off in offs {
+            std::ptr::copy_nonoverlapping(src_row.add(off), p, 32);
+            p = p.add(32);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_row32_avx2(src_row: *const u8, mut p: *mut u8, offs: &[usize]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n = offs.len();
+    while i + 4 <= n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i)).cast());
+            let v1 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 1)).cast());
+            let v2 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 2)).cast());
+            let v3 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 3)).cast());
+            _mm256_storeu_si256(p.cast(), v0);
+            _mm256_storeu_si256(p.add(32).cast(), v1);
+            _mm256_storeu_si256(p.add(64).cast(), v2);
+            _mm256_storeu_si256(p.add(96).cast(), v3);
+            p = p.add(128);
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let v = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i)).cast());
+            _mm256_storeu_si256(p.cast(), v);
+            p = p.add(32);
+        }
+        i += 1;
+    }
+}
+
+/// 4-row 8-byte `D`-mode R8 micro-tile detile (`[r0, r0+16, r0+8, r0+24]` -> 4 linear rows).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn detile_quad8_d_dispatch(
+    src_row: *const u8,
+    dst_base: *mut u8,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+    d3: usize,
+    offs: &[usize],
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 and bounds.
+        unsafe {
+            detile_quad8_d_avx2(
+                src_row,
+                dst_base.add(d0),
+                dst_base.add(d1),
+                dst_base.add(d2),
+                dst_base.add(d3),
+                offs,
+            );
+        }
+        return;
+    }
+    let _ = use_avx2;
+    // SAFETY: caller verified bounds.
+    unsafe {
+        let mut p0 = dst_base.add(d0);
+        let mut p1 = dst_base.add(d1);
+        let mut p2 = dst_base.add(d2);
+        let mut p3 = dst_base.add(d3);
+        for &off in offs {
+            let s = src_row.add(off);
+            std::ptr::copy_nonoverlapping(s, p0, 8);
+            std::ptr::copy_nonoverlapping(s.add(16), p1, 8);
+            std::ptr::copy_nonoverlapping(s.add(8), p2, 8);
+            std::ptr::copy_nonoverlapping(s.add(24), p3, 8);
+            p0 = p0.add(8);
+            p1 = p1.add(8);
+            p2 = p2.add(8);
+            p3 = p3.add(8);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_quad8_d_avx2(
+    src_row: *const u8,
+    mut p0: *mut u8,
+    mut p1: *mut u8,
+    mut p2: *mut u8,
+    mut p3: *mut u8,
+    offs: &[usize],
+) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n = offs.len();
+    // 4 runs at a time = 128 tiled bytes -> four 32-byte AVX2 stores.
+    while i + 4 <= n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i)).cast());
+            let v1 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 1)).cast());
+            let v2 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 2)).cast());
+            let v3 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 3)).cast());
+
+            let lo01 = _mm256_unpacklo_epi64(v0, v1);
+            let hi01 = _mm256_unpackhi_epi64(v0, v1);
+            let lo23 = _mm256_unpacklo_epi64(v2, v3);
+            let hi23 = _mm256_unpackhi_epi64(v2, v3);
+
+            _mm256_storeu_si256(p0.cast(), _mm256_permute2x128_si256::<0x20>(lo01, lo23));
+            _mm256_storeu_si256(p1.cast(), _mm256_permute2x128_si256::<0x31>(lo01, lo23));
+            _mm256_storeu_si256(p2.cast(), _mm256_permute2x128_si256::<0x20>(hi01, hi23));
+            _mm256_storeu_si256(p3.cast(), _mm256_permute2x128_si256::<0x31>(hi01, hi23));
+
+            p0 = p0.add(32);
+            p1 = p1.add(32);
+            p2 = p2.add(32);
+            p3 = p3.add(32);
+        }
+        i += 4;
+    }
+    if i + 2 <= n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i)).cast());
+            let v1 = _mm256_loadu_si256(src_row.add(*offs.get_unchecked(i + 1)).cast());
+            let lo = _mm256_unpacklo_epi64(v0, v1);
+            let hi = _mm256_unpackhi_epi64(v0, v1);
+            _mm_storeu_si128(p0.cast(), _mm256_castsi256_si128(lo));
+            _mm_storeu_si128(p1.cast(), _mm256_extracti128_si256::<1>(lo));
+            _mm_storeu_si128(p2.cast(), _mm256_castsi256_si128(hi));
+            _mm_storeu_si128(p3.cast(), _mm256_extracti128_si256::<1>(hi));
+            p0 = p0.add(16);
+            p1 = p1.add(16);
+            p2 = p2.add(16);
+            p3 = p3.add(16);
+        }
+        i += 2;
+    }
+    if i < n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let s = src_row.add(*offs.get_unchecked(i));
+            std::ptr::copy_nonoverlapping(s, p0, 8);
+            std::ptr::copy_nonoverlapping(s.add(16), p1, 8);
+            std::ptr::copy_nonoverlapping(s.add(8), p2, 8);
+            std::ptr::copy_nonoverlapping(s.add(24), p3, 8);
+        }
+    }
+}
+
+/// Single-row 8-byte run detile (4× unrolled unaligned `u64` copies).
+#[inline]
+unsafe fn detile_row8_unchecked(src_row: *const u8, mut p: *mut u8, offs: &[usize]) {
+    let mut i = 0usize;
+    let n = offs.len();
+    while i + 4 <= n {
+        // SAFETY: caller proved `src_row + off + 8` and `p + n * 8` are in bounds.
+        unsafe {
+            let w0 = src_row.add(*offs.get_unchecked(i)).cast::<u64>().read_unaligned();
+            let w1 = src_row.add(*offs.get_unchecked(i + 1)).cast::<u64>().read_unaligned();
+            let w2 = src_row.add(*offs.get_unchecked(i + 2)).cast::<u64>().read_unaligned();
+            let w3 = src_row.add(*offs.get_unchecked(i + 3)).cast::<u64>().read_unaligned();
+            p.cast::<u64>().write_unaligned(w0);
+            p.add(8).cast::<u64>().write_unaligned(w1);
+            p.add(16).cast::<u64>().write_unaligned(w2);
+            p.add(24).cast::<u64>().write_unaligned(w3);
+            p = p.add(32);
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let w = src_row.add(*offs.get_unchecked(i)).cast::<u64>().read_unaligned();
+            p.cast::<u64>().write_unaligned(w);
+            p = p.add(8);
+        }
+        i += 1;
+    }
+}
+
+/// Single-row 64-byte run detile (AVX2 full cache-line copies).
+#[inline]
+unsafe fn detile_row64_dispatch(src_row: *const u8, dst_row: *mut u8, offs: &[usize], use_avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 and bounds.
+        unsafe {
+            detile_row64_avx2(src_row, dst_row, offs);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    // SAFETY: caller verified bounds.
+    unsafe {
+        let mut p = dst_row;
+        for &off in offs {
+            std::ptr::copy_nonoverlapping(src_row.add(off), p, 64);
+            p = p.add(64);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_row64_avx2(src_row: *const u8, mut p: *mut u8, offs: &[usize]) {
+    use std::arch::x86_64::*;
+    for &off in offs {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let s = src_row.add(off);
+            let v0 = _mm256_loadu_si256(s.cast());
+            let v1 = _mm256_loadu_si256(s.add(32).cast());
+            _mm256_storeu_si256(p.cast(), v0);
+            _mm256_storeu_si256(p.add(32).cast(), v1);
+            p = p.add(64);
+        }
+    }
+}
+
+/// Precomputed-LUT 16-byte XOR row detile (4× unrolled paired AVX2 32-byte WC stores).
+#[inline]
+unsafe fn detile_xor16_dispatch(
+    src_row_base: *const u8,
+    dst_row: *mut u8,
+    runs: &[(usize, u64)],
+    oyz: u64,
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 and bounds.
+        unsafe {
+            detile_xor16_avx2(src_row_base, dst_row, runs, oyz);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    // SAFETY: caller verified bounds.
+    unsafe {
+        let mut p = dst_row;
+        for &(bx, ax) in runs {
+            std::ptr::copy_nonoverlapping(src_row_base.add(bx + (ax ^ oyz) as usize), p, 16);
+            p = p.add(16);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_xor16_avx2(
+    src_row_base: *const u8,
+    mut p: *mut u8,
+    runs: &[(usize, u64)],
+    oyz: u64,
+) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n = runs.len();
+    while i + 4 <= n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let &(bx0, ax0) = runs.get_unchecked(i);
+            let &(bx1, ax1) = runs.get_unchecked(i + 1);
+            let &(bx2, ax2) = runs.get_unchecked(i + 2);
+            let &(bx3, ax3) = runs.get_unchecked(i + 3);
+            let v0 = _mm_loadu_si128(src_row_base.add(bx0 + (ax0 ^ oyz) as usize).cast());
+            let v1 = _mm_loadu_si128(src_row_base.add(bx1 + (ax1 ^ oyz) as usize).cast());
+            let v2 = _mm_loadu_si128(src_row_base.add(bx2 + (ax2 ^ oyz) as usize).cast());
+            let v3 = _mm_loadu_si128(src_row_base.add(bx3 + (ax3 ^ oyz) as usize).cast());
+            let w0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v0), v1);
+            let w1 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v2), v3);
+            _mm256_storeu_si256(p.cast(), w0);
+            _mm256_storeu_si256(p.add(32).cast(), w1);
+            p = p.add(64);
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: caller proved bounds.
+        unsafe {
+            let &(bx, ax) = runs.get_unchecked(i);
+            let v = _mm_loadu_si128(src_row_base.add(bx + (ax ^ oyz) as usize).cast());
+            _mm_storeu_si128(p.cast(), v);
+            p = p.add(16);
+        }
+        i += 1;
     }
 }
 
@@ -2519,5 +3756,271 @@ mod tests {
         }
         let xor = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
         assert_eq!(xor.detile_params(0, 0), None);
+    }
+
+    /// Exhaustive 100% bit-exact parity of `Layout::detile_simd` (both AVX2 and
+    /// scalar fallback) vs baseline `Layout::detile` across every format
+    /// (BC1-BC7, RGBA8, R8, RG8, R16, RGBA16F, R32F, RGBA32F), every swizzle
+    /// mode (LINEAR, 256B_S/D, 4KB_S/D, 64KB_S/D, 3D thick, and all XOR modes
+    /// on both consoles), mip tails, odd/non-multiple-of-4 dimensions, row
+    /// pitch padding sentinel preservation, tight unpadded last rows, and
+    /// `bytes_from(mip)` partial slices.
+    #[test]
+    fn tex_simd_detile_parity_all_formats_swizzles_odd_dims() {
+        let mut cases: Vec<Desc> = Vec::new();
+        // All standard & display swizzles across 1/2/4/8/16B elements & BCn (block=4) + odd dims.
+        let swizzles = [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ];
+        let dims = [
+            (1u32, 1u32),
+            (3, 3),
+            (5, 7),
+            (13, 17),
+            (19, 33),
+            (37, 23),
+            (65, 65),
+            (100, 77),
+            (129, 97),
+            (256, 130),
+        ];
+        // Element specs: (element_bytes, block) covering R8, RG8/R16, RGBA8/R32F, RGBA16F, RGBA32F, BC1/BC4, BC2/BC3/BC5/BC6H/BC7.
+        let formats = [
+            (1u32, 1u32),
+            (2, 1),
+            (4, 1),
+            (8, 1),
+            (16, 1),
+            (8, 4),
+            (16, 4),
+        ];
+        for (si, &swizzle) in swizzles.iter().enumerate() {
+            for (fi, &(elem, block)) in formats.iter().enumerate() {
+                // Pick 3 distinct dimensions per (swizzle, format) covering odd, small, and multi-tile sizes.
+                for k in 0..3 {
+                    let (w, h) = dims[(si * 3 + fi + k * 3) % dims.len()];
+                    let mips = 32 - w.max(h).leading_zeros();
+                    cases.push(Desc {
+                        dimension: Dimension::Tex2d,
+                        width: w,
+                        height: h,
+                        depth: if k == 2 && w <= 65 { 3 } else { 1 },
+                        mips,
+                        element_bytes: elem,
+                        block,
+                        samples: 1,
+                        swizzle,
+                    });
+                }
+            }
+        }
+        // Dedicated non-multiple-of-4 BC1/BC7 & RGBA8/R8/R16/RGBA16F cases on the hot modes.
+        for &swizzle in &[Swizzle::LINEAR, Swizzle::SW_256B_S, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
+            for &(w, h) in &[(13u32, 17u32), (33, 19), (77, 100), (131, 67)] {
+                for &(elem, block) in &[(1u32, 1u32), (2, 1), (4, 1), (8, 1), (8, 4), (16, 4)] {
+                    let mips = 32 - w.max(h).leading_zeros();
+                    cases.push(Desc {
+                        dimension: Dimension::Tex2d,
+                        width: w,
+                        height: h,
+                        depth: 1,
+                        mips,
+                        element_bytes: elem,
+                        block,
+                        samples: 1,
+                        swizzle,
+                    });
+                }
+            }
+        }
+        // Thick 3D & Linear 3D cases (GFX10 3D supports LINEAR, 4KB_S, 64KB_S, and XOR modes).
+        for &(w, h, d, elem, swizzle) in &[
+            (33u32, 19u32, 11u32, 4u32, Swizzle::SW_4KB_S),
+            (25, 17, 9, 8, Swizzle::SW_64KB_S),
+            (19, 13, 7, 16, Swizzle::SW_64KB_S),
+            (21, 15, 5, 2, Swizzle::LINEAR),
+            (17, 13, 9, 1, Swizzle::SW_4KB_S),
+        ] {
+            let mips = 32 - w.max(h).max(d).leading_zeros();
+            cases.push(Desc {
+                dimension: Dimension::Tex3d,
+                width: w,
+                height: h,
+                depth: d,
+                mips,
+                element_bytes: elem,
+                block: 1,
+                samples: 1,
+                swizzle,
+            });
+        }
+
+        let make_tiled = |size: usize, seed: usize| -> Vec<u8> {
+            (0..size)
+                .map(|i| {
+                    let x = (i.wrapping_add(seed)).wrapping_mul(0x9e37_79b9);
+                    ((x >> 16) ^ (x >> 8) ^ i) as u8
+                })
+                .collect()
+        };
+
+        for (ci, d) in cases.iter().enumerate() {
+            let layout = Layout::new(d).unwrap();
+            let tiled = make_tiled(layout.size as usize, ci * 131 + 7);
+            let slices = if d.dimension == Dimension::Tex3d { 1 } else { d.depth };
+            let n = d.element_bytes as usize;
+            for slice in 0..slices {
+                for mip in 0..layout.mips.len() as u32 {
+                    let m = layout.mips[mip as usize];
+                    let row_bytes = m.width as usize * n;
+                    let padded_pitch = row_bytes.next_multiple_of(256);
+                    let depth_pitch = padded_pitch * m.height as usize;
+                    // Test BOTH D3D12 tight unpadded last row AND full padded buffer.
+                    let tight_len = (m.depth as usize - 1) * depth_pitch
+                        + (m.height as usize - 1) * padded_pitch
+                        + row_bytes;
+                    let tiled_slice = &tiled[..layout.bytes_from(mip) as usize];
+
+                    let mut ref_out = vec![0xEEu8; tight_len];
+                    let mut avx_out = vec![0xEEu8; tight_len];
+                    let mut sca_out = vec![0xEEu8; tight_len];
+
+                    layout.detile(tiled_slice, mip, slice, &mut ref_out, padded_pitch, depth_pitch).unwrap();
+                    layout.detile_simd_with(tiled_slice, mip, slice, &mut avx_out, padded_pitch, depth_pitch, has_avx2()).unwrap();
+                    layout.detile_simd_with(tiled_slice, mip, slice, &mut sca_out, padded_pitch, depth_pitch, false).unwrap();
+
+                    assert_eq!(avx_out, ref_out, "AVX2 mismatch on {d:?} slice={slice} mip={mip}");
+                    assert_eq!(sca_out, ref_out, "scalar fallback mismatch on {d:?} slice={slice} mip={mip}");
+                }
+            }
+        }
+
+        // XOR modes across both Series S and Series X pipe configs, 2D + 3D + BCn + odd dims.
+        let xor_cases = [
+            (Dimension::Tex2d, 77u32, 53u32, 2u32, 4u32, 1u32, Swizzle::SW_4KB_S_X),
+            (Dimension::Tex2d, 65, 39, 1, 16, 4, Swizzle::SW_64KB_S_X),
+            (Dimension::Tex2d, 70, 50, 2, 8, 4, Swizzle::SW_4KB_D_X),
+            (Dimension::Tex2d, 100, 77, 1, 16, 4, Swizzle::SW_64KB_D_X),
+            (Dimension::Tex2d, 96, 65, 1, 1, 1, Swizzle::SW_64KB_S_X),
+            (Dimension::Tex2d, 64, 64, 2, 4, 1, Swizzle::SW_64KB_S_T),
+            (Dimension::Tex2d, 64, 64, 1, 4, 1, Swizzle::SW_64KB_D_T),
+            (Dimension::Tex2d, 65, 33, 1, 2, 1, Swizzle::SW_64KB_Z_X),
+            (Dimension::Tex2d, 50, 30, 1, 4, 1, Swizzle::SW_64KB_R_X),
+            (Dimension::Tex3d, 32, 24, 8, 4, 1, Swizzle::SW_64KB_S_X),
+        ];
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            for (ci, &(dimension, width, height, depth, elem, block, swizzle)) in xor_cases.iter().enumerate() {
+                let deep = if dimension == Dimension::Tex3d { depth } else { 1 };
+                let mips = 32 - width.max(height).max(deep).leading_zeros();
+                let d = Desc {
+                    dimension,
+                    width,
+                    height,
+                    depth,
+                    mips,
+                    element_bytes: elem,
+                    block,
+                    samples: 1,
+                    swizzle,
+                };
+                let mut layout = Layout::new(&d).unwrap();
+                layout.configure_xor(config);
+                let tiled = make_tiled(layout.size as usize, ci * 97 + 19);
+                let slices = if dimension == Dimension::Tex3d { 1 } else { depth };
+                for slice in 0..slices {
+                    for mip in 0..layout.mips.len() as u32 {
+                        let m = layout.mips[mip as usize];
+                        let row_bytes = m.width as usize * elem as usize;
+                        let pitch = row_bytes.next_multiple_of(256);
+                        let dpitch = pitch * m.height as usize;
+                        let tight_len = (m.depth as usize - 1) * dpitch
+                            + (m.height as usize - 1) * pitch
+                            + row_bytes;
+                        let mut ref_out = vec![0xEEu8; tight_len];
+                        let mut avx_out = vec![0xEEu8; tight_len];
+                        let mut sca_out = vec![0xEEu8; tight_len];
+                        layout.detile(&tiled, mip, slice, &mut ref_out, pitch, dpitch).unwrap();
+                        layout.detile_simd_with(&tiled, mip, slice, &mut avx_out, pitch, dpitch, has_avx2()).unwrap();
+                        layout.detile_simd_with(&tiled, mip, slice, &mut sca_out, pitch, dpitch, false).unwrap();
+                        assert_eq!(avx_out, ref_out, "XOR AVX2 mismatch {config:?} {d:?} s={slice} m={mip}");
+                        assert_eq!(sca_out, ref_out, "XOR scalar mismatch {config:?} {d:?} s={slice} m={mip}");
+                    }
+                }
+            }
+        }
+
+        // Error-handling parity.
+        let l = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_4KB_S)).unwrap();
+        let mut out = vec![0u8; 64 * 64 * 4];
+        assert_eq!(l.detile_simd(&[0; 100], 0, 0, &mut out, 256, 0), Err(Error::TooSmall));
+        assert_eq!(l.detile_simd(&vec![0; l.size as usize], 9, 0, &mut out, 256, 0), Err(Error::Invalid));
+        let uncfg = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
+        assert_eq!(uncfg.detile_simd(&vec![0; uncfg.size as usize], 0, 0, &mut out, 256, 0), Err(Error::Unsupported));
+    }
+
+    /// Release microbenchmark measuring `Layout::detile` vs `Layout::detile_simd` (AVX2)
+    /// across hot console swizzles & formats (`4KB_S`, `64KB_S`, `64KB_D`, `LINEAR`, `64KB_S_X`).
+    #[test]
+    fn tex_simd_detile_microbench() {
+        let bench_cases: &[(&str, Desc, bool)] = &[
+            ("BC7 1024x1024 4KB_S", Desc { dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1, mips: 11, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_4KB_S }, false),
+            ("BC1 1024x1024 4KB_S", Desc { dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1, mips: 11, element_bytes: 8, block: 4, samples: 1, swizzle: Swizzle::SW_4KB_S }, false),
+            ("BC7 1024x1024 64KB_S", Desc { dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1, mips: 11, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }, false),
+            ("BC7 1024x1024 64KB_D", Desc { dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1, mips: 11, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_D }, false),
+            ("BC1 1024x1024 64KB_D", Desc { dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1, mips: 11, element_bytes: 8, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_D }, false),
+            ("RGBA8 512x512 64KB_D", Desc { dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1, mips: 10, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D }, false),
+            ("R8 1024x1024 64KB_D", Desc { dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1, mips: 11, element_bytes: 1, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D }, false),
+            ("RGBA8 512x512 LINEAR", Desc { dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR }, false),
+            ("BC7 1024x1024 64KB_S_X", Desc { dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1, mips: 11, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S_X }, true),
+        ];
+        println!("=== DETILE BENCH (avx2={}) ===", has_avx2());
+        for &(name, d, is_xor) in bench_cases {
+            let mut layout = Layout::new(&d).unwrap();
+            if is_xor {
+                layout.configure_xor(PipeConfig::Pipes32Packers8);
+            }
+            let tiled: Vec<u8> = (0..layout.size as usize)
+                .map(|i| (i.wrapping_mul(2654435761) >> 17) as u8)
+                .collect();
+            let m0 = layout.mips[0];
+            let pitch = (m0.width as usize * d.element_bytes as usize).next_multiple_of(256);
+            let out_len = pitch * m0.height as usize;
+            let mut out_ref = vec![0u8; out_len];
+            let mut out_simd = vec![0u8; out_len];
+            let bytes = m0.width as usize * m0.height as usize * d.element_bytes as usize;
+            let iters: u32 = ((48 << 20) / bytes.max(1)).clamp(16, 128) as u32;
+
+            layout.detile(&tiled, 0, 0, &mut out_ref, pitch, out_len).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                layout.detile(&tiled, 0, 0, &mut out_ref, pitch, out_len).unwrap();
+                std::hint::black_box(out_ref.as_ptr());
+            }
+            let s_ref = t0.elapsed().as_secs_f64();
+
+            layout.detile_simd(&tiled, 0, 0, &mut out_simd, pitch, out_len).unwrap();
+            assert_eq!(out_simd, out_ref, "bench parity mismatch on {name}");
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                layout.detile_simd(&tiled, 0, 0, &mut out_simd, pitch, out_len).unwrap();
+                std::hint::black_box(out_simd.as_ptr());
+            }
+            let s_simd = t1.elapsed().as_secs_f64();
+            let total_gb = (bytes as f64 * f64::from(iters)) / 1e9;
+            println!(
+                "  {name:<23}: base {:6.1}us ({:5.1} GB/s) | avx2 {:6.1}us ({:5.1} GB/s) | {:.2}x",
+                s_ref * 1e6 / f64::from(iters),
+                total_gb / s_ref,
+                s_simd * 1e6 / f64::from(iters),
+                total_gb / s_simd,
+                s_ref / s_simd
+            );
+        }
     }
 }

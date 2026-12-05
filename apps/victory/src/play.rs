@@ -59,12 +59,20 @@ const FETCH_FSR: &str = include_str!("../../../scripts/get-amd-fsr.ps1");
 /// `scripts\get-d3d12.ps1`, run by Windows PowerShell.
 const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 
-/// The two AMD files FSR 3 frame generation loads.
+/// The two AMD files FSR 3 / FSR 4 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
+
+/// The AMD PC upscaler DLL (FidelityFX SDK 2.x, used for FSR 4 / FSR 3.1;
+/// Darner PR #53 `5345be7`, GPL-3.0-or-later).
+const FSR_UPSCALER_FILE: &str = "amd_fidelityfx_upscaler_dx12.dll";
+
+/// The breakable glass's alpha prepass pixel shader, left out on AMD cards
+/// (Darner `8796899`, GPL-3.0-or-later; `VICTORY_AMD_GLASS_PREPASS=1` keeps it).
+const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
-const SETTINGS: &[(&str, &str)] = &[
+pub(crate) const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
     ("VICTORY_JOIN_PARTS", "8"),
@@ -118,10 +126,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // On the recorded walk, 262,144 slots dropped up to 1,900 draws in five seconds.
     // With 393,216 slots every draw fit.
     ("VICTORY_DYNAMIC_SLOTS", "393216"),
-    // Light without the title's ray tracing
+    // Light without the title's ray tracing (specular off, matching rt-tester-6)
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
-    ("VICTORY_AMBIENT_SPECULAR", "1"),
+    ("VICTORY_AMBIENT_SPECULAR", "0"),
     // Rays miss every node while the structure builder is off (no garbage
     // light from unbuilt structures: purple/magenta plants). The three picture
     // fixes (`PICTURE_FIXES`) are keys of the shader cache; since v1.9
@@ -219,7 +227,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_MARKS_HONOUR", "1"),
     // v1.8.3: where the card and the title both wrote the same bytes since the last landing, the title's bytes are
     // kept when the card's copy lands (VICTORY_LAND_TITLE_WINS; '0' or unset: the card's, as before).
-    ("VICTORY_LAND_TITLE_WINS", "1"),
+    // v2.3: OFF. With it on, landing pushed the title's bytes back over the card's (GPU skinning output) while
+    // later frames were in flight: black / torn skinned meshes (owner's PC, 5 Dec; tester 7B/4B bisect).
+    ("VICTORY_LAND_TITLE_WINS", "0"),
+    // v2.3: GPU-written card buffers (skinned vertices) take exact dword-diff uploads, never blind copies or
+    // whole pages over the GPU's output, plus the HW RT refit/TLAS ordering fixes: the black / torn character
+    // flicker, RT on and off (owner's PC, 5 Dec).
+    ("VICTORY_SKIN_ORDER", "1"),
+    // v2.3: card buffers by owner (Larp-style): GPU-only buffers skip write-back, refresh and watch; CPU-only
+    // buffers go up one way; only shared ones merge (owner's PC, 5 Dec: 82% of card copy traffic skipped).
+    ("VICTORY_CARD_OWNER", "1"),
     // v1.8.3: title memory read-only for the card left out of the planner's read test for fills only, still compared
     // and merged; the first difference found there turns it off for the run ('0': off). In-run A/B: planning -36 %,
     // 0 differences in 3 runs, pictures the same.
@@ -311,6 +328,75 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXPAR", "1"),
     ("VICTORY_KEEP_REF_LOCAL", "1"),
     ("VICTORY_FLIGHT_PACE", "1"),
+    // v2.3: verified RT-OFF/shared picture, flicker, ambient, RAM, streaming, CPU, and latency fixes.
+    // (VICTORY_SEND_MOST_MB=128 stays restricted to RAM16_AUTO / RAM16_PROFILE to prevent 16-29 ms
+    // relay landing stutters on >=24 GB PCs; VICTORY_UPLOAD_GUARD / VICTORY_PLACED_COPIED /
+    // VICTORY_THIN_UPLOAD_ORDER stay opt-in via victory-settings.txt / --set so RT-ON avoids
+    // SetPredication / batch-stall / twin-copy overhead; VICTORY_RAYMISS_KEEP=0 restores the
+    // verified v2.2-rt-tester base FPS (-21% FPS when enabled); VICTORY_INDIRECT_POOL=1 cuts
+    // indirect batch buffer allocs across Mode 3 and RT-ON; VICTORY_HW_RT /
+    // VICTORY_PLACED_WAIT / VICTORY_PRESENT_OVERLAP stay unset.)
+    ("VICTORY_DLSSG_FIX_CONSTANTS", "1"),
+    ("VICTORY_PARTLY_CLAMP", "1"),
+    ("VICTORY_NEUTRAL_ALL_KINDS", "1"),
+    ("VICTORY_AMBIENT_FILTER", "2"),
+    ("VICTORY_STATE_SYNC_FIX", "1"),
+    ("VICTORY_SPLIT_HEAP_SYNC", "1"),
+    ("VICTORY_DESC_DEFER_CLEAR", "1"),
+    ("VICTORY_KEEP_SHOWN_SAFE", "1"),
+    ("VICTORY_DESC_PAGE_BOUNDARY", "1"),
+    ("VICTORY_TEX_SLOT_SAFE", "1"),
+    ("VICTORY_AHEAD_FINISH_SAFE", "1"),
+    ("VICTORY_TEXPAR_BATCH_SAFE", "1"),
+    ("VICTORY_ALIAS_CACHE_SAFE", "1"),
+    ("VICTORY_RES_RETRY_TRANSIENT", "1"),
+    ("VICTORY_AMBIENT_FAST", "1"),
+    ("VICTORY_AMBIENT_HOLD", "0.6"),
+    ("VICTORY_AMBIENT_GUARD", "1"),
+    ("VICTORY_AMBIENT_AIR_ROOM", "1"),
+    ("VICTORY_VEHICLE_STREAM_SAFE", "1"),
+    ("VICTORY_RESIDENT_FAST", "1"),
+    ("VICTORY_CACHE_DIET", "1"),
+    ("VICTORY_NO_MIRROR", "1"),
+    ("VICTORY_TEX_COPIES_RELEASE", "1"),
+    ("VICTORY_TEXTURE_SUPERSEDED", "1"),
+    ("VICTORY_LIST_FAST_V2", "1"),
+    ("VICTORY_REFRESH_FAST", "1"),
+    ("VICTORY_SUBMIT_STEPS_FAST", "1"),
+    ("VICTORY_WIDE_FAST", "1"),
+    ("VICTORY_RELAY_HITCH_FIX", "1"),
+    ("VICTORY_INPUT_FAST", "1"),
+    ("VICTORY_SUBMIT_HOTPATH_V2", "1"),
+    ("VICTORY_LIST_WORKERS_SMART", "1"),
+    ("VICTORY_HLE_FAST", "1"),
+    ("VICTORY_TEX_SIMD_FAST", "1"),
+    ("VICTORY_WC_STREAM_FAST", "1"),
+    ("VICTORY_SENDER_FAST", "1"),
+    ("VICTORY_COMPARE_FETCH_FAST", "1"),
+    ("VICTORY_REMAP_FAST", "1"),
+    ("VICTORY_WATCH_ASK_FAST", "1"),
+    ("VICTORY_PM4_FAST", "1"),
+    ("VICTORY_PSO_LOOKUP_FAST", "1"),
+    ("VICTORY_INDIRECT_HEAP_FAST", "1"),
+    ("VICTORY_DESC_SLOT_FAST", "1"),
+    ("VICTORY_REFLEX_BOOST", "1"),
+    ("VICTORY_ALIAS_CAST", "1"),
+    ("VICTORY_CLAMP_AHEAD", "1"),
+    ("VICTORY_INDOOR_BLOOM_FIX", "1"),
+    ("VICTORY_HYBRID_PCORE", "1"),
+    ("VICTORY_X3D_CCD_PIN", "1"),
+    ("VICTORY_SLOT_EVICT_ON_FULL", "1"),
+    ("VICTORY_INDIRECT_POOL", "1"),
+    ("VICTORY_RAYMISS_KEEP", "0"),
+    // v2.3: verified RT-ON-only switches (zero effect when VICTORY_HW_RT is unset/0).
+    ("VICTORY_RT_SHADOW_FIX", "1"),
+    ("VICTORY_HWRT_MIN_T", "1"),
+    ("VICTORY_HW_RT_FAST_LOAD", "1"),
+    ("VICTORY_HW_RT_SKIN_SYNC", "1"),
+    ("VICTORY_HW_RT_EVICT_SAFE", "1"),
+    ("VICTORY_HW_RT_PERF", "1"),
+    ("VICTORY_REFLECT_SHADERS", "rt"),
+    ("VICTORY_EXACT64", "rt"),
 ];
 
 /// A card with less of its own (dedicated) memory than this, in MB, gets the
@@ -321,12 +407,31 @@ const CARD8_BELOW_MB: u64 = 10_000;
 /// saved and `--set` still go over these. The same table is `$card8` in
 /// scripts\play-foxhound.ps1 (a test below reads it).
 const CARD8: &[(&str, &str)] = &[
-    // v1.9.5, the low spec mode: textures get 80 % of the card's budget (v1.9's value before
-    // 30 Nov: about 1 GB less texture memory, a little softer), and the layer's memory windows
-    // stay in system memory instead of card memory (about 1 GB). Not yet measured on an 8 GB card.
+    // v1.9.5, the low spec mode: textures get at most 80 % of the card's budget (never raised
+    // above a tighter setting such as 4x MFG's 74 %), memory windows stay in system memory,
+    // and v2.3's VRAM-tight suite cuts ~450-750 MiB of non-texture/empty-heap VRAM waste
+    // with zero texture-quality loss.
     ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
     ("VICTORY_WINDOWS_BAR_MB", "0"),
+    ("VICTORY_VRAM_TIGHT", "1"),
 ];
+
+/// Applies `card8` without raising an already-tighter `VICTORY_TEXTURE_ROOM_PERCENT`
+/// upward (e.g., 3x-6x MFG's 74% stays 74%, never overwritten upward to 80%).
+fn apply_card8_settings(s: &mut BTreeMap<String, String>, card8: &[(&str, &str)]) {
+    for &(k, v) in card8 {
+        if k == "VICTORY_TEXTURE_ROOM_PERCENT"
+            && let (Some(cur), Ok(next)) = (
+                s.get(k).and_then(|cur| cur.parse::<u32>().ok()),
+                v.parse::<u32>(),
+            )
+            && cur < next
+        {
+            continue;
+        }
+        s.insert(k.to_owned(), v.to_owned());
+    }
+}
 
 /// Whether this start takes the 8 GB profile: `--no-card-8gb` never (and over
 /// `--card-8gb`), `--card-8gb` always, else on a card with less than
@@ -335,10 +440,11 @@ fn card8_on(o: &Play, card_mb: Option<u64>) -> bool {
     !o.no_card_8gb && (o.card_8gb || card_mb.is_some_and(|mb| mb < CARD8_BELOW_MB))
 }
 
-/// The own memory, in MB, of the card the game takes (`hardware_adapter`, as
-/// the host device does): None with no hardware adapter or none reported.
-fn card_own_mb() -> Option<u64> {
-    victory_shader::emit::host::hardware_adapter().map(|(_, _, own)| own >> 20).filter(|mb| *mb > 0)
+/// Atomically resolves `(name, dedicated_mb)` of the single card the game takes
+/// (`victory_hle::adapter::selected_card`), so name and VRAM never come from
+/// different adapters on hybrid iGPU + dGPU laptops.
+fn selected_card() -> Option<(String, Option<u64>)> {
+    victory_hle::adapter::selected_card().map(|(name, mb)| (name, (mb > 0).then_some(mb)))
 }
 
 /// The window's line about the 8 GB profile, as the PowerShell launcher's
@@ -365,6 +471,181 @@ fn card8_line(o: &Play, card_mb: Option<u64>, empty: bool) -> Option<String> {
             if on { "on" } else { "off" }
         )),
         None if on => Some(format!("The 8 GB profile is on {how}.")),
+        None => None,
+    }
+}
+
+/// A PC with less physical RAM than this, in MB (20 GiB), automatically gets
+/// the 16 GB RAM savings (`RAM16_AUTO`). `$ram16BelowMB` in scripts\launch-checks.ps1.
+const RAM16_BELOW_MB: u64 = 20_480;
+
+/// Extra Private RAM savings layered automatically on top of `SETTINGS` on PCs
+/// with less than `RAM16_BELOW_MB` of physical RAM (16 GB PCs), or with
+/// `--ram-16gb`. Includes `VICTORY_SEND_MOST_MB=128` (128 MiB upload slicing),
+/// kept off on >=20 GiB PCs so BOAT turns stay free of relay landing stutters.
+/// `--no-ram-16gb` turns them off; what the menu saved (`victory-settings.txt`,
+/// including `NAME=0`) and `--set` still win over these. The same table is
+/// `$ram16Auto` in scripts\play-foxhound.ps1 (a test below reads it).
+const RAM16_AUTO: &[(&str, &str)] = &[
+    ("VICTORY_NO_MIRROR", "1"),
+    ("VICTORY_TEX_COPIES_RELEASE", "1"),
+    ("VICTORY_TEXTURE_SUPERSEDED", "1"),
+    ("VICTORY_SEND_MOST_MB", "128"),
+];
+
+/// Whether this start takes the automatic 16 GB RAM savings: `--no-ram-16gb`
+/// never (and over `--ram-16gb`), `--ram-16gb` always, else on a PC with less
+/// than `RAM16_BELOW_MB` (20 GiB) of physical RAM; RAM not read (`None`): not.
+fn ram16_auto_on(o: &Play, ram_mb: Option<u64>) -> bool {
+    !o.no_ram_16gb && (o.ram_16gb || ram_mb.is_some_and(|mb| mb < RAM16_BELOW_MB))
+}
+
+/// Common RAM/VRAM-saving switches of the Mode 16 16 GB RAM profile (`--ram16`
+/// or `VICTORY_RAM16_PROFILE=1` in `victory-settings.txt` / env). GPU-VRAM-aware
+/// and FG-aware texture room / keep-free / BAR window tuning is applied by
+/// [`apply_ram16_settings`]. `VICTORY_DSTORAGE_STAGING_MB` is intentionally
+/// left unset so `VICTORY_DSTORAGE_BUFFERS=1` keeps its 250 ms adaptive
+/// pressure staging (`256 -> 64 -> 32 MiB`). The same base table is
+/// `$ram16Settings` in scripts\play-foxhound.ps1 (a test below reads it).
+const RAM16_PROFILE: &[(&str, &str)] = &[
+    ("VICTORY_PIPELINE_WORKERS", "6"),
+    ("VICTORY_ALLOCATOR_TRIM", "1"),
+    ("VICTORY_ALLOCATOR_TRIM_S", "15"),
+    // 128 MiB upload slicing + idle L0 Shared GPU memory pool caps on 16 GB RAM: send spares
+    // (768 -> 128 MB, matching 4x 32 MB chunks), exact buffer pool (256 -> 64 MB), upload/shared
+    // copy-source spare pool (1024x2 -> 128 MB), and VRAM-tight non-texture cuts.
+    ("VICTORY_SEND_MOST_MB", "128"),
+    ("VICTORY_SEND_SPARE_MB", "128"),
+    ("VICTORY_EXACT_POOL_MB", "64"),
+    ("VICTORY_UPLOAD_POOL_MB", "128"),
+    ("VICTORY_VRAM_TIGHT", "1"),
+];
+
+/// Whether this start takes the Mode 16 16 GB RAM profile: `--ram16`, or
+/// `VICTORY_RAM16_PROFILE=1` in `victory-settings.txt` (winning over the
+/// inherited environment) or the process environment.
+fn ram16_profile_on(o: &Play, menu: &[(String, String)], env_val: Option<&str>) -> bool {
+    let req = menu
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "VICTORY_RAM16_PROFILE")
+        .map(|(_, v)| v.as_str())
+        .or(env_val);
+    o.ram16 || req == Some("1")
+}
+
+/// Applies the Mode 16 16 GB RAM profile with GPU-VRAM-aware and
+/// Frame-Generation-aware VRAM/BAR balance, matching `Set-Ram16Settings` in
+/// `scripts\play-foxhound.ps1`.
+fn apply_ram16_settings(
+    s: &mut BTreeMap<String, String>,
+    card_mb: Option<u64>,
+    card8_on: bool,
+    fg_on: bool,
+) {
+    for &(k, v) in RAM16_PROFILE {
+        s.insert(k.to_owned(), v.to_owned());
+    }
+    let mb = card_mb.unwrap_or(0);
+    if fg_on {
+        s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "0".to_owned());
+        s.remove("VICTORY_WINDOWS_BAR_CEIL_PERCENT");
+        if card8_on {
+            s.insert("VICTORY_TEXTURE_KEEP_FREE_MB".to_owned(), "512".to_owned());
+        } else if mb >= CARD8_BELOW_MB {
+            s.remove("VICTORY_TEXTURE_KEEP_FREE_MB");
+        } else {
+            s.insert("VICTORY_TEXTURE_KEEP_FREE_MB".to_owned(), "256".to_owned());
+        }
+        return;
+    }
+    if card8_on {
+        if mb > 0 && mb < 7_000 {
+            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), "90".to_owned());
+            s.insert("VICTORY_TEXTURE_KEEP_FREE_MB".to_owned(), "256".to_owned());
+            s.insert("VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB".to_owned(), "256".to_owned());
+            s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "512".to_owned());
+            s.insert("VICTORY_WINDOWS_BAR_CEIL_PERCENT".to_owned(), "85".to_owned());
+        } else {
+            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), "92".to_owned());
+            s.insert("VICTORY_TEXTURE_KEEP_FREE_MB".to_owned(), "256".to_owned());
+            s.insert("VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB".to_owned(), "256".to_owned());
+            s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "1280".to_owned());
+            s.insert("VICTORY_WINDOWS_BAR_CEIL_PERCENT".to_owned(), "88".to_owned());
+        }
+    } else if mb >= 14_000 {
+        s.remove("VICTORY_TEXTURE_ROOM_PERCENT");
+        s.remove("VICTORY_TEXTURE_KEEP_FREE_MB");
+        s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "2048".to_owned());
+        s.insert("VICTORY_WINDOWS_BAR_CEIL_PERCENT".to_owned(), "88".to_owned());
+    } else if mb >= CARD8_BELOW_MB {
+        s.remove("VICTORY_TEXTURE_ROOM_PERCENT");
+        s.remove("VICTORY_TEXTURE_KEEP_FREE_MB");
+        s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "1536".to_owned());
+        s.insert("VICTORY_WINDOWS_BAR_CEIL_PERCENT".to_owned(), "88".to_owned());
+    } else {
+        s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), "90".to_owned());
+        s.insert("VICTORY_TEXTURE_KEEP_FREE_MB".to_owned(), "256".to_owned());
+        s.insert("VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB".to_owned(), "256".to_owned());
+        s.insert("VICTORY_WINDOWS_BAR_MB".to_owned(), "512".to_owned());
+        s.insert("VICTORY_WINDOWS_BAR_CEIL_PERCENT".to_owned(), "85".to_owned());
+    }
+}
+
+/// Total physical RAM on this PC, in MiB (`GlobalMemoryStatusEx`), or `None` if unavailable.
+fn total_ram_mb() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    const _: () = assert!(size_of::<MemoryStatusEx>() == 64);
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is a valid `MEMORYSTATUSEX` with `dwLength` initialized.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.total_phys > 0 {
+        Some(status.total_phys >> 20)
+    } else {
+        None
+    }
+}
+
+/// Console notice for the automatic 16 GB RAM savings when on or on a <20 GiB PC.
+fn ram16_auto_line(o: &Play, ram_mb: Option<u64>) -> Option<String> {
+    let on = ram16_auto_on(o, ram_mb);
+    let how = if o.no_ram_16gb {
+        "(--no-ram-16gb)"
+    } else if o.ram_16gb {
+        "(asked with --ram-16gb)"
+    } else {
+        "(--no-ram-16gb turns it off)"
+    };
+    match ram_mb.filter(|mb| *mb < RAM16_BELOW_MB) {
+        Some(mb) => Some(format!(
+            "This PC has {mb} MB of physical RAM (under 20 GB): automatic 16 GB RAM savings are {} {how}.",
+            if on { "on" } else { "off" }
+        )),
+        None if on => Some(format!("Automatic 16 GB RAM savings are on {how}.")),
         None => None,
     }
 }
@@ -396,7 +677,7 @@ fn named_adapter(o: &Play, menu: &[(String, String)]) -> Option<String> {
 /// card the host device is made on. Cleared, the caches and saves went to
 /// `%LOCALAPPDATA%` with `VICTORY_HOME` set (#472), and a named card was
 /// passed over for the one with the most memory.
-const KEPT: &[&str] = &[
+pub(crate) const KEPT: &[&str] = &[
     "VICTORY_HOME",
     "VICTORY_ADAPTER",
     "VICTORY_CONFIG",
@@ -407,12 +688,13 @@ const KEPT: &[&str] = &[
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_VFG_RUNTIME",
     "VICTORY_LOG",
+    "VICTORY_RAM16_PROFILE",
     // Set (to the old process's GetTickCount) only by the F1 menu's restart (crates\victory-gpu\src\host\menu.rs), carried to
     // the game; PLAY_FRAMEGEN.cmd clears it for an ordinary start.
     "VICTORY_MENU_RESTART",
 ];
 
-const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "vfg"];
+const FG_TYPES: [&str; 5] = ["auto", "dlss", "fsr", "fsr4", "vfg"];
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
@@ -458,11 +740,11 @@ pub(crate) struct Play {
     /// (The default now; still taken.)
     #[arg(long)]
     no_framegen_ready: bool,
-    /// Which frame generation: auto (DLSS frame generation where the card has
-    /// it, RTX 40 and later, else AMD FSR 3), dlss, fsr (2X at most), or vfg
-    /// (optional NVIDIA Video Effects, 2X-6X on RTX + CUDA 12). FSR 3 needs
-    /// AMD's FidelityFX DLLs (`VICTORY_FIDELITYFX_DIR`, else a `fidelityfx`
-    /// folder beside this program) and, on Series X, DLSS.
+    /// Which frame generation: auto (DLSS frame generation on RTX 40+, FSR 4 /
+    /// FSR 3 with PC FidelityFX upscaler on AMD RDNA 2/3/3.5/4, else AMD FSR 3),
+    /// dlss, fsr (2X at most), fsr4 (AMD PC FidelityFX FSR 3.1/4 upscaler +
+    /// FSR 4 / FSR 3 FG, 2X at most), or vfg (optional NVIDIA Video Effects,
+    /// 2X-6X on RTX + CUDA 12).
     #[arg(long, default_value = "auto", value_parser = FG_TYPES)]
     fg_type: String,
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
@@ -482,6 +764,17 @@ pub(crate) struct Play {
     /// The 8 GB profile off whatever the card's memory (over `--card-8gb`).
     #[arg(long = "no-card-8gb")]
     no_card_8gb: bool,
+    /// Extra 16 GB RAM savings on whatever the PC's physical RAM (on by
+    /// themselves on PCs with less than 20,480 MB of physical RAM).
+    #[arg(long = "ram-16gb")]
+    ram_16gb: bool,
+    /// Extra 16 GB RAM savings off whatever the PC's physical RAM (over `--ram-16gb`).
+    #[arg(long = "no-ram-16gb")]
+    no_ram_16gb: bool,
+    /// The Mode 16 16 GB RAM profile (Series S, frame generation off, adaptive VRAM/BAR
+    /// balance and lower RAM caps; also enabled by `VICTORY_RAM16_PROFILE=1`).
+    #[arg(long)]
+    ram16: bool,
     /// The picture fixes (VICTORY_BVH_MISS, VICTORY_NAN_SCRUB,
     /// VICTORY_BVH_MISS_SHADE) left unset, as before v1.9; the menu and
     /// `--set` still go over this.
@@ -494,7 +787,7 @@ pub(crate) struct Play {
 }
 
 /// The picture fixes in `SETTINGS`, left out with `--no-picture-fixes`.
-const PICTURE_FIXES: [&str; 5] = [
+pub(crate) const PICTURE_FIXES: [&str; 5] = [
     "VICTORY_BVH_MISS",
     "VICTORY_NAN_SCRUB",
     "VICTORY_NAN_SCRUB_ONE",
@@ -582,7 +875,7 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 /// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     if let Some(home) = victory_core::config::home_override() {
         return Ok(home);
     }
@@ -619,14 +912,49 @@ fn vfg_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).chain(repo_vfg).find(|d| has_vfg(d))
 }
 
-/// The folder with NVIDIA's files: the one `VICTORY_STREAMLINE_DIR` names,
-/// where `get-dlss` puts them, or beside this program (a repository's
-/// `nvidia-sdk`, or the files themselves).
-fn streamline_dir(here: &Path) -> Option<PathBuf> {
-    let named = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let ours = nvidia_home().ok().map(|d| d.join("Streamline").join("bin").join("x64"));
-    let beside = [here.join("nvidia-sdk").join("Streamline").join("bin").join("x64"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_streamline(d))
+/// Explicit `VICTORY_STREAMLINE_DIR` from `--set`, `victory-settings.txt`, or
+/// the process environment.
+fn named_streamline_dir(o: &Play, menu: &[(String, String)]) -> Option<PathBuf> {
+    o.more
+        .iter()
+        .rev()
+        .filter_map(|m| m.split_once('='))
+        .find(|(k, _)| k.trim() == "VICTORY_STREAMLINE_DIR")
+        .map(|(_, v)| v.trim().to_owned())
+        .or_else(|| {
+            menu.iter()
+                .rev()
+                .find(|(k, _)| k == "VICTORY_STREAMLINE_DIR")
+                .map(|(_, v)| v.trim().to_owned())
+        })
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
+}
+
+/// The folder with NVIDIA's files: explicit `named` (`--set` / `victory-settings.txt` /
+/// `VICTORY_STREAMLINE_DIR`), then local beside this program (`here\nvidia-sdk\...`,
+/// `<repo>\nvidia-sdk\...`, or `here`), then where `get-dlss` puts them under
+/// `%LOCALAPPDATA%\victory` (so user-placed or modified local SDK DLLs win over older
+/// global copies).
+fn streamline_dir_from(named: Option<PathBuf>, here: &Path, nvidia_home_dir: Option<PathBuf>) -> Option<PathBuf> {
+    let repo_sl = here
+        .parent()
+        .and_then(Path::parent)
+        .map(|r| r.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+    let local_sl = here.join("nvidia-sdk").join("Streamline").join("bin").join("x64");
+    let ours = nvidia_home_dir.map(|d| d.join("Streamline").join("bin").join("x64"));
+    named
+        .into_iter()
+        .chain(std::iter::once(local_sl))
+        .chain(repo_sl)
+        .chain(std::iter::once(here.to_path_buf()))
+        .chain(ours)
+        .find(|d| has_streamline(d))
+}
+
+fn streamline_dir(o: &Play, menu: &[(String, String)], here: &Path) -> Option<PathBuf> {
+    streamline_dir_from(named_streamline_dir(o, menu), here, nvidia_home().ok())
 }
 
 /// Where `victory get-fsr` puts AMD's files.
@@ -638,19 +966,128 @@ fn has_fsr(dir: &Path) -> bool {
     FSR_FILES.iter().all(|f| dir.join(f).is_file())
 }
 
-/// The folder with AMD's FSR 3 files: the one `VICTORY_FIDELITYFX_DIR` names,
+fn has_pc_fsr(dir: &Path) -> bool {
+    dir.join(FSR_UPSCALER_FILE).is_file()
+}
+
+/// The folder with AMD's FidelityFX DLLs: the one `VICTORY_FIDELITYFX_DIR` names,
 /// where `get-fsr` puts them, or beside this program (a `fidelityfx` folder,
 /// a repository's `amd-sdk`, or the files themselves).
-fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
+fn fidelityfx_dir(here: &Path, need_upscaler: bool) -> Option<PathBuf> {
     let named = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = amd_home().ok();
+    let repo_fx = here.parent().and_then(Path::parent).map(|r| r.join("amd-sdk").join("FidelityFX").join("bin"));
     let beside = [here.join("fidelityfx"), here.join("amd-sdk").join("FidelityFX").join("bin"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
+    named.into_iter().chain(ours).chain(beside).chain(repo_fx).find(|d| {
+        if need_upscaler { has_fsr(d) && has_pc_fsr(d) } else { has_fsr(d) }
+    })
+}
+
+/// `list` (a `VICTORY_LEAVE_OUT` value, hashes split by commas) with `hash` added once
+/// (Darner `8796899`, GPL-3.0-or-later).
+fn with_left_out(list: &str, hash: &str) -> String {
+    if list.split(',').any(|h| h.trim().eq_ignore_ascii_case(hash)) {
+        list.to_owned()
+    } else if list.trim().is_empty() {
+        hash.to_owned()
+    } else {
+        format!("{},{hash}", list.trim_end_matches(','))
+    }
+}
+
+/// An AMD Radeon card, by its adapter name ("AMD Radeon RX 9070 XT", "Radeon RX 6600 XT").
+fn amd_card(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("radeon") || n.starts_with("amd ")
+}
+
+/// Whether `name` names a GPU without NVIDIA DLSS (AMD, Intel, GeForce GTX / GT),
+/// matching `Test-CardWithoutDlss` in `scripts\launch-checks.ps1`.
+fn card_without_dlss(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    amd_card(name)
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "amd")
+        || lower.contains("intel")
+        || lower.contains("geforce gtx")
+        || lower.contains("geforce gt ")
+}
+
+/// Whether a frame generation type (F1's, or `--fg-type`) maps to `fsr4` on an AMD
+/// card that supports PC FidelityFX FSR 3.1 / FSR 4: `auto` and `fsr` (which needs
+/// DLSS and so never runs on AMD; Darner `a48bcd4`, GPL-3.0-or-later).
+fn amd_takes_fsr4(fg_type: &str) -> bool {
+    matches!(fg_type, "auto" | "fsr")
+}
+
+/// An AMD RDNA 2 / 3 / 3.5 (e.g. Radeon 8060S, 890M) / 4 card that can use
+/// AMD's PC FidelityFX FSR 4 upscaler (with FSR 3.1 fallback where FSR 4 is absent;
+/// Darner PR #53 `5345be7`/`295621e`, `ggwp`, GPL-3.0-or-later).
+fn amd_fsr4_card(name: &str) -> bool {
+    if !amd_card(name) {
+        return false;
+    }
+    let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { ' ' }).collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if pair[0] == "RX"
+            && pair[1].len() == 4
+            && pair[1].bytes().all(|b| b.is_ascii_digit())
+            && matches!(pair[1].as_bytes()[0], b'6' | b'7' | b'9')
+        {
+            return true;
+        }
+    }
+    words.iter().any(|w| {
+        let b = w.as_bytes();
+        (b.len() == 5 && b[0] == b'8' && b[1] == b'0' && b[2].is_ascii_digit() && b[3].is_ascii_digit() && b[4] == b'S')
+            || (b.len() == 4 && b[0] == b'8' && b[1].is_ascii_digit() && b[2].is_ascii_digit() && b[3] == b'M')
+    })
+}
+
+/// On AMD RDNA 2/3/3.5/4 cards, upgrades `auto` and `fsr` (whether from CLI or
+/// saved in `victory-settings.txt`) to `fsr4` so the PC FidelityFX upscaler and
+/// FSR 4 / FSR 3 frame generation run cleanly without DLSS (Darner `a48bcd4`,
+/// GPL-3.0-or-later). Guaranteed no-op on NVIDIA cards.
+fn apply_amd_fsr4_choice(
+    effective: &mut Play,
+    menu: &mut [(String, String)],
+    adapter_name: Option<&str>,
+) -> Option<&'static str> {
+    let fg_chosen = menu
+        .iter()
+        .rev()
+        .find(|(k, v)| k == "VICTORY_MENU_FG_TYPE" && FG_TYPES.contains(&v.as_str()))
+        .map_or_else(|| effective.fg_type.clone(), |(_, v)| v.clone());
+    if amd_takes_fsr4(&fg_chosen) && adapter_name.is_some_and(amd_fsr4_card) {
+        effective.fg_type = "fsr4".to_owned();
+        for (k, v) in menu.iter_mut() {
+            if k == "VICTORY_MENU_FG_TYPE" {
+                *v = "fsr4".to_owned();
+            }
+        }
+        if fg_chosen == "fsr" {
+            return Some("AMD card: FSR 3 frame generation needs DLSS, which AMD cards do not have; FSR 4 is used.");
+        }
+    }
+    None
+}
+
+/// Adds the breakable glass alpha prepass (`cad3ecfdcdcf2a7d`) to
+/// `VICTORY_LEAVE_OUT` on AMD cards unless `VICTORY_AMD_GLASS_PREPASS=1`
+/// keeps it (Darner `8796899`, GPL-3.0-or-later). Guaranteed no-op on NVIDIA cards.
+fn apply_amd_glass_prepass(s: &mut BTreeMap<String, String>, adapter_name: Option<&str>, keep_env: bool) {
+    if !keep_env
+        && s.get("VICTORY_AMD_GLASS_PREPASS").is_none_or(|v| v != "1")
+        && adapter_name.is_some_and(amd_card)
+    {
+        let list = s.entry("VICTORY_LEAVE_OUT".to_owned()).or_default();
+        *list = with_left_out(list, AMD_GLASS_PREPASS);
+    }
 }
 
 /// The lines `NAME=value` of the menu's file (a leading byte-order mark, from a file saved by
 /// hand, left out: with it the first line's name was refused).
-fn parse_menu(text: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.strip_prefix('\u{FEFF}')
         .unwrap_or(text)
         .lines()
@@ -663,8 +1100,9 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 }
 
 /// Whether an adapter is an NVIDIA RTX 20/30 card (including Turing/Ampere RTX
-/// workstation cards) where DLSS Frame Generation is unavailable and NVIDIA VFG
-/// is the recommended `auto` choice when its official runtime files are present.
+/// workstation cards). Kept for reference; `auto` no longer selects VFG on these
+/// cards because NVIDIA `nvidia-vfx` 0.2.0.0 only ships Ada/Blackwell models.
+#[allow(dead_code)]
 fn vfg_auto_card(name: &str) -> bool {
     if victory_hle::streamline::dlss_framegen_card(name) {
         return false;
@@ -691,6 +1129,7 @@ fn vfg_auto_card(name: &str) -> bool {
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one. `card8`: the
 /// 8 GB profile's switches where it is on (`CARD8` where `card8_on`), else none.
+#[cfg(test)]
 fn settings(
     o: &Play,
     menu: &[(String, String)],
@@ -700,6 +1139,7 @@ fn settings(
     settings_for(o, menu, streamline, card8, None, false)
 }
 
+#[cfg(test)]
 fn settings_for(
     o: &Play,
     menu: &[(String, String)],
@@ -708,8 +1148,37 @@ fn settings_for(
     adapter_name: Option<&str>,
     has_vfg_files: bool,
 ) -> (BTreeMap<String, String>, bool) {
+    settings_with(o, menu, streamline, card8, &[], adapter_name, has_vfg_files)
+}
+
+#[cfg(test)]
+fn settings_with(
+    o: &Play,
+    menu: &[(String, String)],
+    streamline: Option<&Path>,
+    card8: &[(&str, &str)],
+    ram16_auto: &[(&str, &str)],
+    adapter_name: Option<&str>,
+    has_vfg_files: bool,
+) -> (BTreeMap<String, String>, bool) {
+    let ram16_profile = ram16_profile_on(o, menu, None);
+    settings_for_profile(o, menu, streamline, card8, ram16_auto, adapter_name, has_vfg_files, None, ram16_profile)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_for_profile(
+    o: &Play,
+    menu: &[(String, String)],
+    streamline: Option<&Path>,
+    card8: &[(&str, &str)],
+    ram16_auto: &[(&str, &str)],
+    adapter_name: Option<&str>,
+    _has_vfg_files: bool,
+    card_mb: Option<u64>,
+    ram16_profile: bool,
+) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s || ram16_profile, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
@@ -725,7 +1194,12 @@ fn settings_for(
         dlss = *mode;
     }
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
-    let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
+    let (mut framegen, mut times) = if ram16_profile {
+        (false, o.framegen.unwrap_or(2))
+    } else {
+        (o.framegen.is_some(), o.framegen.unwrap_or(2))
+    };
+    let framegen_ready = !ram16_profile && o.framegen_ready && !o.no_framegen_ready;
     if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
         let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
         framegen = n.is_some();
@@ -734,15 +1208,16 @@ fn settings_for(
         }
     }
     let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
-    let fg_asked = framegen || (o.framegen_ready && !o.no_framegen_ready);
-    // On RTX 20/30 cards, `auto` recommends NVIDIA VFG when its official runtime files are present;
-    // otherwise it falls back to FSR 3 exactly as before. RTX 40/50 and non-NVIDIA are unchanged.
-    let auto_vfg =
-        fg_type == "auto" && fg_asked && has_vfg_files && adapter_name.is_some_and(vfg_auto_card);
-    let use_vfg = fg_type == "vfg" || auto_vfg;
-    // AMD FidelityFX FSR 3 frame generation generates at most one frame per rendered frame (2X max).
+    let pc_fsr = fg_type == "fsr4";
+    let fg_asked = framegen || framegen_ready;
+    // `auto` uses DLSS Frame Generation where Streamline reports it supported (RTX 40/50,
+    // or RTX 20/30 with user-modified NVIDIA SDK DLLs / MFG Unlocker) and falls back to
+    // native AMD FSR 3 on stock RTX 20/30. NVIDIA Maxine VFG only ships Ada/Blackwell models,
+    // so `auto` never hijacks RTX 20/30 to VFG; explicit `vfg` in F1 / `--fg-type vfg` remains available.
+    let use_vfg = fg_type == "vfg";
+    // AMD FidelityFX FSR 3 / FSR 4 frame generation generates at most one frame per rendered frame (2X max).
     // Cap before choosing VICTORY_TEXTURE_ROOM_PERCENT so FSR never gets the tighter 3X-6X DLSS budget.
-    if fg_type == "fsr" && framegen && times > 2 {
+    if matches!(fg_type, "fsr" | "fsr4") && framegen && times > 2 {
         times = 2;
     }
     let fps = saved("VICTORY_MENU_FPS")
@@ -760,7 +1235,11 @@ fn settings_for(
         }
     }
     let (mut dlss_on, mut framegen_x) = (false, None);
-    if dlss != "off"
+    if pc_fsr {
+        set("VICTORY_PC_FSR", "1");
+        set("VICTORY_DLSS_MODE", if dlss == "off" { "quality" } else { dlss });
+    }
+    if !pc_fsr && dlss != "off"
         && let Some(dir) = streamline
     {
         dlss_on = true;
@@ -773,7 +1252,7 @@ fn settings_for(
         if !use_vfg {
             if framegen {
                 framegen_x = Some(times);
-            } else if o.framegen_ready && !o.no_framegen_ready {
+            } else if framegen_ready {
                 framegen_x = Some(0); // ready, off
             }
             if let Some(x) = framegen_x {
@@ -792,6 +1271,9 @@ fn settings_for(
                     _ => "74",
                 };
                 set("VICTORY_TEXTURE_ROOM_PERCENT", room);
+                // Mark as launcher-owned FG reserve so 16 GB+ GPUs stop double-subtracting
+                // once Frame Gen is live (Darner `30dd75d`, GPL-3.0-or-later).
+                set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
             }
         }
     }
@@ -802,9 +1284,9 @@ fn settings_for(
     // Only with DLSS on: it never runs without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    if dlss_on && !use_vfg && matches!(fg_type, "auto" | "fsr") && fg_asked {
-        set("VICTORY_FSR_FRAMEGEN", "1");
-        if fg_type == "fsr" {
+    if (pc_fsr || dlss_on && !use_vfg && matches!(fg_type, "auto" | "fsr")) && fg_asked {
+        set("VICTORY_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
+        if matches!(fg_type, "fsr" | "fsr4") {
             s.remove("VICTORY_FRAMEGEN");
         }
         let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -812,6 +1294,7 @@ fn settings_for(
         set("VICTORY_FRAMEGEN_X", &x.to_string());
         if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
             s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
+            s.insert("VICTORY_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
         }
     }
     if use_vfg {
@@ -834,19 +1317,51 @@ fn settings_for(
         set("VICTORY_WATER_LIGHT", "0");
     }
     set("VICTORY_FRAME_INTERVAL_US",&(1_000_000.0 / f64::from(fps)).round().to_string());
-    for &(k, v) in card8 {
-        set(k, v);
+    // Never raise VICTORY_TEXTURE_ROOM_PERCENT upward (e.g., 4x MFG's 74 % -> CARD8's 80 % on RTX 5060 8 GB).
+    apply_card8_settings(&mut s, card8);
+    if ram16_profile {
+        let no_dlss = adapter_name.is_some_and(card_without_dlss);
+        let fg_on = (!no_dlss || pc_fsr)
+            && (s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
+                || s.get("VICTORY_FSR_FRAMEGEN").is_some_and(|v| matches!(v.as_str(), "1" | "4"))
+                || s.get("VICTORY_VFG_X").is_some_and(|v| v != "0"));
+        apply_ram16_settings(&mut s, card_mb, !card8.is_empty(), fg_on);
+    }
+    for &(k, v) in ram16_auto {
+        s.insert(k.to_owned(), v.to_owned());
     }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
+        if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
+            s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
+        }
         if v.is_empty() {
             s.remove(k);
         } else {
             s.insert(k.clone(), v.clone());
         }
     }
+    // An explicit DLSS or FSR 3 choice must not be hijacked by a stale VICTORY_VFG_X
+    // left in victory-settings.txt (explicit --set VICTORY_VFG_X=... in o.more still wins below).
+    if matches!(fg_type, "dlss" | "fsr") {
+        s.remove("VICTORY_VFG_X");
+    }
+    // When PC FidelityFX (`fsr4`) is selected, stale NVIDIA DLSS / DLSS-G / VFG
+    // switches left in victory-settings.txt must not hijack or disable AMD FSR 4
+    // (explicit `--set` overrides in `o.more` below still win).
+    if pc_fsr {
+        s.remove("VICTORY_DLSS");
+        s.remove("VICTORY_FRAMEGEN");
+        s.remove("VICTORY_VFG_X");
+    }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
+        if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
+            s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
+        }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    // Keep VICTORY_UPLOAD_GUARD / VICTORY_PLACED_COPIED / VICTORY_THIN_UPLOAD_ORDER
+    // strictly opt-in via victory-settings.txt or --set (do not auto-force on VICTORY_HW_RT=1,
+    // avoiding SetPredication GPU bubbles, submit-thread batch stalls, and extra twin copies).
     // The title's shipping upscaler cannot produce the patched 1440p target.
     // VFG consumes finished frames and cannot provide that missing upscale.
     let native_vfg = use_vfg && !s.get("VICTORY_DLSS").is_some_and(|v| v == "1");
@@ -859,9 +1374,10 @@ fn settings_for(
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
-    set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
-    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
-    set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
+    set("VICTORY_MENU_S_RES", if dlss_on || pc_fsr { s_res } else { "720" });
+    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else if pc_fsr { if dlss == "off" { "quality" } else { dlss } } else { "off" });
+    let menu_framegen = if pc_fsr && framegen { times } else { framegen_x.unwrap_or(0) };
+    set("VICTORY_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
     (s, series_s)
@@ -1009,7 +1525,9 @@ fn offer_dlss(picked: bool) {
     }
 }
 
-/// Runs the AMD fetcher: AMD's FSR 3 files from AMD's GitHub into `to`.
+/// Runs the AMD fetcher: AMD's FidelityFX FSR 3.1 / FSR 4 upscaler and FSR 3 /
+/// FSR 4 frame generation files from AMD's GitHub into `to` (Darner `847e6e2`,
+/// GPL-3.0-or-later).
 fn fetch_fsr(to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     let script = to.join("get-amd-fsr.ps1");
@@ -1023,8 +1541,8 @@ fn fetch_fsr(to: &Path) -> Result<()> {
         .context("starting Windows PowerShell")?;
     let _ = std::fs::remove_file(&script);
     anyhow::ensure!(
-        status.success() && has_fsr(to),
-        "AMD's files did not arrive (see above); the title runs without FSR 3 frame generation"
+        status.success() && has_fsr(to) && has_pc_fsr(to),
+        "AMD's files did not arrive (see above); the title runs without PC FSR upscaling and frame generation"
     );
     Ok(())
 }
@@ -1036,22 +1554,30 @@ pub(crate) fn get_fsr() -> Result<()> {
     fetch_fsr(&to)
 }
 
-/// Asks once, at a start that would use FSR 3 without AMD's files, whether to fetch them.
-fn offer_fsr(card: &str) {
+/// Asks once, at a start that would use AMD PC FSR upscaling or FSR 3 / FSR 4
+/// frame generation without AMD's files, whether to fetch them (Darner `847e6e2`
+/// / `88ce642`, GPL-3.0-or-later).
+fn offer_fsr(card: &str, uses_pc_fsr: bool) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
-        println!("No AMD FSR 3 files: frame generation stays off on this card (`victory get-fsr` fetches them).");
+        if uses_pc_fsr {
+            println!("No AMD FidelityFX FSR files: PC FSR upscaling and frame generation stay off (`victory get-fsr` fetches them).");
+        } else {
+            println!("No AMD FSR 3 files: frame generation stays off on this card (`victory get-fsr` fetches them).");
+        }
         return;
     }
-    if card.is_empty() {
+    if uses_pc_fsr {
+        println!("AMD FidelityFX PC FSR 3.1 / FSR 4 upscaling and frame generation files are not on this PC yet.");
+    } else if card.is_empty() {
         println!("FSR 3 frame generation is chosen, and AMD's files for it are not on this PC yet.");
     } else {
         println!("This card ({card}) has no DLSS frame generation (it needs an RTX 40 or later), but AMD's");
         println!("FSR 3 frame generation runs on it (2x). AMD's files for it are not on this PC yet.");
     }
     println!("They are AMD's own, under AMD's licence, and come from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK");
-    println!("(about 30 MB, once).");
+    println!("(about 85 MB, once, with both the FSR 3.1 / FSR 4 upscaler and FSR 3 / FSR 4 frame generation).");
     print!("Download them now? [Y/n] ");
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
@@ -1059,7 +1585,7 @@ fn offer_fsr(card: &str) {
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `victory get-fsr` fetches them\r\n");
-        println!("Not downloaded. `victory get-fsr` does it later; the title runs without frame generation.");
+        println!("Not downloaded. `victory get-fsr` does it later; the title runs without AMD FSR upscaling/frame generation.");
     } else if let Err(e) = fetch_fsr(&to) {
         println!("{e:#}");
     }
@@ -1165,12 +1691,36 @@ fn mfg_dll() -> Option<PathBuf> {
     Some(dll)
 }
 
-/// Loads MFG Unlocker (`VICTORY_MFG_UNLOCKER_DLL`, set by [`prepare`] with the option on) into
-/// this process, before the layer makes its device or loads Streamline: it wraps NVIDIA's frame
-/// generation from there, as it would loaded by Windows in place of `winmm.dll`. It writes its
-/// own logs and settings (`RTXMFG-...`) beside the program; Backspace opens its menu.
+/// Resolves `MFGUnlocker.dll` when explicitly enabled (`VICTORY_MFG_UNLOCKER_DLL`,
+/// or `VICTORY_MFG_UNLOCKER=1` with the already-downloaded DLL in `%LOCALAPPDATA%\victory\mfg-unlocker`).
+fn resolve_mfg_dll_for_load(
+    env_dll: Option<PathBuf>,
+    env_enabled: Option<&str>,
+    home_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dll) = env_dll.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dll);
+    }
+    if env_enabled.is_some_and(|v| v.trim() == "1") {
+        let candidate = home_dir?.join("mfg-unlocker").join(MFG_DLL);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Loads MFG Unlocker (`VICTORY_MFG_UNLOCKER_DLL`, set by [`prepare`] or `play-foxhound.ps1`
+/// with the option on, or `VICTORY_MFG_UNLOCKER=1` if already downloaded) into this process,
+/// before the layer makes its device or loads Streamline: it wraps NVIDIA's frame generation
+/// from there, as it would loaded by Windows in place of `winmm.dll`. It writes its own logs
+/// and settings (`RTXMFG-...`) beside the program; Backspace opens its menu.
 pub(crate) fn load_mfg() {
-    let Some(dll) = std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").filter(|v| !v.is_empty()).map(PathBuf::from) else {
+    let Some(dll) = resolve_mfg_dll_for_load(
+        std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").map(PathBuf::from),
+        std::env::var("VICTORY_MFG_UNLOCKER").ok().as_deref(),
+        home().ok(),
+    ) else {
         return;
     };
     match victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", &dll) {
@@ -1394,36 +1944,66 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 
     let home = home()?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     check_shader_model(named_adapter(o, &menu).as_deref())?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-    let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
-    if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
-        offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
-    }
-    let streamline = streamline_dir(&here);
-    // The 8 GB profile, from the own memory of the card the game will take: a card named
-    // by --set or the menu is put in this process's environment first (the game gets the
-    // same value from the settings below).
-    if !o.no_card_8gb
-        && let Some(name) = named_adapter(o, &menu)
-    {
+    // Resolve the card the game will take atomically (name + own memory from the SAME adapter):
+    // apply any VICTORY_ADAPTER named by --set or the menu first, even when --no-card-8gb is set.
+    if let Some(name) = named_adapter(o, &menu) {
         // SAFETY: as below, before any thread of ours is started.
         unsafe { std::env::set_var("VICTORY_ADAPTER", name) };
     }
-    let card_mb = if o.no_card_8gb { None } else { card_own_mb() };
-    let card8 = card8_on(o, card_mb);
-    let card_name = victory_hle::streamline::adapter_name();
+    let selected = selected_card();
+    let card_name = selected.as_ref().map(|(name, _)| name.clone());
+    let card_mb = if o.no_card_8gb { None } else { selected.as_ref().and_then(|(_, mb)| *mb) };
+    let mut effective = o.clone();
+    if let Some(note) = apply_amd_fsr4_choice(&mut effective, &mut menu, card_name.as_deref()) {
+        println!("{note}");
+    }
+    let ram16_env = std::env::var("VICTORY_RAM16_PROFILE").ok();
+    let ram16_profile = ram16_profile_on(&effective, &menu, ram16_env.as_deref());
+    let (planned, _) = settings_for_profile(
+        &effective,
+        &menu,
+        Some(Path::new(".")),
+        &[],
+        &[],
+        card_name.as_deref(),
+        false,
+        card_mb,
+        ram16_profile,
+    );
+    let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
+    let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
+    if !uses_pc_fsr && picked.unwrap_or(effective.dlss.as_str()) != "off" && streamline_dir(&effective, &menu, &here).is_none() {
+        offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
+    }
+    let streamline = streamline_dir(&effective, &menu, &here);
+    let card8 = card8_on(&effective, card_mb);
+    let ram_mb = total_ram_mb();
+    let ram16_auto = ram16_auto_on(&effective, ram_mb);
     let vfg_found = vfg_dir(&here);
-    let (mut s, series_s) = settings_for(
-        o,
+    let (mut s, series_s) = settings_for_profile(
+        &effective,
         &menu,
         streamline.as_deref(),
         if card8 { CARD8 } else { &[] },
+        if ram16_auto { RAM16_AUTO } else { &[] },
         card_name.as_deref(),
         vfg_found.is_some(),
+        card_mb,
+        ram16_profile,
     );
+    if ram16_profile {
+        let room = s.get("VICTORY_TEXTURE_ROOM_PERCENT").map_or("auto".to_owned(), |v| format!("{v}%"));
+        let bar = s.get("VICTORY_WINDOWS_BAR_MB").map_or("0", String::as_str);
+        let workers = s.get("VICTORY_PIPELINE_WORKERS").map_or("6", String::as_str);
+        println!("The 16 GB RAM profile is on (Series S, adaptive VRAM/BAR balance: room={room}, bar={bar} MB, workers={workers}).");
+    }
     if let Some(line) = card8_line(o, card_mb, CARD8.is_empty()) {
+        println!("{line}");
+    }
+    if let Some(line) = ram16_auto_line(o, ram_mb) {
         println!("{line}");
     }
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
@@ -1439,19 +2019,34 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }
     }
-    // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
-    // or a card without DLSS Frame Generation).
-    if s.contains_key("VICTORY_FSR_FRAMEGEN") {
-        if fidelityfx_dir(&here).is_none() {
-            let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| t == "fsr");
-            let card = victory_hle::streamline::adapter_name().unwrap_or_default();
-            if chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
-                offer_fsr(if chosen { "" } else { &card });
+    // FSR 3 / PC FSR 4: AMD's files, asked for only where they would be used.
+    if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
+        if fidelityfx_dir(&here, uses_pc_fsr).is_none() {
+            let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
+            let card = card_name.as_deref().unwrap_or_default();
+            if uses_pc_fsr || chosen || !victory_hle::streamline::dlss_framegen_card(card) {
+                offer_fsr(if chosen || uses_pc_fsr { "" } else { card }, uses_pc_fsr);
             }
         }
-        if let Some(dir) = fidelityfx_dir(&here) {
+        if let Some(dir) = fidelityfx_dir(&here, uses_pc_fsr) {
             s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
         }
+    }
+    // The breakable glass's alpha prepass (pixel cad3ecfdcdcf2a7d, with vertex 4afb138ba2e54313)
+    // is left out on AMD cards: AMD's shader compiler faulted building its pipeline at start
+    // (Darner `8796899`, GPL-3.0-or-later). VICTORY_AMD_GLASS_PREPASS=1 keeps it.
+    apply_amd_glass_prepass(
+        &mut s,
+        card_name.as_deref(),
+        std::env::var_os("VICTORY_AMD_GLASS_PREPASS").is_some_and(|v| v == "1"),
+    );
+    // On AMD cards, enable the existing buffer-size handle workaround unless explicitly set
+    // (matches scripts/play-foxhound.ps1; never set on NVIDIA cards).
+    if card_name.as_deref().is_some_and(amd_card)
+        && !s.contains_key("VICTORY_AMD_SIZE_HANDLE")
+        && std::env::var_os("VICTORY_AMD_SIZE_HANDLE").is_none()
+    {
+        s.insert("VICTORY_AMD_SIZE_HANDLE".to_owned(), "1".to_owned());
     }
     if s.contains_key("VICTORY_VFG_X") {
         if let Some(dir) = vfg_dir(&here) {
@@ -1468,8 +2063,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && !menu.iter().any(|(k, _)| k == "VICTORY_MFG_UNLOCKER")
         && !s.contains_key("VICTORY_MFG_UNLOCKER")
         && mods.is_empty()
-        && let Some(card) = victory_hle::streamline::adapter_name().filter(|c| older_rtx(c))
-        && offer_mfg(&card, &menu_file)
+        && let Some(card) = card_name.as_deref().filter(|c| older_rtx(c))
+        && offer_mfg(card, &menu_file)
     {
         s.insert("VICTORY_MFG_UNLOCKER".to_owned(), "1".to_owned());
     }
@@ -1555,6 +2150,14 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     } else if o.card_8gb {
         args.push("--card-8gb".to_owned());
     }
+    if o.no_ram_16gb {
+        args.push("--no-ram-16gb".to_owned());
+    } else if o.ram_16gb {
+        args.push("--ram-16gb".to_owned());
+    }
+    if o.ram16 {
+        args.push("--ram16".to_owned());
+    }
     if o.no_picture_fixes {
         args.push("--no-picture-fixes".to_owned());
     }
@@ -1585,7 +2188,7 @@ mod tests {
     /// the script sets it (a comment may name it), nor does the table.
     #[test]
     fn the_launchers_leave_the_last_file_off() {
-        assert!(SETTINGS.iter().chain(CARD8).all(|(k, _)| *k != "VICTORY_LAST_FILE"));
+        assert!(SETTINGS.iter().chain(CARD8).chain(RAM16_AUTO).chain(RAM16_PROFILE).all(|(k, _)| *k != "VICTORY_LAST_FILE"));
         let ps = include_str!("../../../scripts/play-foxhound.ps1");
         assert!(!ps.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("VICTORY_LAST_FILE")));
     }
@@ -1630,6 +2233,9 @@ mod tests {
             preload: false,
             card_8gb: false,
             no_card_8gb: false,
+            ram_16gb: false,
+            no_ram_16gb: false,
+            ram16: false,
             no_picture_fixes: false,
             low_water_light: false,
         }
@@ -2013,7 +2619,7 @@ mod tests {
         // v1.8.1: the read-only skip is off (unset), and its check too.
         assert_eq!((get("VICTORY_GPU_RO_SKIP"), get("VICTORY_GPU_RO_CHECK")), (None, None));
         assert_eq!((get("VICTORY_WRITE_MARKS"), get("VICTORY_MARKS_HONOUR")), (Some("1"), Some("1")));
-        assert_eq!((get("VICTORY_LAND_TITLE_WINS"), get("VICTORY_LAND_CLASH")), (Some("1"), None));
+        assert_eq!((get("VICTORY_LAND_TITLE_WINS"), get("VICTORY_LAND_CLASH")), (Some("0"), None));
         // v1.8.3: read-only memory out of the planner's read test for fills.
         assert_eq!(get("VICTORY_GPU_RO_PLAN"), Some("1"));
         // The last-submissions file is the test squad's to turn on, never the launchers'.
@@ -2071,12 +2677,18 @@ mod tests {
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("VICTORY_FRAMEGEN_ROOM_RESERVE"), Some("1"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
         o.framegen = Some(2);
         let (s, _) = settings(&o, &[], Some(dir), &[]);
         assert_eq!(s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("90"));
+        assert_eq!(s.get("VICTORY_FRAMEGEN_ROOM_RESERVE").map(String::as_str), Some("1"));
+        o.more = vec!["VICTORY_TEXTURE_ROOM_PERCENT=92".to_owned()];
+        let (s, _) = settings(&o, &[], Some(dir), &[]);
+        assert_eq!(s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("92"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
     }
 
     #[test]
@@ -2162,11 +2774,13 @@ mod tests {
     }
 
     #[test]
-    fn auto_fg_type_picks_vfg_on_rtx_20_30_only_when_files_present() {
+    fn rtx30_dlssg_auto_fg_type_keeps_dlssg_probe_and_fsr_fallback_even_with_vfg_files() {
         let mut o = options();
         o.framegen = Some(2);
 
-        // RTX 20 / 30 with official VFG files present: auto picks VFG (Medium, 2x), no DLSS-G/FSR.
+        // RTX 20 / 30 (even WITH VFG files present): auto MUST NOT hijack to VFG;
+        // it keeps VICTORY_FRAMEGEN=1 (so modified nvidia-sdk DLLs or MFG Unlocker work)
+        // AND VICTORY_FSR_FRAMEGEN=1 (so stock DLLs fall back to native AMD FSR 3).
         for card in [
             "NVIDIA GeForce RTX 2060",
             "NVIDIA GeForce RTX 2080 Ti",
@@ -2176,21 +2790,16 @@ mod tests {
             "NVIDIA RTX A4000",
             "NVIDIA TITAN RTX",
         ] {
-            let (s, _) = settings_for(&o, &[], Some(Path::new("x")), &[], Some(card), true);
-            let get = |k: &str| s.get(k).map(String::as_str);
-            assert_eq!(get("VICTORY_VFG_X"), Some("2"), "card {card}");
-            assert_eq!(get("VICTORY_VFG_QUALITY"), Some("1"), "card {card}");
-            assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"), "card {card}");
-            assert_eq!(get("VICTORY_DLSS"), Some("1"), "card {card}");
-            assert_eq!(get("VICTORY_FRAMEGEN"), None, "card {card}");
-            assert_eq!(get("VICTORY_FSR_FRAMEGEN"), None, "card {card}");
-
-            // Missing VFG files on RTX 20/30: exact same FSR fallback as today.
-            let (s, _) = settings_for(&o, &[], Some(Path::new("x")), &[], Some(card), false);
-            let get = |k: &str| s.get(k).map(String::as_str);
-            assert_eq!(get("VICTORY_VFG_X"), None, "fallback {card}");
-            assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"), "fallback {card}");
-            assert_eq!(get("VICTORY_FRAMEGEN_X"), Some("2"), "fallback {card}");
+            for has_vfg in [true, false] {
+                let (s, _) = settings_for(&o, &[], Some(Path::new("x")), &[], Some(card), has_vfg);
+                let get = |k: &str| s.get(k).map(String::as_str);
+                assert_eq!(get("VICTORY_VFG_X"), None, "card {card} has_vfg={has_vfg}");
+                assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"), "card {card}");
+                assert_eq!(get("VICTORY_DLSS"), Some("1"), "card {card}");
+                assert_eq!(get("VICTORY_FRAMEGEN"), Some("1"), "card {card} has_vfg={has_vfg}");
+                assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"), "card {card} has_vfg={has_vfg}");
+                assert_eq!(get("VICTORY_FRAMEGEN_X"), Some("2"), "card {card} has_vfg={has_vfg}");
+            }
         }
 
         // RTX 40 / 50 (even WITH VFG files installed): auto stays DLSS Frame Generation.
@@ -2218,6 +2827,68 @@ mod tests {
             assert_eq!(s.get("VICTORY_VFG_X"), None, "non-rtx {card}");
             assert_eq!(s.get("VICTORY_FSR_FRAMEGEN").map(String::as_str), Some("1"), "non-rtx {card}");
         }
+    }
+
+    #[test]
+    fn rtx30_dlssg_explicit_dlss_clears_stale_vfg_and_omits_fsr() {
+        let mut o = options();
+        o.framegen = Some(2);
+        let menu = parse_menu("VICTORY_MENU_FG_TYPE=dlss\r\nVICTORY_VFG_X=2\r\n");
+        let (s, _) = settings_for(&o, &menu, Some(Path::new("x")), &[], Some("NVIDIA GeForce RTX 3080"), true);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_FRAMEGEN"), Some("1"));
+        assert_eq!(get("VICTORY_FRAMEGEN_X"), Some("2"));
+        assert_eq!(get("VICTORY_FSR_FRAMEGEN"), None);
+        assert_eq!(get("VICTORY_VFG_X"), None);
+        assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("dlss"));
+    }
+
+    #[test]
+    fn rtx30_dlssg_streamline_dir_prefers_explicit_and_local_over_appdata() {
+        let base = std::env::temp_dir().join(format!("victory-sl-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_root = base.join("zip");
+        let exe_dir = repo_root.join("target").join("release");
+        let repo_sl = repo_root.join("nvidia-sdk").join("Streamline").join("bin").join("x64");
+        let local_sl = exe_dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64");
+        let appdata_nvidia = base.join("appdata").join("nvidia-sdk");
+        let appdata_sl = appdata_nvidia.join("Streamline").join("bin").join("x64");
+        let custom_sl = base.join("custom-modded-sdk");
+        for d in [&exe_dir, &repo_sl, &local_sl, &appdata_sl, &custom_sl] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(appdata_sl.join("sl.interposer.dll"), b"").unwrap();
+        // Only appdata has it -> picks appdata.
+        assert_eq!(streamline_dir_from(None, &exe_dir, Some(appdata_nvidia.clone())), Some(appdata_sl.clone()));
+        // Repo/zip root nvidia-sdk wins over appdata (matching PLAY_FRAMEGEN.cmd).
+        std::fs::write(repo_sl.join("sl.interposer.dll"), b"").unwrap();
+        assert_eq!(streamline_dir_from(None, &exe_dir, Some(appdata_nvidia.clone())), Some(repo_sl.clone()));
+        // Local beside exe wins over repo root and appdata.
+        std::fs::write(local_sl.join("sl.interposer.dll"), b"").unwrap();
+        assert_eq!(streamline_dir_from(None, &exe_dir, Some(appdata_nvidia.clone())), Some(local_sl.clone()));
+        // Explicit named VICTORY_STREAMLINE_DIR wins over everything.
+        std::fs::write(custom_sl.join("sl.interposer.dll"), b"").unwrap();
+        assert_eq!(
+            streamline_dir_from(Some(custom_sl.clone()), &exe_dir, Some(appdata_nvidia.clone())),
+            Some(custom_sl.clone())
+        );
+        // Saved VICTORY_STREAMLINE_DIR in victory-settings.txt is picked up by named_streamline_dir.
+        let menu = parse_menu(&format!("VICTORY_STREAMLINE_DIR={}\r\n", custom_sl.display()));
+        assert_eq!(named_streamline_dir(&options(), &menu), Some(custom_sl.clone()));
+        // MFG Unlocker loader resolves VICTORY_MFG_UNLOCKER=1 fallback from home when already installed.
+        let mfg_home_dir = base.join("home");
+        let mfg_dll = mfg_home_dir.join("mfg-unlocker").join(MFG_DLL);
+        std::fs::create_dir_all(mfg_dll.parent().unwrap()).unwrap();
+        std::fs::write(&mfg_dll, b"").unwrap();
+        assert_eq!(resolve_mfg_dll_for_load(None, None, Some(mfg_home_dir.clone())), None);
+        assert_eq!(resolve_mfg_dll_for_load(None, Some("0"), Some(mfg_home_dir.clone())), None);
+        assert_eq!(resolve_mfg_dll_for_load(None, Some("1"), Some(mfg_home_dir.clone())), Some(mfg_dll.clone()));
+        let explicit_dll = base.join("explicit.dll");
+        assert_eq!(
+            resolve_mfg_dll_for_load(Some(explicit_dll.clone()), None, Some(mfg_home_dir)),
+            Some(explicit_dll)
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2423,11 +3094,836 @@ VICTORY_MENU_S_RES=360
         }
         let launcher = include_str!("../../../PLAY_FRAMEGEN.cmd");
         assert!(launcher.contains("if /i \"%~1\"==\"report\"") && launcher.contains("scripts\\report.ps1"));
-        assert!(launcher.contains("choice /c 1234567RQ ") && launcher.contains("if errorlevel 8 goto :report"));
+        assert!(
+            launcher.contains("if \"%PICK%\"==\"\" set \"PICK=3\"")
+                && launcher.contains("if /i \"%PICK%\"==\"R\" goto :report")
+        );
         let alone = include_str!("../../../REPORT.cmd");
         assert!(alone.contains("scripts\\report.ps1") && alone.contains("extract the WHOLE zip first"));
         assert!(alone.trim_end().ends_with("pause"));
         let ps = include_str!("../../../scripts/play-foxhound.ps1");
         assert!(ps.contains("double-click REPORT.cmd (or PLAY_FRAMEGEN.cmd report)'"));
+    }
+
+    /// RTX 5060 8 GB + 4x MFG sets VICTORY_TEXTURE_ROOM_PERCENT=74; CARD8's 80 must
+    /// never raise 74 -> 80, while still lowering 90/86 -> 80 and setting VICTORY_VRAM_TIGHT=1.
+    #[test]
+    fn card8_never_clobbers_4x_fg_texture_room_upward_and_enables_vram_tight() {
+        let dir = Some(Path::new("x"));
+        assert!(CARD8.contains(&("VICTORY_VRAM_TIGHT", "1")));
+
+        // 4x MFG on 8 GB card: 74 must stay 74 (NOT overwritten upward to 80!), VRAM_TIGHT=1 set.
+        let mut o4 = options();
+        o4.framegen = Some(4);
+        let (s4, _) = settings(&o4, &[], dir, CARD8);
+        assert_eq!(s4.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("74"));
+        assert_eq!(s4.get("VICTORY_VRAM_TIGHT").map(String::as_str), Some("1"));
+
+        // 2x FG on 8 GB card: 90 is lowered to 80, VRAM_TIGHT=1 set.
+        let mut o2 = options();
+        o2.framegen = Some(2);
+        let (s2, _) = settings(&o2, &[], dir, CARD8);
+        assert_eq!(s2.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("80"));
+        assert_eq!(s2.get("VICTORY_VRAM_TIGHT").map(String::as_str), Some("1"));
+
+        // User victory-settings.txt still overrides CARD8.
+        let menu = parse_menu("VICTORY_VRAM_TIGHT=0\r\nVICTORY_TEXTURE_ROOM_PERCENT=85\r\n");
+        let (su, _) = settings(&o4, &menu, dir, CARD8);
+        assert_eq!(su.get("VICTORY_VRAM_TIGHT").map(String::as_str), Some("0"));
+        assert_eq!(su.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("85"));
+
+        // PowerShell Set-Card8Settings parity: 74 stays 74, 90 -> 80, unset -> 80, VRAM_TIGHT=1.
+        let got = powershell(&format!(
+            "{}\r\n\
+             $c8 = [ordered]@{{ VICTORY_TEXTURE_ROOM_PERCENT = '80'; VICTORY_WINDOWS_BAR_MB = '0'; VICTORY_VRAM_TIGHT = '1' }}\r\n\
+             $s74 = @{{ VICTORY_TEXTURE_ROOM_PERCENT = '74' }}; Set-Card8Settings $s74 $c8\r\n\
+             $s90 = @{{ VICTORY_TEXTURE_ROOM_PERCENT = '90' }}; Set-Card8Settings $s90 $c8\r\n\
+             $s0 = @{{}}; Set-Card8Settings $s0 $c8\r\n\
+             \"$($s74.VICTORY_TEXTURE_ROOM_PERCENT)|$($s74.VICTORY_VRAM_TIGHT)|$($s90.VICTORY_TEXTURE_ROOM_PERCENT)|$($s0.VICTORY_TEXTURE_ROOM_PERCENT)\"",
+            foxhound_functions()
+        ));
+        assert_eq!(got, "74|1|80|80");
+    }
+
+    /// Auto-16GB RAM detection (<20,480 MB), CLI flags (--ram-16gb / --no-ram-16gb),
+    /// user victory-settings.txt precedence, PowerShell table/flag parity, and
+    /// launch-checks.ps1 commit-headroom advisory (<36 GB on <=20 GB RAM PCs).
+    #[test]
+    fn ram16_auto_detection_cli_flags_override_and_powershell_parity() {
+        let mut o = options();
+        assert!(ram16_auto_on(&o, Some(16_200)) && ram16_auto_on(&o, Some(20_479)));
+        assert!(!ram16_auto_on(&o, Some(20_480)) && !ram16_auto_on(&o, Some(32_768)) && !ram16_auto_on(&o, None));
+        o.ram_16gb = true;
+        assert!(ram16_auto_on(&o, Some(65_536)) && ram16_auto_on(&o, None));
+        o.no_ram_16gb = true;
+        assert!(!ram16_auto_on(&o, Some(16_200)) && !ram16_auto_on(&o, None));
+        o.ram_16gb = false;
+        assert!(!ram16_auto_on(&o, Some(16_200)));
+
+        // Physical RAM probe works on Windows.
+        assert!(total_ram_mb().is_some_and(|mb| mb >= 1024));
+
+        // Kept over a restart (--no-ram-16gb over --ram-16gb) and parsed by clap.
+        o.ram_16gb = true;
+        assert!(restart_args(&o, Path::new("g.exe")).ends_with(" --no-ram-16gb"));
+        o.no_ram_16gb = false;
+        assert!(restart_args(&o, Path::new("g.exe")).ends_with(" --ram-16gb"));
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+        assert!(Line::try_parse_from(["x", "--ram-16gb"]).unwrap().play.ram_16gb);
+        assert!(Line::try_parse_from(["x", "--no-ram-16gb"]).unwrap().play.no_ram_16gb);
+
+        // Layers the 16 GB RAM savings (including VICTORY_SEND_MOST_MB=128, kept off on >=20 GiB PCs);
+        // victory-settings.txt NAME=0 / empty still wins.
+        let dir = Some(Path::new("x"));
+        let (plain, _) = settings_with(&options(), &[], dir, &[], &[], None, false);
+        assert_eq!(plain.get("VICTORY_SEND_MOST_MB"), None);
+        let (s, _) = settings_with(&options(), &[], dir, &[], RAM16_AUTO, None, false);
+        assert_eq!(s.get("VICTORY_NO_MIRROR").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_TEX_COPIES_RELEASE").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_TEXTURE_SUPERSEDED").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_SEND_MOST_MB").map(String::as_str), Some("128"));
+        let menu = parse_menu("VICTORY_NO_MIRROR=0\r\nVICTORY_TEXTURE_SUPERSEDED=\r\nVICTORY_SEND_MOST_MB=0\r\n");
+        let (su, _) = settings_with(&options(), &menu, dir, &[], RAM16_AUTO, None, false);
+        assert_eq!(su.get("VICTORY_NO_MIRROR").map(String::as_str), Some("0"));
+        assert_eq!(su.get("VICTORY_TEX_COPIES_RELEASE").map(String::as_str), Some("1"));
+        assert_eq!(su.get("VICTORY_TEXTURE_SUPERSEDED"), None);
+        assert_eq!(su.get("VICTORY_SEND_MOST_MB").map(String::as_str), Some("0"));
+
+        // Console line formatting.
+        let mut o = options();
+        assert!(ram16_auto_line(&o, Some(16_384)).unwrap().contains("are on (--no-ram-16gb turns it off)"));
+        assert_eq!(ram16_auto_line(&o, Some(32_768)), None);
+        o.ram_16gb = true;
+        assert_eq!(ram16_auto_line(&o, Some(32_768)).as_deref(), Some("Automatic 16 GB RAM savings are on (asked with --ram-16gb)."));
+        o.no_ram_16gb = true;
+        assert!(ram16_auto_line(&o, Some(16_384)).unwrap().contains("are off (--no-ram-16gb)"));
+
+        // PowerShell parity: launch-checks.ps1 threshold + commit advisory, play-foxhound.ps1 table + flags.
+        let checks = include_str!("../../../scripts/launch-checks.ps1");
+        assert!(checks.contains(&format!("$ram16BelowMB = {RAM16_BELOW_MB}")));
+        let ps = include_str!("../../../scripts/play-foxhound.ps1");
+        assert!(ps.contains("[switch]$Ram16GB,") && ps.contains("[switch]$NoRam16GB,"));
+        let table = ps.split("$ram16Auto = [ordered]@{").nth(1).and_then(|t| t.split('}').next()).expect("$ram16Auto table");
+        let rows: Vec<&str> = table.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        let want: Vec<String> = RAM16_AUTO.iter().map(|(k, v)| format!("{k} = '{v}'")).collect();
+        assert_eq!(rows, want);
+
+        let checks_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/launch-checks.ps1");
+        let path = checks_path.to_string_lossy().replace('\'', "''");
+        let got = powershell(&format!(
+            ". '{path}'; \
+             $a = Get-Ram16CommitAdvisory 16 24; \
+             $b = Get-Ram16CommitAdvisory 16 36; \
+             $c = Get-Ram16CommitAdvisory 20 35.5; \
+             $d = Get-Ram16CommitAdvisory 32 24; \
+             \"$([bool]$a)|$([bool]$b)|$([bool]$c)|$([bool]$d)|$($a -match '24-32 GB')|$($a -match 'browsers')\""
+        ));
+        assert_eq!(got, "True|False|True|False|True|True");
+    }
+
+    /// Mode 16 (`--ram16` / `VICTORY_RAM16_PROFILE=1`): GPU-VRAM-aware and FG-aware
+    /// VRAM/BAR tuning across 6 GB, 8 GB, 10-12 GB, 16-24 GB, and unknown GPUs,
+    /// AMD FSR 4 FG detection (`VICTORY_FSR_FRAMEGEN=4` with `$noDlss=$true, $pcFsr=$true`),
+    /// and 100% parity against `scripts/play-foxhound.ps1`'s `$ram16Settings`,
+    /// `Test-Ram16FgOn`, `Set-Card8Settings`, and `Set-Ram16Settings`.
+    #[test]
+    fn ram16_profile_adaptive_vram_bar_balance_fsr4_fg_and_powershell_parity() {
+        let dir = Some(Path::new("x"));
+        fn get<'a>(s: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
+            s.get(k).map(String::as_str)
+        }
+
+        // Activation via --ram16, victory-settings.txt, or env (menu wins over env).
+        assert!(!ram16_profile_on(&options(), &[], None));
+        assert!(ram16_profile_on(&options(), &[], Some("1")));
+        assert!(!ram16_profile_on(&options(), &parse_menu("VICTORY_RAM16_PROFILE=0\r\n"), Some("1")));
+        assert!(ram16_profile_on(&options(), &parse_menu("VICTORY_RAM16_PROFILE=1\r\n"), Some("0")));
+        assert!(KEPT.contains(&"VICTORY_RAM16_PROFILE"));
+
+        // CLI flag + restart persistence.
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+        let parsed = Line::try_parse_from(["x", "--ram16"]).unwrap().play;
+        assert!(parsed.ram16);
+        assert!(restart_args(&parsed, Path::new(r"C:\g.exe")).contains(" --ram16"));
+
+        // 1. 8 GB GPU (e.g. RTX 5070 Laptop 8 GB = 8151 MB) + Mode 16 + FG OFF.
+        let mut o = options();
+        o.ram16 = true;
+        o.framegen = Some(2); // Mode 16 defaults FG OFF unless F1 menu explicitly enables it
+        let (s, series_s) = settings_for_profile(&o, &[], dir, CARD8, &[], None, false, Some(8_151), true);
+        assert!(series_s);
+        assert_eq!(get(&s, "VICTORY_FRAMEGEN"), None);
+        assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT"), Some("92"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_KEEP_FREE_MB"), Some("256"));
+        assert_eq!(get(&s, "VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB"), Some("256"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("1280"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), Some("88"));
+        assert_eq!(get(&s, "VICTORY_PIPELINE_WORKERS"), Some("6"));
+        assert_eq!(get(&s, "VICTORY_ALLOCATOR_TRIM"), Some("1"));
+        assert_eq!(get(&s, "VICTORY_ALLOCATOR_TRIM_S"), Some("15"));
+        assert_eq!(get(&s, "VICTORY_SEND_MOST_MB"), Some("128"));
+        assert_eq!(get(&s, "VICTORY_SEND_SPARE_MB"), Some("128"));
+        assert_eq!(get(&s, "VICTORY_EXACT_POOL_MB"), Some("64"));
+        assert_eq!(get(&s, "VICTORY_UPLOAD_POOL_MB"), Some("128"));
+        assert_eq!(get(&s, "VICTORY_VRAM_TIGHT"), Some("1"));
+        assert_eq!(get(&s, "VICTORY_DSTORAGE_STAGING_MB"), None);
+
+        // 2. 6 GB GPU (6144 MB) + Mode 16 + FG OFF: conservative 90% room, 512 MB BAR (85% ceiling).
+        let (s, _) = settings_for_profile(&o, &[], dir, CARD8, &[], None, false, Some(6_144), true);
+        assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT"), Some("90"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_KEEP_FREE_MB"), Some("256"));
+        assert_eq!(get(&s, "VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB"), Some("256"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("512"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), Some("85"));
+
+        // 3. 12 GB GPU (12282 MB) + Mode 16 + FG OFF: uncapped room, 1536 MB BAR (88% ceiling), VRAM_TIGHT=1.
+        let (s, _) = settings_for_profile(&o, &[], dir, &[], &[], None, false, Some(12_282), true);
+        assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT"), None);
+        assert_eq!(get(&s, "VICTORY_TEXTURE_KEEP_FREE_MB"), None);
+        assert_eq!(get(&s, "VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB"), Some("512"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("1536"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), Some("88"));
+        assert_eq!(get(&s, "VICTORY_VRAM_TIGHT"), Some("1"));
+        assert_eq!(get(&s, "VICTORY_SEND_MOST_MB"), Some("128"));
+
+        // 4. 16 GB / 24 GB GPU + Mode 16 + FG OFF: uncapped room, 2048 MB BAR (88% ceiling).
+        for vram in [16_384u64, 24_576] {
+            let (s, _) = settings_for_profile(&o, &[], dir, &[], &[], None, false, Some(vram), true);
+            assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT"), None, "vram={vram}");
+            assert_eq!(get(&s, "VICTORY_TEXTURE_KEEP_FREE_MB"), None, "vram={vram}");
+            assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("2048"), "vram={vram}");
+            assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), Some("88"), "vram={vram}");
+            assert_eq!(get(&s, "VICTORY_VRAM_TIGHT"), Some("1"), "vram={vram}");
+        }
+
+        // 5. Unknown VRAM (None) + Mode 16 + FG OFF: safe conservative 90% / 256 / 512 BAR / 85%.
+        let (s, _) = settings_for_profile(&o, &[], dir, &[], &[], None, false, None, true);
+        assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT"), Some("90"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_KEEP_FREE_MB"), Some("256"));
+        assert_eq!(get(&s, "VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB"), Some("256"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("512"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), Some("85"));
+
+        // 6. 8 GB GPU + Mode 16 + 2x DLSS FG ON in F1: keeps 80% room, 512 keep-free, BAR=0.
+        let menu_fg2 = parse_menu("VICTORY_MENU_FRAMEGEN=2\r\n");
+        let (s, _) = settings_for_profile(&o, &menu_fg2, dir, CARD8, &[], None, false, Some(8_151), true);
+        assert_eq!(get(&s, "VICTORY_FRAMEGEN"), Some("1"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_KEEP_FREE_MB"), Some("512"));
+        assert_eq!(get(&s, "VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB"), Some("512"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("0"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), None);
+
+        // 7. 8 GB GPU + Mode 16 + 4x DLSS MFG ON in F1: keeps 74% room, 512 keep-free, BAR=0.
+        let menu_fg4 = parse_menu("VICTORY_MENU_FRAMEGEN=4\r\n");
+        let (s, _) = settings_for_profile(&o, &menu_fg4, dir, CARD8, &[], None, false, Some(8_151), true);
+        assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT"), Some("74"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_KEEP_FREE_MB"), Some("512"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("0"));
+
+        // 8. 12 GB GPU + Mode 16 + 2x DLSS FG ON in F1: keeps FG's 90% room, no keep-free, BAR=0.
+        let (s, _) = settings_for_profile(&o, &menu_fg2, dir, &[], &[], None, false, Some(12_282), true);
+        assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT"), Some("90"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_KEEP_FREE_MB"), None);
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("0"));
+
+        // 9. AMD RDNA 2/3/4 FSR 4 + Mode 16: FG ON (VICTORY_FSR_FRAMEGEN=4) MUST keep BAR=0
+        //    and FG's 80% room headroom (never misclassified as FG-OFF with BAR=1280..2048!).
+        let mut o_amd = options();
+        o_amd.ram16 = true;
+        let mut menu_amd_fg = parse_menu("VICTORY_MENU_FRAMEGEN=2\r\n");
+        apply_amd_fsr4_choice(&mut o_amd, &mut menu_amd_fg, Some("AMD Radeon RX 7600"));
+        let (s8, _) = settings_for_profile(&o_amd, &menu_amd_fg, None, CARD8, &[], Some("AMD Radeon RX 7600"), false, Some(8_192), true);
+        assert_eq!(get(&s8, "VICTORY_PC_FSR"), Some("1"));
+        assert_eq!(get(&s8, "VICTORY_FSR_FRAMEGEN"), Some("4"));
+        assert_eq!(get(&s8, "VICTORY_WINDOWS_BAR_MB"), Some("0"));
+        assert_eq!(get(&s8, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), None);
+        assert_eq!(get(&s8, "VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get(&s8, "VICTORY_TEXTURE_KEEP_FREE_MB"), Some("512"));
+
+        let mut o_amd16 = options();
+        o_amd16.ram16 = true;
+        let mut menu_amd16_fg = parse_menu("VICTORY_MENU_FRAMEGEN=2\r\n");
+        apply_amd_fsr4_choice(&mut o_amd16, &mut menu_amd16_fg, Some("AMD Radeon RX 9070 XT"));
+        let (s16, _) = settings_for_profile(&o_amd16, &menu_amd16_fg, None, &[], &[], Some("AMD Radeon RX 9070 XT"), false, Some(16_384), true);
+        assert_eq!(get(&s16, "VICTORY_PC_FSR"), Some("1"));
+        assert_eq!(get(&s16, "VICTORY_FSR_FRAMEGEN"), Some("4"));
+        assert_eq!(get(&s16, "VICTORY_WINDOWS_BAR_MB"), Some("0"));
+        assert_eq!(get(&s16, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), None);
+        assert_eq!(get(&s16, "VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get(&s16, "VICTORY_TEXTURE_KEEP_FREE_MB"), None);
+
+        // AMD FSR 4 + Mode 16 + FG OFF keeps full 2048 MB BAR offload on 16 GB Radeon.
+        let (s16_off, _) = settings_for_profile(&o_amd16, &[], None, &[], &[], Some("AMD Radeon RX 9070 XT"), false, Some(16_384), true);
+        assert_eq!(get(&s16_off, "VICTORY_FSR_FRAMEGEN"), None);
+        assert_eq!(get(&s16_off, "VICTORY_WINDOWS_BAR_MB"), Some("2048"));
+        assert_eq!(get(&s16_off, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), Some("88"));
+
+        // Non-DLSS, non-PC-FSR card (GTX 1080 8 GB) + Mode 16 stays FG-OFF even if streamline dir exists.
+        let (sgtx, _) = settings_for_profile(&o, &menu_fg2, dir, CARD8, &[], Some("NVIDIA GeForce GTX 1080"), false, Some(8_192), true);
+        assert_eq!(get(&sgtx, "VICTORY_WINDOWS_BAR_MB"), Some("1280"));
+        assert_eq!(get(&sgtx, "VICTORY_WINDOWS_BAR_CEIL_PERCENT"), Some("88"));
+
+        // 10. Explicit user overrides in victory-settings.txt and --set still win over Mode 16.
+        let mut o_ov = o.clone();
+        o_ov.more = vec!["VICTORY_WINDOWS_BAR_MB=0".to_owned()];
+        let menu_ov = parse_menu("VICTORY_TEXTURE_ROOM_PERCENT=88\r\nVICTORY_TEXTURE_KEEP_FREE_MB=\r\nVICTORY_VRAM_TIGHT=0\r\n");
+        let (s, _) = settings_for_profile(&o_ov, &menu_ov, dir, CARD8, &[], None, false, Some(8_151), true);
+        assert_eq!(get(&s, "VICTORY_TEXTURE_ROOM_PERCENT"), Some("88"));
+        assert_eq!(get(&s, "VICTORY_TEXTURE_KEEP_FREE_MB"), None);
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("0"));
+        assert_eq!(get(&s, "VICTORY_VRAM_TIGHT"), Some("0"));
+
+        // 11. PowerShell $ram16Settings table parity + live powershell.exe execution parity
+        //     of Test-Ram16FgOn, Set-Card8Settings & Set-Ram16Settings across every VRAM tier and FG state.
+        let ps = include_str!("../../../scripts/play-foxhound.ps1");
+        let table = ps
+            .split("$ram16Settings = [ordered]@{")
+            .nth(1)
+            .and_then(|t| t.split('}').next())
+            .expect("$ram16Settings table");
+        let rows: Vec<&str> = table.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        let want: Vec<String> = RAM16_PROFILE.iter().map(|(k, v)| format!("{k} = '{v}'")).collect();
+        assert_eq!(rows, want);
+
+        let got = powershell(&format!(
+            "{}\r\n\
+             $c8 = [ordered]@{{ VICTORY_TEXTURE_ROOM_PERCENT='80'; VICTORY_WINDOWS_BAR_MB='0'; VICTORY_VRAM_TIGHT='1' }}\r\n\
+             $r16 = [ordered]@{{ VICTORY_PIPELINE_WORKERS='6'; VICTORY_ALLOCATOR_TRIM='1'; VICTORY_ALLOCATOR_TRIM_S='15'; VICTORY_SEND_MOST_MB='128'; VICTORY_SEND_SPARE_MB='128'; VICTORY_EXACT_POOL_MB='64'; VICTORY_UPLOAD_POOL_MB='128'; VICTORY_VRAM_TIGHT='1' }}\r\n\
+             $fgChecks = @(\r\n\
+               (Test-Ram16FgOn @{{ VICTORY_FSR_FRAMEGEN='4' }} $true $true),\r\n\
+               (Test-Ram16FgOn @{{ VICTORY_FSR_FRAMEGEN='1' }} $false $false),\r\n\
+               (Test-Ram16FgOn @{{ VICTORY_FRAMEGEN='1' }} $false $false),\r\n\
+               (Test-Ram16FgOn @{{ VICTORY_VFG_X='2' }} $false $false),\r\n\
+               (Test-Ram16FgOn @{{ VICTORY_FRAMEGEN='1' }} $true $false),\r\n\
+               (Test-Ram16FgOn @{{}} $true $true)\r\n\
+             ) -join ','\r\n\
+             \"fg=$fgChecks\"\r\n\
+             $cases = @(\r\n\
+               @('6gb-off', 6144, $true, $false, ''),\r\n\
+               @('8gb-off', 8151, $true, $false, ''),\r\n\
+               @('12gb-off', 12282, $false, $false, ''),\r\n\
+               @('16gb-off', 16384, $false, $false, ''),\r\n\
+               @('unk-off', 0, $false, $false, ''),\r\n\
+               @('8gb-fg2', 8151, $true, $true, '90'),\r\n\
+               @('8gb-fg4', 8151, $true, $true, '74'),\r\n\
+               @('12gb-fg2', 12282, $false, $true, '90'),\r\n\
+               @('amd16-fsr4', 16384, $false, $true, '80')\r\n\
+             )\r\n\
+             foreach ($c in $cases) {{\r\n\
+               $s = @{{ VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB='512'; VICTORY_WINDOWS_BAR_MB='0' }}\r\n\
+               if ($c[4]) {{ $s.VICTORY_TEXTURE_ROOM_PERCENT = $c[4] }}\r\n\
+               if ($c[2]) {{ Set-Card8Settings $s $c8 }}\r\n\
+               Set-Ram16Settings $s $r16 $c[1] $c[2] $c[3]\r\n\
+               $keys = 'VICTORY_TEXTURE_ROOM_PERCENT','VICTORY_TEXTURE_KEEP_FREE_MB','VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB','VICTORY_WINDOWS_BAR_MB','VICTORY_WINDOWS_BAR_CEIL_PERCENT','VICTORY_PIPELINE_WORKERS','VICTORY_ALLOCATOR_TRIM','VICTORY_ALLOCATOR_TRIM_S','VICTORY_SEND_MOST_MB','VICTORY_SEND_SPARE_MB','VICTORY_EXACT_POOL_MB','VICTORY_UPLOAD_POOL_MB','VICTORY_VRAM_TIGHT'\r\n\
+               $vals = $keys | ForEach-Object {{ if ($s.ContainsKey($_)) {{ $s[$_] }} else {{ '-' }} }}\r\n\
+               \"$($c[0])=$($vals -join ',')\"\r\n\
+             }}",
+            foxhound_functions()
+        ));
+        assert_eq!(
+            got.lines().collect::<Vec<_>>(),
+            [
+                "fg=True,True,True,True,False,False",
+                "6gb-off=90,256,256,512,85,6,1,15,128,128,64,128,1",
+                "8gb-off=92,256,256,1280,88,6,1,15,128,128,64,128,1",
+                "12gb-off=-,-,512,1536,88,6,1,15,128,128,64,128,1",
+                "16gb-off=-,-,512,2048,88,6,1,15,128,128,64,128,1",
+                "unk-off=90,256,256,512,85,6,1,15,128,128,64,128,1",
+                "8gb-fg2=80,512,512,0,-,6,1,15,128,128,64,128,1",
+                "8gb-fg4=74,512,512,0,-,6,1,15,128,128,64,128,1",
+                "12gb-fg2=90,-,512,0,-,6,1,15,128,128,64,128,1",
+                "amd16-fsr4=80,-,512,0,-,6,1,15,128,128,64,128,1",
+            ]
+        );
+    }
+
+    /// Full v2.3 parity between `play.rs` `SETTINGS` and `scripts/play-foxhound.ps1` `$settings`
+    /// (differing ONLY by `VICTORY_PRELOAD_AUTO = '1'` in PowerShell), plus all zero-stutter
+    /// defaults (RT-OFF unset rules, `VICTORY_SEND_MOST_MB=128` restricted to 16 GB RAM,
+    /// `VICTORY_VRAM_TIGHT=1` restricted to CARD8/RAM16_PROFILE, `VICTORY_AMBIENT_SPECULAR=0`,
+    /// all 20 proven CPU switches + `VICTORY_INDIRECT_POOL=1` ON, `VICTORY_RAYMISS_KEEP=0`,
+    /// `VICTORY_PRESENT_OVERLAP` OFF/unset, and `VICTORY_UPLOAD_GUARD` / `VICTORY_PLACED_COPIED` /
+    /// `VICTORY_THIN_UPLOAD_ORDER` kept strictly opt-in even under `VICTORY_HW_RT=1`).
+    #[test]
+    fn v23_verified_defaults_zero_stutter_rules_and_full_powershell_parity() {
+        let dir = Some(Path::new("x"));
+        let (s, _) = settings(&options(), &[], dir, &[]);
+        let get = |k: &str| s.get(k).map(String::as_str);
+
+        // No duplicate keys in SETTINGS.
+        let mut rs_map = BTreeMap::new();
+        for &(k, v) in SETTINGS {
+            assert!(rs_map.insert(k.to_owned(), v.to_owned()).is_none(), "duplicate SETTINGS key {k}");
+        }
+
+        // Exact 1-to-1 parity with `$settings` in scripts/play-foxhound.ps1
+        // (except VICTORY_PRELOAD_AUTO = '1' which stays PowerShell-only).
+        let ps = include_str!("../../../scripts/play-foxhound.ps1");
+        let ps_block = ps
+            .split("$settings = @{")
+            .nth(1)
+            .and_then(|t| t.split("\n}").next())
+            .expect("$settings table");
+        let mut ps_map = BTreeMap::new();
+        for line in ps_block.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            for item in trimmed.split(';') {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let (k, v) = item.split_once('=').unwrap_or_else(|| panic!("bad $settings entry: {item}"));
+                let k = k.trim().to_owned();
+                let v = v.trim().trim_matches('\'').to_owned();
+                assert!(ps_map.insert(k.clone(), v).is_none(), "duplicate $settings key {k}");
+            }
+        }
+        assert_eq!(ps_map.remove("VICTORY_PRELOAD_AUTO").as_deref(), Some("1"));
+        assert_eq!(rs_map, ps_map, "play.rs SETTINGS and play-foxhound.ps1 $settings must match 100%");
+
+        // Landmine #5: ambient specular off, matching rt-tester-6.
+        assert_eq!(get("VICTORY_AMBIENT_SPECULAR"), Some("0"));
+
+        // All 50 verified RT-OFF/shared (incl. all 20 CPU switches) + 8 RT-ON-only switches.
+        for &(k, v) in &[
+            ("VICTORY_DLSSG_FIX_CONSTANTS", "1"),
+            ("VICTORY_PARTLY_CLAMP", "1"),
+            ("VICTORY_NEUTRAL_ALL_KINDS", "1"),
+            ("VICTORY_AMBIENT_FILTER", "2"),
+            ("VICTORY_STATE_SYNC_FIX", "1"),
+            ("VICTORY_SPLIT_HEAP_SYNC", "1"),
+            ("VICTORY_DESC_DEFER_CLEAR", "1"),
+            ("VICTORY_KEEP_SHOWN_SAFE", "1"),
+            ("VICTORY_DESC_PAGE_BOUNDARY", "1"),
+            ("VICTORY_TEX_SLOT_SAFE", "1"),
+            ("VICTORY_AHEAD_FINISH_SAFE", "1"),
+            ("VICTORY_TEXPAR_BATCH_SAFE", "1"),
+            ("VICTORY_ALIAS_CACHE_SAFE", "1"),
+            ("VICTORY_RES_RETRY_TRANSIENT", "1"),
+            ("VICTORY_AMBIENT_FAST", "1"),
+            ("VICTORY_AMBIENT_HOLD", "0.6"),
+            ("VICTORY_AMBIENT_GUARD", "1"),
+            ("VICTORY_AMBIENT_AIR_ROOM", "1"),
+            ("VICTORY_VEHICLE_STREAM_SAFE", "1"),
+            ("VICTORY_RESIDENT_FAST", "1"),
+            ("VICTORY_CACHE_DIET", "1"),
+            ("VICTORY_NO_MIRROR", "1"),
+            ("VICTORY_TEX_COPIES_RELEASE", "1"),
+            ("VICTORY_TEXTURE_SUPERSEDED", "1"),
+            ("VICTORY_LIST_FAST_V2", "1"),
+            ("VICTORY_REFRESH_FAST", "1"),
+            ("VICTORY_SUBMIT_STEPS_FAST", "1"),
+            ("VICTORY_WIDE_FAST", "1"),
+            ("VICTORY_RELAY_HITCH_FIX", "1"),
+            ("VICTORY_INPUT_FAST", "1"),
+            ("VICTORY_SUBMIT_HOTPATH_V2", "1"),
+            ("VICTORY_LIST_WORKERS_SMART", "1"),
+            ("VICTORY_HLE_FAST", "1"),
+            ("VICTORY_TEX_SIMD_FAST", "1"),
+            ("VICTORY_WC_STREAM_FAST", "1"),
+            ("VICTORY_SENDER_FAST", "1"),
+            ("VICTORY_COMPARE_FETCH_FAST", "1"),
+            ("VICTORY_REMAP_FAST", "1"),
+            ("VICTORY_WATCH_ASK_FAST", "1"),
+            ("VICTORY_PM4_FAST", "1"),
+            ("VICTORY_PSO_LOOKUP_FAST", "1"),
+            ("VICTORY_INDIRECT_HEAP_FAST", "1"),
+            ("VICTORY_DESC_SLOT_FAST", "1"),
+            ("VICTORY_REFLEX_BOOST", "1"),
+            ("VICTORY_ALIAS_CAST", "1"),
+            ("VICTORY_CLAMP_AHEAD", "1"),
+            ("VICTORY_INDOOR_BLOOM_FIX", "1"),
+            ("VICTORY_HYBRID_PCORE", "1"),
+            ("VICTORY_X3D_CCD_PIN", "1"),
+            ("VICTORY_SLOT_EVICT_ON_FULL", "1"),
+            ("VICTORY_INDIRECT_POOL", "1"),
+            ("VICTORY_RAYMISS_KEEP", "0"),
+            ("VICTORY_RT_SHADOW_FIX", "1"),
+            ("VICTORY_HWRT_MIN_T", "1"),
+            ("VICTORY_HW_RT_FAST_LOAD", "1"),
+            ("VICTORY_HW_RT_SKIN_SYNC", "1"),
+            ("VICTORY_HW_RT_EVICT_SAFE", "1"),
+            ("VICTORY_HW_RT_PERF", "1"),
+            ("VICTORY_REFLECT_SHADERS", "rt"),
+            ("VICTORY_EXACT64", "rt"),
+        ] {
+            assert_eq!(get(k), Some(v), "{k}");
+        }
+
+        // Critical zero-stutter unset rules on >=24 GB / 12-24 GB RT-OFF Mode 3.
+        for unset in [
+            "VICTORY_HW_RT",
+            "VICTORY_PLACED_WAIT",
+            "VICTORY_UPLOAD_GUARD",
+            "VICTORY_PLACED_COPIED",
+            "VICTORY_THIN_UPLOAD_ORDER",
+            "VICTORY_SEND_MOST_MB",
+            "VICTORY_VRAM_TIGHT",
+            "VICTORY_PRESENT_OVERLAP",
+        ] {
+            assert_eq!(get(unset), None, "{unset} must stay unset in default Mode 3");
+        }
+
+        // VICTORY_UPLOAD_GUARD, VICTORY_PLACED_COPIED, & VICTORY_THIN_UPLOAD_ORDER are NOT
+        // auto-forced under VICTORY_HW_RT=1 (stay strictly opt-in via victory-settings.txt / --set),
+        // while VICTORY_RAYMISS_KEEP=0, VICTORY_INDIRECT_POOL=1, VICTORY_REFLECT_SHADERS=rt, and
+        // VICTORY_EXACT64=rt remain active.
+        let (rt_on, _) = settings(&options(), &parse_menu("VICTORY_HW_RT=1\r\n"), dir, &[]);
+        assert_eq!(rt_on.get("VICTORY_UPLOAD_GUARD"), None);
+        assert_eq!(rt_on.get("VICTORY_PLACED_COPIED"), None);
+        assert_eq!(rt_on.get("VICTORY_THIN_UPLOAD_ORDER"), None);
+        assert_eq!(rt_on.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"));
+        assert_eq!(rt_on.get("VICTORY_INDIRECT_POOL").map(String::as_str), Some("1"));
+        assert_eq!(rt_on.get("VICTORY_REFLECT_SHADERS").map(String::as_str), Some("rt"));
+        assert_eq!(rt_on.get("VICTORY_EXACT64").map(String::as_str), Some("rt"));
+        let (rt_ov, _) = settings(
+            &options(),
+            &parse_menu(
+                "VICTORY_HW_RT=1\r\nVICTORY_UPLOAD_GUARD=1\r\nVICTORY_PLACED_COPIED=1\r\nVICTORY_THIN_UPLOAD_ORDER=1\r\n",
+            ),
+            dir,
+            &[],
+        );
+        assert_eq!(rt_ov.get("VICTORY_UPLOAD_GUARD").map(String::as_str), Some("1"));
+        assert_eq!(rt_ov.get("VICTORY_PLACED_COPIED").map(String::as_str), Some("1"));
+        assert_eq!(rt_ov.get("VICTORY_THIN_UPLOAD_ORDER").map(String::as_str), Some("1"));
+
+        // PowerShell Set-HwRtDefaults parity (stays opt-in under VICTORY_HW_RT=1).
+        let got = powershell(&format!(
+            "{}\r\n\
+             $s0 = @{{}}; Set-HwRtDefaults $s0 ([ordered]@{{}}) @{{}}\r\n\
+             $s1 = @{{ VICTORY_HW_RT='1' }}; Set-HwRtDefaults $s1 ([ordered]@{{ VICTORY_HW_RT='1' }}) @{{}}\r\n\
+             $s2 = @{{ VICTORY_HW_RT='1'; VICTORY_UPLOAD_GUARD='1'; VICTORY_PLACED_COPIED='1'; VICTORY_THIN_UPLOAD_ORDER='1' }}; Set-HwRtDefaults $s2 ([ordered]@{{ VICTORY_HW_RT='1'; VICTORY_UPLOAD_GUARD='1'; VICTORY_PLACED_COPIED='1'; VICTORY_THIN_UPLOAD_ORDER='1' }}) @{{}}\r\n\
+             \"$($s0.VICTORY_UPLOAD_GUARD),$($s0.VICTORY_PLACED_COPIED),$($s0.VICTORY_THIN_UPLOAD_ORDER)|$($s1.VICTORY_UPLOAD_GUARD),$($s1.VICTORY_PLACED_COPIED),$($s1.VICTORY_THIN_UPLOAD_ORDER)|$($s2.VICTORY_UPLOAD_GUARD),$($s2.VICTORY_PLACED_COPIED),$($s2.VICTORY_THIN_UPLOAD_ORDER)\"",
+            foxhound_functions()
+        ));
+        assert_eq!(got, ",,|,,|1,1,1");
+    }
+
+    /// Hybrid AMD iGPU + NVIDIA dGPU laptop (Ryzen 9 9955HX3D + RTX 5090 Laptop 24 GB):
+    /// both Rust (`victory_hle::adapter::select_adapter`) and PowerShell (`Select-BestCard`)
+    /// must atomically return RTX 5090 name + 24463 MB VRAM + NVIDIA driver, with DLSS and
+    /// DLSS Frame Generation enabled and the 8 GB profile OFF.
+    #[cfg(windows)]
+    #[test]
+    fn dual_gpu_ryzen_igpu_and_rtx_5090_selects_dgpu_atomically_in_rust_and_powershell() {
+        use victory_hle::adapter::{AdapterCandidate, select_adapter};
+
+        // 1. Rust atomic selection (even when AMD Radeon 610M has 2 GB BIOS UMA and the laptop display).
+        let candidates = vec![
+            AdapterCandidate {
+                adapter: 0usize,
+                name: "AMD Radeon(TM) 610M".to_owned(),
+                dedicated_bytes: 2048 << 20,
+                has_monitor: true,
+                luid: Default::default(),
+                high_perf_rank: 1,
+            },
+            AdapterCandidate {
+                adapter: 1usize,
+                name: "NVIDIA GeForce RTX 5090 Laptop GPU".to_owned(),
+                dedicated_bytes: 24463 << 20,
+                has_monitor: false,
+                luid: Default::default(),
+                high_perf_rank: 0,
+            },
+        ];
+        let sel = select_adapter(candidates.clone(), None).expect("RTX 5090 selected");
+        let own_mb = sel.dedicated_bytes >> 20;
+        assert_eq!(sel.name, "NVIDIA GeForce RTX 5090 Laptop GPU");
+        assert_eq!(own_mb, 24463);
+        let mut o = options();
+        o.framegen = Some(4);
+        assert!(!card8_on(&o, Some(own_mb)), "24 GB RTX 5090 must not enable 8 GB profile");
+        assert!(victory_hle::streamline::dlss_framegen_card(&sel.name));
+        let (s, series_s) = settings_for(&o, &[], Some(Path::new(r"C:\nvidia")), &[], Some(&sel.name), false);
+        assert!(!series_s);
+        assert_eq!(s.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_DLSS_MODE").map(String::as_str), Some("quality"));
+        assert_eq!(s.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("4"));
+
+        // Explicit VICTORY_ADAPTER override still selects the iGPU atomically with its own VRAM.
+        let igpu = select_adapter(candidates, Some("610M")).expect("override matched");
+        assert_eq!(igpu.name, "AMD Radeon(TM) 610M");
+        assert_eq!(igpu.dedicated_bytes >> 20, 2048);
+
+        // 2. PowerShell atomic selection (`scripts/launch-checks.ps1`).
+        let checks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/launch-checks.ps1");
+        let path = checks.to_string_lossy().replace('\'', "''");
+        let got = powershell(&format!(
+            ". '{path}'; \
+             $c = @( \
+               [pscustomobject]@{{ Name='AMD Radeon(TM) 610M'; DedicatedMB=[int64]2048; DriverVersion='32.0.21045.29003'; HasMonitor=$true }}, \
+               [pscustomobject]@{{ Name='NVIDIA GeForce RTX 5090 Laptop GPU'; DedicatedMB=[int64]24463; DriverVersion='32.0.15.7283'; HasMonitor=$false }} \
+             ); \
+             $w = Select-BestCard $c '' 0; \
+             \"$($w.Name)|$($w.DedicatedMB)|$($w.DriverVersion)|$(Test-CardWithoutDlss $w.Name)\""
+        ));
+        assert_eq!(got, "NVIDIA GeForce RTX 5090 Laptop GPU|24463|32.0.15.7283|False");
+    }
+
+    #[test]
+    fn amd_fsr_card_detection_covers_rdna_2_3_35_4_and_excludes_nvidia_and_rdna1() {
+        // RDNA 2 / 3 / 3.5 / 4 cards: supported for PC FidelityFX FSR upscaler + FSR 4 / FSR 3 FG.
+        for card in [
+            "AMD Radeon RX 6600",
+            "AMD Radeon RX 6800 XT",
+            "AMD Radeon RX 7600",
+            "AMD Radeon RX 7900 XTX",
+            "AMD Radeon RX 9060 XT",
+            "AMD Radeon RX 9070 XT",
+            "AMD Radeon(TM) 8060S Graphics",
+            "AMD Radeon 890M Graphics",
+        ] {
+            assert!(amd_card(card), "expected amd_card({card})");
+            assert!(amd_fsr4_card(card), "expected amd_fsr4_card({card})");
+        }
+
+        // Older AMD (RDNA 1 / Vega / Polaris): AMD card, but NOT in RDNA 2/3/3.5/4 auto-FSR4 list.
+        for card in ["AMD Radeon RX 5700 XT", "AMD Radeon RX 580 Series", "Radeon RX Vega"] {
+            assert!(amd_card(card), "expected amd_card({card})");
+            assert!(!amd_fsr4_card(card), "unexpected amd_fsr4_card({card})");
+        }
+
+        // NVIDIA RTX 20 / 30 / 40 / 50 / GTX / Workstation & Intel Arc: NEVER AMD.
+        for card in [
+            "NVIDIA GeForce RTX 2060",
+            "NVIDIA GeForce RTX 3080 Ti",
+            "NVIDIA GeForce RTX 4070 SUPER",
+            "NVIDIA GeForce RTX 4090",
+            "NVIDIA GeForce RTX 5070 Ti",
+            "NVIDIA GeForce RTX 5090",
+            "NVIDIA RTX PRO 4000 Blackwell SFF Edition",
+            "NVIDIA Quadro RTX 4000",
+            "NVIDIA GeForce GTX 1080 Ti",
+            "Intel(R) Arc(TM) A770 Graphics",
+            "",
+        ] {
+            assert!(!amd_card(card), "unexpected amd_card({card})");
+            assert!(!amd_fsr4_card(card), "unexpected amd_fsr4_card({card})");
+        }
+    }
+
+    #[test]
+    fn amd_fsr_powershell_card_detection_matches_rust() {
+        let checks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/launch-checks.ps1");
+        let path = checks.to_string_lossy().replace('\'', "''");
+        let got = powershell(&format!(
+            ". '{path}'; \
+             (@('AMD Radeon RX 6800 XT','AMD Radeon RX 7900 XTX','AMD Radeon(TM) 8060S Graphics','AMD Radeon 890M Graphics','AMD Radeon RX 9070 XT','AMD Radeon RX 5700 XT','NVIDIA GeForce RTX 5070 Ti','NVIDIA GeForce RTX 3080 Ti') | \
+             ForEach-Object {{ \"$(Test-AmdCard $_):$(Test-AmdFsr4Card $_)\" }}) -join ','"
+        ));
+        assert_eq!(got, "True:True,True:True,True:True,True:True,True:True,True:False,False:False,False:False");
+    }
+
+    #[test]
+    fn amd_fsr_auto_and_fsr_upgrade_to_fsr4_on_amd_and_never_on_nvidia() {
+        // Darner `a48bcd4`: AUTO and FSR (from CLI or saved in victory-settings.txt)
+        // both select `fsr4` on AMD RDNA 2/3/3.5/4 cards.
+        for card in [
+            "AMD Radeon RX 6800 XT",
+            "AMD Radeon RX 7900 XTX",
+            "AMD Radeon(TM) 8060S Graphics",
+            "AMD Radeon 890M Graphics",
+            "AMD Radeon RX 9070 XT",
+        ] {
+            for (cli_fg, saved_menu, expect_note) in [
+                ("auto", "", false),
+                ("auto", "VICTORY_MENU_FG_TYPE=auto\r\n", false),
+                ("auto", "VICTORY_MENU_FG_TYPE=fsr\r\n", true),
+                ("fsr", "", true),
+            ] {
+                let mut o = options();
+                o.fg_type = cli_fg.to_owned();
+                o.framegen = Some(4);
+                let mut menu = parse_menu(saved_menu);
+                let note = apply_amd_fsr4_choice(&mut o, &mut menu, Some(card));
+                assert_eq!(note.is_some(), expect_note, "card={card} cli={cli_fg}");
+                assert_eq!(o.fg_type, "fsr4", "card={card} cli={cli_fg}");
+                if !saved_menu.is_empty() {
+                    assert!(
+                        menu.iter().any(|(k, v)| k == "VICTORY_MENU_FG_TYPE" && v == "fsr4"),
+                        "saved auto/fsr menu entry must upgrade in place to fsr4"
+                    );
+                }
+                let (s, series_s) = settings_for(&o, &menu, None, &[], Some(card), false);
+                let get = |k: &str| s.get(k).map(String::as_str);
+                assert!(!series_s, "AMD PC FSR keeps Series X 1440p profile on {card}");
+                assert_eq!(get("VICTORY_PC_FSR"), Some("1"), "{card}");
+                assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("4"), "{card}");
+                assert_eq!(get("VICTORY_FRAMEGEN_X"), Some("2"), "FSR FG capped at 2x on {card}");
+                assert_eq!(get("VICTORY_DLSS_MODE"), Some("quality"), "{card}");
+                assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"), "{card}");
+                assert_eq!(get("VICTORY_DLSS"), None, "no DLSS on {card}");
+                assert_eq!(get("VICTORY_FRAMEGEN"), None, "no DLSS-G on {card}");
+                assert_eq!(get("VICTORY_VFG_X"), None, "no VFG on {card}");
+            }
+
+            // Upscaler-only mode (framegen off, dlss quality): PC FSR upscaler active, FG off.
+            let mut o = options();
+            let mut menu = Vec::new();
+            apply_amd_fsr4_choice(&mut o, &mut menu, Some(card));
+            let (s, series_s) = settings_for(&o, &menu, None, &[], Some(card), false);
+            assert!(!series_s);
+            assert_eq!(s.get("VICTORY_PC_FSR").map(String::as_str), Some("1"));
+            assert_eq!(s.get("VICTORY_FSR_FRAMEGEN"), None);
+            assert_eq!(s.get("VICTORY_DLSS"), None);
+
+            // With `fsr4` active and `--dlss off`, PC FSR falls back to `quality` scale (matches Darner).
+            let mut o = options();
+            o.dlss = "off".to_owned();
+            o.framegen = Some(2);
+            let mut menu = Vec::new();
+            apply_amd_fsr4_choice(&mut o, &mut menu, Some(card));
+            let (s, _) = settings_for(&o, &menu, None, &[], Some(card), false);
+            assert_eq!(s.get("VICTORY_PC_FSR").map(String::as_str), Some("1"));
+            assert_eq!(s.get("VICTORY_DLSS_MODE").map(String::as_str), Some("quality"));
+            assert_eq!(s.get("VICTORY_FSR_FRAMEGEN").map(String::as_str), Some("4"));
+        }
+
+        // Older AMD RDNA 1 (RX 5700 XT) does NOT auto-select fsr4.
+        let mut o = options();
+        let mut menu = Vec::new();
+        apply_amd_fsr4_choice(&mut o, &mut menu, Some("AMD Radeon RX 5700 XT"));
+        assert_eq!(o.fg_type, "auto");
+
+        // NVIDIA RTX 20 / 30 / 40 / 50: NEVER touched by `apply_amd_fsr4_choice`, NEVER gets VICTORY_PC_FSR!
+        for card in [
+            "NVIDIA GeForce RTX 2060",
+            "NVIDIA GeForce RTX 3080 Ti",
+            "NVIDIA GeForce RTX 4070",
+            "NVIDIA GeForce RTX 5070 Ti",
+            "NVIDIA GeForce RTX 5090",
+        ] {
+            let mut o = options();
+            o.framegen = Some(2);
+            let mut menu = parse_menu("VICTORY_MENU_FG_TYPE=auto\r\n");
+            let note = apply_amd_fsr4_choice(&mut o, &mut menu, Some(card));
+            assert!(note.is_none());
+            assert_eq!(o.fg_type, "auto", "NVIDIA card {card} must stay auto");
+            assert!(menu.iter().any(|(k, v)| k == "VICTORY_MENU_FG_TYPE" && v == "auto"));
+            let (s, _) = settings_for(&o, &menu, Some(Path::new(r"C:\nvidia")), &[], Some(card), false);
+            assert_eq!(s.get("VICTORY_PC_FSR"), None, "NVIDIA {card} must never set VICTORY_PC_FSR");
+            assert_eq!(s.get("VICTORY_DLSS").map(String::as_str), Some("1"), "NVIDIA {card} keeps DLSS");
+            if victory_hle::streamline::dlss_framegen_card(card) {
+                assert_eq!(s.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"), "RTX 40/50 keeps DLSS-G");
+                // `auto` leaves analytical FSR 3 ("1", never "4") as dormant fallback; DLSS-G takes precedence.
+                assert_eq!(s.get("VICTORY_FSR_FRAMEGEN").map(String::as_str), Some("1"));
+            } else {
+                assert_eq!(s.get("VICTORY_FSR_FRAMEGEN").map(String::as_str), Some("1"), "RTX 20/30 keeps FSR 3 (not 4)");
+            }
+        }
+    }
+
+    #[test]
+    fn amd_fsr_glass_prepass_left_out_on_amd_only_and_opt_in_keeps_it() {
+        // Darner `8796899`: AMD skips breakable-glass alpha prepass `cad3ecfdcdcf2a7d` unless opted in.
+        assert_eq!(with_left_out("", AMD_GLASS_PREPASS), AMD_GLASS_PREPASS);
+        assert_eq!(with_left_out("deadbeef", AMD_GLASS_PREPASS), format!("deadbeef,{AMD_GLASS_PREPASS}"));
+        assert_eq!(with_left_out("CAD3ECFDCDCF2A7D", AMD_GLASS_PREPASS), "CAD3ECFDCDCF2A7D");
+
+        for card in ["AMD Radeon RX 9070 XT", "AMD Radeon RX 7900 XTX", "AMD Radeon RX 5700 XT"] {
+            let mut s = BTreeMap::new();
+            apply_amd_glass_prepass(&mut s, Some(card), false);
+            assert_eq!(s.get("VICTORY_LEAVE_OUT").map(String::as_str), Some(AMD_GLASS_PREPASS), "{card}");
+
+            // Preserves any existing left-out hashes without duplicating.
+            let mut s = BTreeMap::from([("VICTORY_LEAVE_OUT".to_owned(), "1111222233334444".to_owned())]);
+            apply_amd_glass_prepass(&mut s, Some(card), false);
+            assert_eq!(
+                s.get("VICTORY_LEAVE_OUT").map(String::as_str),
+                Some("1111222233334444,cad3ecfdcdcf2a7d"),
+                "{card}"
+            );
+
+            // Opt-in via VICTORY_AMD_GLASS_PREPASS=1 (either in settings or inherited env) keeps it.
+            let mut s = BTreeMap::from([("VICTORY_AMD_GLASS_PREPASS".to_owned(), "1".to_owned())]);
+            apply_amd_glass_prepass(&mut s, Some(card), false);
+            assert_eq!(s.get("VICTORY_LEAVE_OUT"), None, "opt-in via settings on {card}");
+
+            let mut s = BTreeMap::new();
+            apply_amd_glass_prepass(&mut s, Some(card), true);
+            assert_eq!(s.get("VICTORY_LEAVE_OUT"), None, "opt-in via env on {card}");
+        }
+
+        // NVIDIA cards NEVER get breakable-glass prepass skipped.
+        for card in [
+            "NVIDIA GeForce RTX 2060",
+            "NVIDIA GeForce RTX 3080 Ti",
+            "NVIDIA GeForce RTX 4090",
+            "NVIDIA GeForce RTX 5070 Ti",
+        ] {
+            let mut s = BTreeMap::new();
+            apply_amd_glass_prepass(&mut s, Some(card), false);
+            assert_eq!(s.get("VICTORY_LEAVE_OUT"), None, "NVIDIA {card} must not skip glass prepass");
+        }
+    }
+
+    #[test]
+    fn amd_fsr_get_fsr_script_and_three_dll_check() {
+        // `scripts/get-amd-fsr.ps1` downloads all 3 official AMD FidelityFX DLLs (~85 MB) with pinned SHA-256s.
+        assert!(FETCH_FSR.contains(FSR_FILES[0]));
+        assert!(FETCH_FSR.contains(FSR_FILES[1]));
+        assert!(FETCH_FSR.contains(FSR_UPSCALER_FILE));
+        assert!(FETCH_FSR.contains("AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"));
+        assert!(FETCH_FSR.contains("85 MB"));
+
+        // 2-DLL folder satisfies NVIDIA FSR 3 FG (`has_fsr`) but NOT AMD PC FSR (`has_pc_fsr`).
+        let dir = std::env::temp_dir().join(format!("victory-amd-fsr-dlls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FSR_FILES[0]), b"").unwrap();
+        std::fs::write(dir.join(FSR_FILES[1]), b"").unwrap();
+        assert!(has_fsr(&dir));
+        assert!(!has_pc_fsr(&dir));
+        std::fs::write(dir.join(FSR_UPSCALER_FILE), b"").unwrap();
+        assert!(has_pc_fsr(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amd_fsr_pc_fsr_clears_stale_nvidia_vfg_and_dlss_settings_from_menu() {
+        let mut o = options();
+        o.framegen = Some(2);
+        let mut menu = parse_menu(
+            "VICTORY_MENU_FG_TYPE=auto\r\nVICTORY_DLSS=1\r\nVICTORY_FRAMEGEN=1\r\nVICTORY_VFG_X=2\r\n",
+        );
+        apply_amd_fsr4_choice(&mut o, &mut menu, Some("AMD Radeon RX 9070 XT"));
+        assert_eq!(o.fg_type, "fsr4");
+        let (s, series_s) = settings_for(&o, &menu, None, &[], Some("AMD Radeon RX 9070 XT"), false);
+        assert!(!series_s);
+        assert_eq!(s.get("VICTORY_PC_FSR").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_FSR_FRAMEGEN").map(String::as_str), Some("4"));
+        assert_eq!(s.get("VICTORY_DLSS"), None, "stale VICTORY_DLSS must be cleared on pc_fsr");
+        assert_eq!(s.get("VICTORY_FRAMEGEN"), None, "stale VICTORY_FRAMEGEN must be cleared on pc_fsr");
+        assert_eq!(s.get("VICTORY_VFG_X"), None, "stale VICTORY_VFG_X must not disable AMD FSR 4 FG");
+
+        // Explicit --set override still wins over the stale-menu strip.
+        o.more.push("VICTORY_VFG_X=2".to_owned());
+        let (s, _) = settings_for(&o, &menu, None, &[], Some("AMD Radeon RX 9070 XT"), false);
+        assert_eq!(s.get("VICTORY_VFG_X").map(String::as_str), Some("2"));
+
+        // PowerShell parity checks: play-foxhound.ps1 and play-gta6-framegen.ps1.
+        let foxhound = include_str!("../../../scripts/play-foxhound.ps1");
+        assert!(foxhound.contains("if ($amdCard -and -not $env:VICTORY_AMD_SIZE_HANDLE)"));
+        assert!(foxhound.contains("$fgAsked = $false"));
+        assert!(foxhound.contains("$settings.Remove('VICTORY_VFG_X')"));
+        let fg_script = include_str!("../../../scripts/play-gta6-framegen.ps1");
+        assert!(fg_script.contains("$menuFgType -in 'fsr', 'fsr4'"));
     }
 }

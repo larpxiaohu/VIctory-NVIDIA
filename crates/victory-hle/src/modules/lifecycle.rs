@@ -256,19 +256,7 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             .and_then(parse_window_limit)
             .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
         let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
-        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
-        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
-        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
-        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
-        wm::SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            x,
-            y,
-            width,
-            height,
-            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
-        );
+        enter_borderless(hwnd, RECT { left: x, top: y, right: x + width, bottom: y + height });
         let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
         if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
             spawn_backdrop(hwnd, sw, sh);
@@ -280,6 +268,130 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             stretch,
             "borderless fullscreen applied"
         );
+    }
+}
+
+/// The style bits of a borderless full-screen window: no frame or title
+/// bar, `WS_POPUP`, none of the edge styles. Pure, for testing.
+/// Port of Darner `a917f99` (Darner contributors, GPL-3.0-or-later).
+fn borderless_style(style: u32, ex: u32) -> (u32, u32) {
+    (
+        (style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP,
+        ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE),
+    )
+}
+
+/// The style Alt+Enter goes back to: the one saved before the window was made borderless,
+/// with the window's visibility as it is now. `VICTORY_FULLSCREEN` makes the window borderless
+/// at its creation, before the title shows it, so the saved style had no `WS_VISIBLE`, and
+/// going back hid the window: a white area, gone from the taskbar, the game still running
+/// (#136). Pure, for testing.
+/// Port of Darner `a917f99` (Darner contributors, GPL-3.0-or-later).
+fn restored_style(saved: u32, now: u32) -> u32 {
+    (saved & !wm::WS_VISIBLE) | (now & wm::WS_VISIBLE)
+}
+
+/// What a window was before it was made borderless: Alt+Enter goes back to it.
+struct Windowed {
+    window: usize,
+    style: u32,
+    ex: u32,
+    rect: RECT,
+}
+static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+/// Makes `hwnd` borderless over `area` (screen coordinates), keeping what
+/// it was to go back to.
+///
+/// # Safety
+/// `hwnd` is a window of this thread.
+unsafe fn enter_borderless(hwnd: HWND, area: RECT) {
+    // SAFETY: the caller's window; local out-parameters.
+    unsafe {
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+        let mut rect = RECT::default();
+        wm::GetWindowRect(hwnd, &mut rect);
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+            window: hwnd as usize,
+            style,
+            ex,
+            rect,
+        });
+        let (style, ex) = borderless_style(style, ex);
+        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, style as i32);
+        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, ex as i32);
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Alt+Enter: borderless over the window's monitor, or back to the style and
+/// rectangle it had. The swap chain keeps its size (the title's render
+/// size); the system scales it to the window. Exclusive full screen is not used.
+/// Going back also removes the black backdrop `VICTORY_FULLSCREEN` may have
+/// put behind an aspect-fitted window.
+/// Port of Darner `a917f99` (Darner contributors, GPL-3.0-or-later).
+fn toggle_fullscreen(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    // SAFETY: runs on the window's thread; local structures.
+    unsafe {
+        let saved = {
+            let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+            if windowed.as_ref().is_some_and(|w| w.window == hwnd as usize) {
+                windowed.take()
+            } else {
+                None
+            }
+        };
+        if let Some(saved) = saved {
+            let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
+            if !backdrop.is_null() {
+                wm::DestroyWindow(backdrop);
+            }
+            let now = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, restored_style(saved.style, now) as i32);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, saved.ex as i32);
+            let r = saved.rect;
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+            );
+            capture_mouse(hwnd, true);
+            return;
+        }
+        let mut info: gdi::MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<gdi::MONITORINFO>() as u32;
+        let monitor = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() || gdi::GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        enter_borderless(hwnd, info.rcMonitor);
+        capture_mouse(hwnd, true);
+    }
+}
+
+/// Alt+Enter as the window procedure sees it: the key's down, up or
+/// character message with Alt held (bit 29 of `lparam`). Pure, for testing.
+fn is_alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+    let alt = lparam & (1 << 29) != 0;
+    match message {
+        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP => alt && wparam == VK_RETURN as usize,
+        wm::WM_SYSCHAR => alt && wparam == 0x0d,
+        _ => false,
     }
 }
 
@@ -302,6 +414,30 @@ fn english_input() {
     }
 }
 
+/// Refresh timer for KBM mouse capture / borderless cursor recentering on the window thread.
+const KBM_CAPTURE_TIMER: usize = 0x464F584D;
+
+fn kbm_raw_enabled() -> bool {
+    victory_gpu::mapper::enabled()
+        || victory_gpu::foxhound::enabled()
+        || super::gameinput::mnk::enabled()
+}
+
+/// True when `point` is within `margin` pixels of any edge of `area` (or outside it).
+fn cursor_near_edge(area: &RECT, point: POINT, margin: i32) -> bool {
+    let w = area.right - area.left;
+    let h = area.bottom - area.top;
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let mx = margin.min(w / 4);
+    let my = margin.min(h / 4);
+    point.x <= area.left + mx
+        || point.x >= area.right - mx
+        || point.y <= area.top + my
+        || point.y >= area.bottom - my
+}
+
 #[derive(Default)]
 struct MouseCapture {
     window: usize,
@@ -313,6 +449,9 @@ static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
 fn mouse_input(hwnd: HWND) {
+    if victory_gpu::fast_input() && ensure_raw_input_thread() {
+        return;
+    }
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     if victory_gpu::mapper::enabled() {
         let devices = [
@@ -333,8 +472,122 @@ fn mouse_input(hwnd: HWND) {
     }
 }
 
+/// Dedicated raw-input pump (`VICTORY_INPUT_FAST=1`): receives `WM_INPUT` on a
+/// `HWND_MESSAGE` window owned by its own thread so raw mouse/keyboard deltas
+/// are never stalled behind the title thread's present waits or frame hitches.
+fn ensure_raw_input_thread() -> bool {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let spawned = std::thread::Builder::new()
+            .name("victory-rawinput".into())
+            .spawn(move || {
+                use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+                use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+                const CLASS_NAME: PCWSTR = w!("victory.rawinput");
+                const HWND_MESSAGE: HWND = (-3isize) as HWND;
+                const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+                // SAFETY: message-only window and raw-input registration live on this thread.
+                unsafe {
+                    let wc = wm::WNDCLASSEXW {
+                        cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
+                        style: 0,
+                        lpfnWndProc: Some(raw_input_window_proc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: GetModuleHandleW(std::ptr::null()),
+                        hIcon: std::ptr::null_mut(),
+                        hCursor: std::ptr::null_mut(),
+                        hbrBackground: std::ptr::null_mut(),
+                        lpszMenuName: std::ptr::null(),
+                        lpszClassName: CLASS_NAME,
+                        hIconSm: std::ptr::null_mut(),
+                    };
+                    let _ = wm::RegisterClassExW(&wc);
+                    let hwnd = wm::CreateWindowExW(
+                        0,
+                        CLASS_NAME,
+                        w!(""),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        std::ptr::null_mut(),
+                        GetModuleHandleW(std::ptr::null()),
+                        std::ptr::null(),
+                    );
+                    if hwnd.is_null() {
+                        let _ = tx.send(false);
+                        return;
+                    }
+                    let ok = if victory_gpu::mapper::enabled() {
+                        let devices = [
+                            RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
+                            RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
+                        ];
+                        RegisterRawInputDevices(devices.as_ptr(), 2, size_of::<RAWINPUTDEVICE>() as u32) != 0
+                    } else {
+                        let device = RAWINPUTDEVICE {
+                            usUsagePage: 1,
+                            usUsage: 2,
+                            dwFlags: RIDEV_INPUTSINK,
+                            hwndTarget: hwnd,
+                        };
+                        RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0
+                    };
+                    if !ok {
+                        wm::DestroyWindow(hwnd);
+                        let _ = tx.send(false);
+                        return;
+                    }
+                    tracing::info!("raw input: dedicated message thread started (VICTORY_INPUT_FAST=1)");
+                    let _ = tx.send(true);
+                    let mut msg = std::mem::zeroed::<wm::MSG>();
+                    while wm::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        wm::TranslateMessage(&msg);
+                        wm::DispatchMessageW(&msg);
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false),
+            Err(error) => {
+                tracing::warn!(%error, "raw input: could not spawn dedicated thread; falling back to title window");
+                false
+            }
+        }
+    })
+}
+
+fn foreground_is_ours() -> bool {
+    let mut pid = 0;
+    // SAFETY: plain Win32 foreground query.
+    unsafe { wm::GetWindowThreadProcessId(wm::GetForegroundWindow(), &mut pid) };
+    pid == std::process::id()
+}
+
+extern "system" fn raw_input_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == wm::WM_INPUT {
+        raw_mouse_inner(lparam, true);
+        return 0;
+    }
+    // SAFETY: standard default message processing for our message-only window.
+    unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
 /// Movement of the mouse (and raw keyboard/wheel in mapper mode) from a `WM_INPUT` message.
 fn raw_mouse(lparam: LPARAM) {
+    raw_mouse_inner(lparam, false);
+}
+
+fn raw_mouse_inner(lparam: LPARAM, check_foreground: bool) {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
         RIM_TYPEMOUSE,
@@ -350,11 +603,13 @@ fn raw_mouse(lparam: LPARAM) {
         if victory_gpu::mapper::enabled() {
             // (0x1: MOUSE_MOVE_ABSOLUTE, a tablet or a remote desktop: left alone.)
             if input.header.dwType == RIM_TYPEMOUSE && input.data.mouse.usFlags & 0x1 == 0 {
-                victory_gpu::mapper::mouse_moved(input.data.mouse.lLastX, input.data.mouse.lLastY);
-                if input.data.mouse.Anonymous.Anonymous.usButtonFlags & 0x400 != 0 {
-                    victory_gpu::mapper::wheel(
-                        input.data.mouse.Anonymous.Anonymous.usButtonData as i16,
-                    );
+                if !check_foreground || foreground_is_ours() {
+                    victory_gpu::mapper::mouse_moved(input.data.mouse.lLastX, input.data.mouse.lLastY);
+                    if input.data.mouse.Anonymous.Anonymous.usButtonFlags & 0x400 != 0 {
+                        victory_gpu::mapper::wheel(
+                            input.data.mouse.Anonymous.Anonymous.usButtonData as i16,
+                        );
+                    }
                 }
             } else if input.header.dwType == RIM_TYPEKEYBOARD {
                 let key = input.data.keyboard;
@@ -367,8 +622,21 @@ fn raw_mouse(lparam: LPARAM) {
             return;
         }
         // (0x1: MOUSE_MOVE_ABSOLUTE, a tablet or a remote desktop: left alone.)
-        if input.header.dwType == RIM_TYPEMOUSE && input.data.mouse.usFlags & 0x1 == 0 {
-            crate::modules::gameinput::fox_input::mouse_moved(input.data.mouse.lLastX, input.data.mouse.lLastY);
+        if input.header.dwType == RIM_TYPEMOUSE
+            && input.data.mouse.usFlags & 0x1 == 0
+            && (!check_foreground || foreground_is_ours())
+        {
+            if victory_gpu::foxhound::enabled() {
+                crate::modules::gameinput::fox_input::mouse_moved(
+                    input.data.mouse.lLastX,
+                    input.data.mouse.lLastY,
+                );
+            } else if crate::modules::gameinput::mnk::enabled() {
+                crate::modules::gameinput::mnk::mouse_moved(
+                    input.data.mouse.lLastX,
+                    input.data.mouse.lLastY,
+                );
+            }
         }
     }
 }
@@ -376,10 +644,12 @@ fn raw_mouse(lparam: LPARAM) {
 fn capture_mouse(hwnd: HWND, active: bool) {
     let mapper = victory_gpu::mapper::enabled();
     let fox = victory_gpu::foxhound::enabled();
-    if !mapper && !fox && !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    let mnk = super::gameinput::mnk::enabled();
+    if !mapper && !fox && !mnk && !enabled("VICTORY_MOUSE_CAPTURE") { return; }
     let active = active
         && (!mapper || super::gameinput::mapper_input::mapper_capture())
-        && (!fox || super::gameinput::fox_input::fox_capture());
+        && (!fox || super::gameinput::fox_input::fox_capture())
+        && (!mnk || !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed));
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
@@ -401,13 +671,30 @@ fn capture_mouse(hwnd: HWND, active: bool) {
         area.left += origin.x; area.right += origin.x;
         area.top += origin.y; area.bottom += origin.y;
         if wm::ClipCursor(&area) == 0 { return; }
-        if state.window == 0 {
+        let newly_captured = state.window == 0;
+        if newly_captured {
             state.hidden = 1 + (wm::ShowCursor(0) + 1).max(0);
             for _ in 1..state.hidden { wm::ShowCursor(0); }
         }
-        if state.center != center { state.reference = None; }
+        let center_changed = state.center != center;
+        if center_changed { state.reference = None; }
         state.window = hwnd as usize;
         state.center = center;
+        // In raw-input KBM modes (FoxHound, Mapper, or MNK with WM_INPUT active), keep the
+        // hidden cursor safely centered inside borderless fullscreen windows so it never pins
+        // against screen edges, taskbar auto-hide zones, or monitor seams. SetCursorPos never
+        // emits WM_INPUT, so raw hardware look deltas stay untouched.
+        let raw_kbm = (mapper || fox || (mnk && super::gameinput::mnk::raw_seen()))
+            && !enabled("VICTORY_MOUSE_CAPTURE");
+        if raw_kbm {
+            let mut pt = POINT::default();
+            if newly_captured
+                || center_changed
+                || (wm::GetCursorPos(&mut pt) != 0 && cursor_near_edge(&area, pt, 64))
+            {
+                let _ = wm::SetCursorPos(center.0, center.1);
+            }
+        }
     }
 }
 
@@ -623,7 +910,6 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             }
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
-            capture_mouse(hwnd, true);
             // (`VICTORY_FRONT_AT_START=1`: brought in front once from a console or terminal
             // window, the desktop, a taskbar or no window; from a program only after an F1
             // restart with no input since; on this thread, which owns the window.)
@@ -631,6 +917,13 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             // (`VICTORY_PAD_TAKES_FRONT=1`: from now on a pad's button pressed while another
             // program is in front brings this window in front.)
             pad_front::window_start(hwnd);
+            // Register raw mouse input and arm the capture refresh timer immediately even when
+            // the window's initial WM_ACTIVATE fired inside CreateWindowExW before `hook()`.
+            if kbm_raw_enabled() {
+                mouse_input(hwnd);
+                wm::SetTimer(hwnd, KBM_CAPTURE_TIMER, 250, None);
+            }
+            capture_mouse(hwnd, true);
         }
     }
 }
@@ -883,8 +1176,7 @@ extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     // Refresh capture on the window thread when F1 or a live file edit changes mouse look.
-    const FOX_CAPTURE_TIMER: usize = 0x464F584D;
-    if victory_gpu::mapper::enabled() || victory_gpu::foxhound::enabled() {
+    if kbm_raw_enabled() {
         if matches!(message, wm::WM_KILLFOCUS | wm::WM_NCDESTROY) && victory_gpu::foxhound::modes_enabled() {
             victory_gpu::foxhound::rearm();
         }
@@ -898,10 +1190,10 @@ extern "system" fn window_proc(
             }
             wm::WM_ACTIVATE if wparam & 0xffff != 0 => {
                 mouse_input(hwnd);
-                unsafe { wm::SetTimer(hwnd, FOX_CAPTURE_TIMER, 250, None); }
+                unsafe { wm::SetTimer(hwnd, KBM_CAPTURE_TIMER, 250, None); }
             }
-            wm::WM_TIMER if wparam == FOX_CAPTURE_TIMER => { capture_mouse(hwnd, true); return 0; }
-            wm::WM_ACTIVATE | wm::WM_NCDESTROY => { unsafe { wm::KillTimer(hwnd, FOX_CAPTURE_TIMER); } }
+            wm::WM_TIMER if wparam == KBM_CAPTURE_TIMER => { capture_mouse(hwnd, true); return 0; }
+            wm::WM_ACTIVATE | wm::WM_NCDESTROY => { unsafe { wm::KillTimer(hwnd, KBM_CAPTURE_TIMER); } }
             _ => {}
         }
     }
@@ -963,6 +1255,16 @@ extern "system" fn window_proc(
         wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
         _ => {}
     }
+    // Alt+Enter toggles borderless fullscreen on a top-level window while keeping WS_VISIBLE (#136).
+    // Port of Darner `a917f99` (Darner contributors, GPL-3.0-or-later).
+    if is_alt_enter(message, wparam, lparam) {
+        // Not on key repeat (bit 30), and only for a top-level window.
+        // SAFETY: a plain query on the window of this call.
+        if message == wm::WM_SYSKEYDOWN && lparam & (1 << 30) == 0 && unsafe { wm::GetParent(hwnd) }.is_null() {
+            toggle_fullscreen(hwnd);
+        }
+        return 0;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -985,6 +1287,11 @@ extern "system" fn window_proc(
             // (`VICTORY_FOCUS_REAL=1`, `VICTORY_PAD_TAKES_FRONT=1`: no more checks of a window
             // that is gone, nor tries to bring it in front.)
             let _ = GAME_WINDOW.compare_exchange(hwnd as usize, 0, Ordering::Relaxed, Ordering::Relaxed);
+            let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+            if windowed.as_ref().is_some_and(|w| w.window == hwnd as usize) {
+                windowed.take();
+            }
+            drop(windowed);
             let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
             if !backdrop.is_null() {
                 wm::DestroyWindow(backdrop);
@@ -1466,5 +1773,49 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn going_back_from_borderless_keeps_the_window_shown() {
+        let saved = wm::WS_OVERLAPPEDWINDOW | wm::WS_CLIPSIBLINGS;
+        let now = wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPSIBLINGS;
+        assert_eq!(restored_style(saved, now), saved | wm::WS_VISIBLE);
+        assert_eq!(restored_style(saved | wm::WS_VISIBLE, wm::WS_POPUP), saved);
+    }
+
+    #[test]
+    fn borderless_style_drops_the_frame_and_keeps_the_rest() {
+        let style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+        let ex = wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_APPWINDOW;
+        let (s, e) = borderless_style(style, ex);
+        assert_eq!(s, wm::WS_POPUP | wm::WS_VISIBLE);
+        assert_eq!(e, wm::WS_EX_APPWINDOW);
+    }
+
+    #[test]
+    fn alt_enter_messages_are_recognised() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_RETURN};
+        let alt = 1isize << 29;
+        let ret = VK_RETURN as usize;
+        assert!(is_alt_enter(wm::WM_SYSKEYDOWN, ret, alt));
+        assert!(is_alt_enter(wm::WM_SYSKEYUP, ret, alt));
+        assert!(is_alt_enter(wm::WM_SYSCHAR, 0x0d, alt));
+        assert!(!is_alt_enter(wm::WM_SYSKEYDOWN, ret, 0));
+        assert!(!is_alt_enter(wm::WM_KEYDOWN, ret, alt));
+        assert!(!is_alt_enter(wm::WM_SYSKEYDOWN, VK_F4 as usize, alt));
+    }
+
+    #[test]
+    fn borderless_cursor_near_edge_detects_screen_borders_and_multi_monitor() {
+        let borderless = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        assert!(!cursor_near_edge(&borderless, POINT { x: 1280, y: 720 }, 64));
+        assert!(cursor_near_edge(&borderless, POINT { x: 0, y: 720 }, 64));
+        assert!(cursor_near_edge(&borderless, POINT { x: 2559, y: 720 }, 64));
+        assert!(cursor_near_edge(&borderless, POINT { x: 1280, y: 0 }, 64));
+        assert!(cursor_near_edge(&borderless, POINT { x: 1280, y: 1439 }, 64));
+        let secondary = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert!(!cursor_near_edge(&secondary, POINT { x: -960, y: 540 }, 64));
+        assert!(cursor_near_edge(&secondary, POINT { x: -1, y: 540 }, 64));
+        assert!(cursor_near_edge(&secondary, POINT { x: -1920, y: 540 }, 64));
     }
 }

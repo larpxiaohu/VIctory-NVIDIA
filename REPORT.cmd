@@ -1,5 +1,5 @@
 @echo off
-rem A short report of the last run and this PC, to paste for whoever helps you. ASCII only.
+rem Xiaohu run report: a short report of the last run and this PC, to paste for whoever helps you. ASCII only.
 rem No user name, computer name or folder paths are in it. Also written to victory-report.txt here and put on
 rem the clipboard. The same as PLAY_FRAMEGEN.cmd report, or R at its mode question.
 setlocal

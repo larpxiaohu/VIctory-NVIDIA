@@ -154,6 +154,13 @@ impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
     }
+
+    /// Consumes the readback record and returns its underlying D3D12 readback
+    /// buffer for size-classed pooling once the command list has finished and
+    /// landed.
+    pub(crate) fn into_buffer(self) -> ID3D12Resource {
+        self.buffer
+    }
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.
@@ -213,24 +220,54 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
-/// Once the list has run, tile its texels back into the same title allocation.
-pub(crate) fn land(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+/// Maximum reusable scratch retained on the relay thread under
+/// `VICTORY_RELAY_HITCH_FIX=1` (4 MiB). Larger one-off readbacks shrink
+/// immediately after use so host RAM never bloats.
+const TILED_SCRATCH_CAP: usize = 4 << 20;
+
+thread_local! {
+    static TILED_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_stale(stale_stat: &AtomicU64) {
+    let skipped = stale_stat.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped.is_power_of_two() {
+        tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+    }
+}
+
+/// Core texture readback landing using caller-supplied `tiled` scratch buffer
+/// (length `size = end - at`).
+///
+/// Never takes blocking `MAPPING.read()` (`watch::title_memory_reading()`) or
+/// `TICKETS.lock()`: maps `back.buffer`, runs `Layout::tile` into TLS scratch,
+/// and unmaps with zero locks held, then uses non-blocking
+/// `watch::title_memory_reading_now()` plus `back.ticket.valid` checks before
+/// and after the fault-safe `copy_mapped` (which retries via
+/// `watch::again_after_change`).
+fn land_with_buf(
+    back: &Back,
+    at: usize,
+    size: usize,
+    tiled: &mut [u8],
+    copied_stat: &AtomicU64,
+    stale_stat: &AtomicU64,
+) {
     if !back.ticket.valid.load(Ordering::Acquire) {
-        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-        if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
-        }
+        note_stale(stale_stat);
         return;
     }
-    let (at, end) = back.range();
-    let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    // Keep title bytes the subresources do not cover (lock-free, fault-safe).
+    let since = crate::watch::changes();
+    let read_ok = crate::host::read_into(at as *const u8, tiled)
+        || crate::watch::again_after_change(since, || {
+            !back.ticket.valid.load(Ordering::Acquire) || crate::host::read_into(at as *const u8, tiled)
+        });
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        note_stale(stale_stat);
+        return;
+    }
+    if !read_ok {
         return;
     }
     let mut data = std::ptr::null_mut();
@@ -247,7 +284,7 @@ pub(crate) fn land(back: &Back) {
         let len = pitch * rows as usize * f.Depth as usize;
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+        if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
@@ -257,13 +294,56 @@ pub(crate) fn land(back: &Back) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        note_stale(stale_stat);
+        return;
+    }
+    // Materialize any soft view before taking the non-blocking `MAPPING.try_read()`
+    // guard so `MAPPING.read()` is never held across `materialize()`.
+    crate::watch::materialize(at, size);
+    let reading = crate::watch::title_memory_reading_now();
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        drop(reading);
+        note_stale(stale_stat);
+        return;
+    }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    drop(reading);
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        note_stale(stale_stat);
+        return;
+    }
     // With `VICTORY_ASK_FIRST`: in the journal, after the bytes are in.
     crate::watch::landed_range(at, size);
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+    let copied = copied_stat.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
     }
+}
+
+/// Once the list has run, tile its texels back into the same title allocation.
+pub(crate) fn land(back: &Back) {
+    static COPIED: AtomicU64 = AtomicU64::new(0);
+    static STALE: AtomicU64 = AtomicU64::new(0);
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        note_stale(&STALE);
+        return;
+    }
+    let (at, end) = back.range();
+    let size = end - at;
+    TILED_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.resize(size, 0);
+            land_with_buf(back, at, size, &mut buf[..size], &COPIED, &STALE);
+            if buf.capacity() > TILED_SCRATCH_CAP {
+                buf.clear();
+                buf.shrink_to_fit();
+            }
+        } else {
+            let mut tiled = vec![0u8; size];
+            land_with_buf(back, at, size, &mut tiled, &COPIED, &STALE);
+        }
+    });
 }
 
 
@@ -287,5 +367,17 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ticket_validity_check_does_not_block_on_tickets_or_mapping_locks() {
+        // Hold both `TICKETS` and `MAPPING.write()` (the exact convoy locks from
+        // H03) and verify that reading `ticket.valid` and `title_memory_reading_now()`
+        // returns immediately without deadlocking or blocking.
+        let ticket = track(777, 0x10_000, 0x20_000);
+        let _tickets_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        let _remapping = crate::watch::title_memory_remapping();
+        assert!(ticket.valid.load(Ordering::Acquire));
+        assert!(crate::watch::title_memory_reading_now().is_none());
     }
 }

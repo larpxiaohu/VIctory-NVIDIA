@@ -656,3 +656,86 @@ fn cpu_alloc_timing_bench() {
     println!("  SipHash vs AddressHash (25k):   old={sip_us:.1} us | new={fx_us:.1} us | save={:.1} us ({:.2}x)", sip_us - fx_us, sip_us / fx_us.max(0.1));
     println!("  compare_plan::plan (16 x 120):  old={plan_old_us:.1} us | new={plan_new_us:.1} us | save={:.1} us ({:.2}x)", plan_old_us - plan_new_us, plan_old_us / plan_new_us.max(0.1));
 }
+
+#[test]
+fn bury_async_defaults_off_without_hw_rt_and_on_with_hw_rt() {
+    const CHILD: &str = "VICTORY_BURY_ASYNC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        println!("bury-async={}", super::bury_async_on());
+        return;
+    }
+    let check = |hwrt: Option<&str>, hwrt_bury: Option<&str>, global_bury: Option<&str>| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["bury_async_defaults_off_without_hw_rt_and_on_with_hw_rt", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_HW_RT")
+            .env_remove("VICTORY_HW_RT_BURY_ASYNC")
+            .env_remove("VICTORY_BURY_ASYNC");
+        if let Some(v) = hwrt {
+            cmd.env("VICTORY_HW_RT", v);
+        }
+        if let Some(v) = hwrt_bury {
+            cmd.env("VICTORY_HW_RT_BURY_ASYNC", v);
+        }
+        if let Some(v) = global_bury {
+            cmd.env("VICTORY_BURY_ASYNC", v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let s = String::from_utf8(out.stdout).unwrap();
+        s.lines()
+            .find_map(|l| l.split_once("bury-async=").map(|(_, v)| v.trim()))
+            .expect("child output")
+            .parse::<bool>()
+            .unwrap()
+    };
+    assert!(!check(None, None, None), "non-RT path must stay synchronous when unset");
+    assert!(check(Some("1"), None, None), "VICTORY_HW_RT=1 enables async bury by default");
+    assert!(!check(Some("1"), Some("0"), None), "VICTORY_HW_RT_BURY_ASYNC=0 disables async bury");
+    assert!(check(None, None, Some("1")), "VICTORY_BURY_ASYNC=1 opts in globally");
+    assert!(!check(Some("1"), None, Some("0")), "VICTORY_BURY_ASYNC=0 overrides globally");
+}
+
+#[test]
+fn bury_pool_drops_retired_batch_off_calling_thread() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct DroppedOn {
+        done: Arc<(Mutex<Option<std::thread::ThreadId>>, Condvar)>,
+    }
+    impl Drop for DroppedOn {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.done;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+            cv.notify_all();
+        }
+    }
+
+    let caller = std::thread::current().id();
+    let done = Arc::new((Mutex::new(None), Condvar::new()));
+    super::drop_retired_async(vec![super::Retired::Any(Box::new(DroppedOn { done: done.clone() }))]);
+    let (lock, cv) = &*done;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = cv
+        .wait_timeout_while(guard, std::time::Duration::from_secs(5), |id| id.is_none())
+        .unwrap_or_else(|e| e.into_inner());
+    let dropped_on = guard.expect("victory-bury dropped the batch");
+    assert_ne!(dropped_on, caller, "retired objects must drop off the calling thread");
+}
+
+#[test]
+fn rt_stalls_v2_spare_pressure_floor_preserves_non_rt_and_protects_rt() {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    // >= 8 GiB free keeps SPARE_MOST (128 MiB) in both modes.
+    assert_eq!(super::spare_pressure_floor_for(8 * GIB, false, None), 128 * MIB);
+    assert_eq!(super::spare_pressure_floor_for(8 * GIB, true, None), 128 * MIB);
+    // Non-RT < 8 GiB free drains to 0 (100% invariant) unless explicitly opted in.
+    assert_eq!(super::spare_pressure_floor_for(4 * GIB, false, None), 0);
+    assert_eq!(super::spare_pressure_floor_for(4 * GIB, false, Some("1")), 16 * MIB);
+    // RT < 8 GiB & >= 2 GiB keeps 16 MiB hot floor unless rolled back with =0.
+    assert_eq!(super::spare_pressure_floor_for(4 * GIB, true, None), 16 * MIB);
+    assert_eq!(super::spare_pressure_floor_for(4 * GIB, true, Some("0")), 0);
+    // Critically low RAM (< 2 GiB free) always drains to 0 for OOM safety.
+    assert_eq!(super::spare_pressure_floor_for(1 * GIB, true, None), 0);
+}

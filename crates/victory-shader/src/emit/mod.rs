@@ -90,6 +90,8 @@ mod diff_tests;
 mod filter3d_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+#[cfg(all(test, windows))]
+mod rayquery_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lds;
@@ -127,14 +129,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{amd_size_handle, host_settings, ScrubReplacement, scrub_replacement, reader_indexes, sampled_marks_on, set_host_max_wave, set_host_rdna, with_program};
+pub use lower::{amd_size_handle, exact64_key, host_settings, reflect_shaders, ScrubReplacement, scrub_replacement, reader_indexes, sampled_marks_on, set_host_max_wave, set_host_rdna, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
     MARK_BUFFER_DWORDS, MARK_DWORDS, MARK_OFFSET_BITS, MARK_PIECE_BYTES, MARK_PIECE_SHIFT, MARK_SINK, MARK_SINK_DWORDS, MARK_SINK_ENTRY, MARK_UNIT_SHIFT,
     MARK_VIEW_DWORDS, MARKS_CHECK_SWITCH, MARKS_HONOUR_SWITCH, MarkReport, SLOT_MARK_VIEWS, SLOT_WRITTEN, USER_MARK_VIEWS_LAST, USER_VIEW_MARK,
     WRITE_MARKS_SWITCH, mark_entry_words, mark_index,
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -317,6 +319,108 @@ pub fn bvh_miss_shade() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS_SHADE").is_some_and(|v| v == "1"))
 }
 
+/// Whether a ray's node test misses every node: `VICTORY_BVH_MISS=1` with
+/// `VICTORY_BVH_BUILDER` off, or always with hardware ray tracing ([`hw_rt`]).
+pub fn bvh_miss() -> bool {
+    lower::intersect::bvh_miss()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT=1` (off by default): hardware ray tracing (DXR 1.1).
+/// The console's traversal loops of the title's ray-tracing compute programs
+/// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
+/// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
+/// (`lower/rayquery.rs`); loops left unlifted miss every node ([`bvh_miss`]).
+/// Part of the translation: the shader cache keys on it. (Ported from Darner
+/// `f3840d7` / Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c/61e389e0; original by
+/// dakisback2 85b0b11b, ecc49d5b and 72f8316a.)
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT_LIFT=0` (diagnostic; unset or any other value: loops are
+/// lifted): with [`hw_rt`], no traversal loop is lifted to `RayQuery`, so
+/// every ray takes the software walk's forced miss ([`bvh_miss`]), while the
+/// host keeps all structure building. Isolates TDRs in structure building
+/// from lifted traversal.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+/// Pure decision for [`hwrt_min_t`], for unit testing.
+pub(crate) fn hwrt_min_t_for(
+    min_t_env: Option<&std::ffi::OsStr>,
+    rt_shadow_fix_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    let is_one = |v: Option<&std::ffi::OsStr>| {
+        v.and_then(|s| s.to_str()).is_some_and(|s| s.trim() == "1")
+    };
+    is_one(min_t_env) || is_one(rt_shadow_fix_env)
+}
+
+/// Whether `RayQuery` running-minimum candidate distance accumulators are
+/// clamped to `CommittedRayT` (`VICTORY_HWRT_MIN_T=1` or
+/// `VICTORY_RT_SHADOW_FIX=1`, off by default; Darner `33ceb0a`).
+/// Part of the translation under [`hw_rt`]: the shader cache keys on it.
+pub fn hwrt_min_t() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        hwrt_min_t_for(
+            std::env::var_os("VICTORY_HWRT_MIN_T").as_deref(),
+            std::env::var_os("VICTORY_RT_SHADOW_FIX").as_deref(),
+        )
+    })
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`).
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others keep the software walk).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
+}
+
 /// Pure decision for [`bvh_no_hit`], for testing.
 /// `VICTORY_TREE_CULL=1`: the trees' instance culling
 /// (`InstanceCulling:CS_Tree_BatchCull`, its `_ImposterOnly`, `_ValidateInst` and
@@ -399,6 +503,90 @@ pub(crate) fn with_lds_proofs<T>(on: bool, f: impl FnOnce() -> T) -> T {
         }
     }
     let _reset = Reset(LDS_PROOFS_FOR_TESTS.with(|c| c.replace(Some(on))));
+    f()
+}
+
+/// `VICTORY_PACKED_TEXEL_STORE=1` (off when unset): emits a 32-bit integer
+/// `textureStore.i32` when an `image_store` writes one bit-assembled word to
+/// all four channels (upstream `033c372` by `Saul5662`: R9G9B9E5 packed into
+/// `R32_UINT` in TAA resolve, where bits matching float NaN turned to 0 on
+/// NVIDIA through a float store). Part of the translation, so the shader cache
+/// keys on it while it is on.
+pub fn packed_texel_store() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PACKED_TEXEL_STORE_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| packed_texel_store_for(std::env::var_os("VICTORY_PACKED_TEXEL_STORE").as_deref()))
+}
+
+pub(crate) fn packed_texel_store_for(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PACKED_TEXEL_STORE_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`packed_texel_store`] answering `on` on this thread.
+#[cfg(test)]
+pub(crate) fn with_packed_texel_store<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PACKED_TEXEL_STORE_FOR_TESTS.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(PACKED_TEXEL_STORE_FOR_TESTS.with(|c| c.replace(Some(on))));
+    f()
+}
+
+/// `VICTORY_NAN_SCRUB_STRICT=1` (off when unset): hardens NaN/Inf scrubbing
+/// and HDR clamping against black-and-white strobes on NVIDIA:
+/// 1. Replaces `scrub_nan`'s fast-math-foldable `fcmp uge(fabs(f), +inf)` with
+///    non-foldable integer bit classification `(bits & 0x7FFF_FFFF) >= 0x7F80_0000`.
+/// 2. Fixes `clamp_hdr` so leaked NaNs map to `0.0` instead of `+65024.0`
+///    (eliminating blinding white strobes) and clamps finite outputs to
+///    `[-64512.0, 64512.0]` (finite in both FP16 and `R11G11B10_FLOAT` blue).
+/// 3. Clamps finite `textureStore.f32` UAV outputs to `[-64512.0, 64512.0]` via
+///    integer bit range check (preventing `R11G11B10_FLOAT` `+Inf` overflow
+///    without disturbing small integer bit patterns).
+/// 4. Scrubs and clamps typed float `bufferStore.f32` UAV stores when
+///    `integer_view` proves a non-integer view (after SmXme `2c9fbd4` /
+///    Neptune-VE `cool_fox`, GPL-3.0-or-later), leaving integer views and
+///    face-network halves untouched.
+///
+/// Keyed in the shader cache only when enabled so default caches stay valid.
+pub fn nan_scrub_strict() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NAN_SCRUB_STRICT_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| nan_scrub_strict_for(std::env::var_os("VICTORY_NAN_SCRUB_STRICT").as_deref()))
+}
+
+pub(crate) fn nan_scrub_strict_for(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NAN_SCRUB_STRICT_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`nan_scrub_strict`] answering `on` on this thread.
+#[cfg(test)]
+pub(crate) fn with_nan_scrub_strict<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NAN_SCRUB_STRICT_FOR_TESTS.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(NAN_SCRUB_STRICT_FOR_TESTS.with(|c| c.replace(Some(on))));
     f()
 }
 
@@ -631,6 +819,9 @@ pub struct HostShader {
     /// What write marks cover (all zero, not complete, when translated
     /// without them).
     pub marks: MarkReport,
+    /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
+    /// without any).
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -1032,6 +1223,36 @@ fn emit_once(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        // `VICTORY_EXACT64` (off when unset unless activated via `VICTORY_REFLECT_SHADERS=1`;
+        // ported from Darner `EXACT64` + `c897396` + `ca229e8`): folds reflection computes
+        // (`71883e40620a567a`, `7168dd781ca7efb9`, and `34992f2b65a789a5` with RT) with
+        // ordered (read-coalesced) LDS (`with_exact_lds`) instead of falling back to
+        // approximate / skip-stripped wave32 forms.
+        match lower::exact64_action() {
+            lower::Exact64Action::None => {}
+            lower::Exact64Action::Fold => {
+                let r = lower::with_exact_lds(|| folded(c, native, why));
+                if why {
+                    match &r {
+                        Ok(_) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): wave Some(32)"),
+                        Err(e) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): {e}"),
+                    }
+                }
+                return r.map_err(|_| ShaderError::Unsupported {
+                    offset: 0,
+                    what: "no wave32 lowering for this wave64 program",
+                });
+            }
+            lower::Exact64Action::Refuse => {
+                if why {
+                    eprintln!("WAVE64-RETRY refused (VICTORY_EXACT64 without ray tracing)");
+                }
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "no wave32 lowering for this wave64 program",
+                });
+            }
+        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -1362,6 +1583,29 @@ const IRRADIANCE_SHADE: [[u8; 16]; 2] = [
 
 fn irradiance_kernel(on: bool, digest: &[u8; 16]) -> bool {
     on && IRRADIANCE_SHADE.contains(digest)
+}
+
+#[cfg(test)]
+#[test]
+fn exact64_opt_in_and_hash_selection() {
+    use lower::{Exact64Action, exact64_action_for, exact64_list_for};
+    assert!(exact64_list_for(None, false, false).is_none());
+    assert!(exact64_list_for(Some("0"), true, true).is_none());
+    assert!(exact64_list_for(Some(""), true, true).is_none());
+    assert!(exact64_list_for(Some("rt"), false, false).is_none(), "rt must stay off without HW_RT");
+    let rt_list = exact64_list_for(Some("rt"), true, false).expect("rt list under HW_RT");
+    for h in [
+        "71883e40620a567a",
+        "7168dd781ca7efb9",
+        "34992f2b65a789a5",
+        "0ffd3b911e35e7d0",
+        "4031c6c05fa7ec48",
+        "3c9d23fa83d63d43",
+        "0a5d4f9047b3dce4",
+    ] {
+        assert_eq!(exact64_action_for(h, Some(&rt_list)), Exact64Action::Fold, "{h}");
+    }
+    assert_eq!(exact64_action_for("deadbeefcafebabe", Some(&rt_list)), Exact64Action::None);
 }
 
 #[cfg(test)]
@@ -2003,6 +2247,7 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         marks: l.marks,
+        ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
 }
@@ -2905,6 +3150,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             marks: Default::default(),
+            ray_queries: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2918,6 +3164,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 marks: Default::default(),
+                ray_queries: Default::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3528,6 +3775,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             marks: Default::default(),
+            ray_queries: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3670,6 +3918,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             marks: Default::default(),
+            ray_queries: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -3818,6 +4067,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 marks: Default::default(),
+                ray_queries: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -4077,6 +4327,28 @@ mod barycentric_tests {
         validate(&shader);
     }
 
+    #[test]
+    fn rt_flicker_nan_scrub_strict_pixel_clamp_hdr_dxil() {
+        use std::ffi::OsStr;
+        assert!(!nan_scrub_strict_for(None));
+        assert!(!nan_scrub_strict_for(Some(OsStr::new(""))));
+        assert!(!nan_scrub_strict_for(Some(OsStr::new("0"))));
+        assert!(nan_scrub_strict_for(Some(OsStr::new("1"))));
+
+        // Minimal pixel shader exporting an unclamped float colour (v0 = NaN, v1 = 65536.0) to mrt0.
+        let words = [
+            0x7E00_02FF, 0x7FC0_0000, // v_mov_b32 v0, qNaN
+            0x7E02_02FF, 0x4780_0000, // v_mov_b32 v1, 65536.0 (> R11G11B10 B max 64512)
+            0xF800_180F, 0x0101_0000, // exp mrt0 v0, v0, v1, v1 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        let off = with_nan_scrub_strict(false, || pixel(&words, 0).expect("pixel off"));
+        let on = with_nan_scrub_strict(true, || pixel(&words, 0).expect("pixel on"));
+        validate(&off);
+        validate(&on);
+        assert_ne!(off.dxil, on.dxil, "VICTORY_NAN_SCRUB_STRICT=1 must alter clamp_hdr/scrub_nan DXIL");
+    }
+
     /// The translation's `SFI0` features and `ISG1` rows.
     fn parts(shader: &HostShader) -> (u64, Vec<SigElement>) {
         let c = Container::parse(&shader.dxil).unwrap();
@@ -4235,6 +4507,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             marks: Default::default(),
+            ray_queries: Default::default(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -4502,5 +4775,267 @@ mod lds_proofs_tests {
             assert!(lds_commute(), "the outer value comes back");
             assert!(!with_lds_proofs(false, lds_proofs), "the two switches are apart");
         });
+    }
+}
+
+#[cfg(test)]
+mod reflect_shaders_tests {
+    use super::lower::{
+        EXACT64_FOR_TESTS, Exact64Action, REFLECT_SHADERS_FOR_TESTS, exact64_action,
+        exact64_action_for, exact64_key, exact64_list_for, reflect_shaders, with_exact_lds,
+    };
+    use super::{folded, set_host_max_wave, with_program};
+    use crate::dxbc::Container;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+    fn with_reflect_shaders<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REFLECT_SHADERS_FOR_TESTS.set(self.0);
+            }
+        }
+        let _reset = Reset(REFLECT_SHADERS_FOR_TESTS.replace(Some(on)));
+        f()
+    }
+
+    fn with_exact64<R>(val: Option<&str>, rt_on: bool, reflect_on: bool, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<Option<Vec<String>>>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                EXACT64_FOR_TESTS.with(|c| *c.borrow_mut() = self.0.take());
+            }
+        }
+        let parsed = exact64_list_for(val, rt_on, reflect_on);
+        let prev = EXACT64_FOR_TESTS.with(|c| c.borrow_mut().replace(parsed));
+        let _reset = Reset(prev);
+        f()
+    }
+
+    #[test]
+    fn reflect_shaders_exact64_parsing_and_actions() {
+        // Default off: both unset.
+        assert_eq!(exact64_list_for(None, false, false), None);
+        assert_eq!(exact64_list_for(Some(""), false, false), None);
+        assert_eq!(exact64_list_for(Some("0"), false, false), None);
+        assert_eq!(exact64_list_for(Some("1"), false, false), Some(vec![]));
+        assert_eq!(
+            exact64_list_for(Some("71883E40, 7168dd78+"), false, false),
+            Some(vec!["71883e40".to_owned(), "7168dd78".to_owned()])
+        );
+        // `VICTORY_REFLECT_SHADERS=1` activates `auto` when `VICTORY_EXACT64` is unset,
+        // while explicit `VICTORY_EXACT64=0` still disables it.
+        let no_rt = exact64_list_for(None, false, true);
+        assert_eq!(
+            no_rt,
+            Some(vec!["71883e40620a567a".to_owned(), "7168dd781ca7efb9".to_owned()])
+        );
+        assert_eq!(exact64_list_for(None, true, true), Some(vec![]));
+        assert_eq!(exact64_list_for(Some("0"), false, true), None);
+        assert_eq!(exact64_list_for(Some("auto"), false, false), no_rt);
+        assert_eq!(exact64_list_for(Some("auto"), true, false), Some(vec![]));
+
+        for h in ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a789a5", "deadbeef00000000"] {
+            assert_eq!(exact64_action_for(h, None), Exact64Action::None);
+        }
+        assert_eq!(exact64_action_for("71883e40620a567a", no_rt.as_deref()), Exact64Action::Fold);
+        assert_eq!(exact64_action_for("7168dd781ca7efb9", no_rt.as_deref()), Exact64Action::Fold);
+        assert_eq!(exact64_action_for("34992f2b65a789a5", no_rt.as_deref()), Exact64Action::Refuse);
+        assert_eq!(exact64_action_for("deadbeef00000000", no_rt.as_deref()), Exact64Action::None);
+
+        let all: &[String] = &[];
+        assert_eq!(exact64_action_for("71883e40620a567a", Some(all)), Exact64Action::Fold);
+        assert_eq!(exact64_action_for("7168dd781ca7efb9", Some(all)), Exact64Action::Fold);
+        assert_eq!(exact64_action_for("34992f2b65a789a5", Some(all)), Exact64Action::Fold);
+        assert_eq!(exact64_action_for("deadbeef00000000", Some(all)), Exact64Action::None);
+
+        with_exact64(None, false, false, || assert_eq!(exact64_key(), None));
+        with_exact64(Some("0"), false, true, || assert_eq!(exact64_key(), None));
+        with_exact64(None, false, true, || {
+            assert_eq!(exact64_key().as_deref(), Some("71883e40620a567a,7168dd781ca7efb9"));
+            with_program("34992f2b65a789a5", || assert_eq!(exact64_action(), Exact64Action::Refuse));
+        });
+        with_exact64(None, true, true, || {
+            assert_eq!(exact64_key().as_deref(), Some("1"));
+            with_program("34992f2b65a789a5", || assert_eq!(exact64_action(), Exact64Action::Fold));
+        });
+        with_reflect_shaders(true, || assert!(reflect_shaders()));
+        with_reflect_shaders(false, || assert!(!reflect_shaders()));
+    }
+
+    fn cs_store_program(words: &[u32], vgprs: u16, lds_dwords: u32, wave64: bool) -> NativeProgram {
+        let lds_blocks = lds_dwords.div_ceil(128);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                threads: [64, 1, 1],
+                rsrc2: (lds_blocks << 15) | (1 << 1),
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn emit_native(native: &NativeProgram) -> super::HostShader {
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+        let st = crate::structure::structure(&p).expect("structure");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let io = crate::io::raise(&p, native).expect("io");
+        let c = Container {
+            version: (1, 0),
+            parts: vec![],
+            digest: [0; 16],
+        };
+        super::emit(&c, native, &p, &st, &io, &res).expect("emit")
+    }
+
+    /// Direct vector bit-assembly, scalar bit-assembly (`s_or_b32`), and
+    /// constant `-1` (`0xFFFF_FFFF`) 4-channel `image_store`s all route to
+    /// `textureStore.i32` when `VICTORY_REFLECT_SHADERS=1`, and stay untouched
+    /// when off.
+    #[test]
+    fn reflect_shaders_packed_scalar_and_neg1_image_stores() {
+        set_host_max_wave(32);
+        // 1) Scalar bit-assembly `s_or_b32 s2, s0, 1` -> `v_mov_b32 v2..v5, s2` -> `image_store`
+        let scalar_words = [
+            0xBE81_0380u32, // s_mov_b32 s1, 0
+            0xF40C_0200,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[0:1], 0
+            0x8802_8100, // s_or_b32 s2, s0, 1
+            0x7E04_0202, // v_mov_b32 v2, s2
+            0x7E06_0202, // v_mov_b32 v3, s2
+            0x7E08_0202, // v_mov_b32 v4, s2
+            0x7E0A_0202, // v_mov_b32 v5, s2
+            0x7E0C_0300, // v_mov_b32 v6, v0
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0xF020_1F08,
+            0x0002_0206, // image_store v[2:5], v[6:7], s[8:15] dmask:0xf 2D
+            0xBF81_0000, // s_endpgm
+        ];
+        // 2) Replicated `-1` (`0xFFFF_FFFF`) sentinel -> `v_mov_b32 v2..v5, -1` -> `image_store`
+        let neg1_words = [
+            0xBE81_0380u32, // s_mov_b32 s1, 0
+            0xF40C_0200,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[0:1], 0
+            0x7E04_02C1, // v_mov_b32 v2, -1
+            0x7E06_02C1, // v_mov_b32 v3, -1
+            0x7E08_02C1, // v_mov_b32 v4, -1
+            0x7E0A_02C1, // v_mov_b32 v5, -1
+            0x7E0C_0300, // v_mov_b32 v6, v0
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0xF020_1F08,
+            0x0002_0206, // image_store v[2:5], v[6:7], s[8:15] dmask:0xf 2D
+            0xBF81_0000, // s_endpgm
+        ];
+        for (label, words) in [("scalar_bitpack", &scalar_words[..]), ("const_neg1", &neg1_words[..])] {
+            let native = cs_store_program(words, 8, 0, false);
+            let off = with_reflect_shaders(false, || emit_native(&native));
+            let on = with_reflect_shaders(true, || emit_native(&native));
+            assert_ne!(off.dxil, on.dxil, "{label}: expected textureStore.i32 routing when ON");
+            let off_again = with_reflect_shaders(false, || emit_native(&native));
+            assert_eq!(off.dxil, off_again.dxil, "{label}: off path must be deterministic");
+        }
+    }
+
+    /// Mixed-Phi `image_store` (Branch A packs `v_or_b32` into `0x20`, Branch B
+    /// keeps float RGB into `0x00`, joining at a shared `image_store`, matching
+    /// `CS_TemporalResolve2_Opaque_FrameStatistics` & `CS_TemporalResolve2_Water`)
+    /// splits cleanly into `textureStore.i32` + `textureStore.f32` under
+    /// `VICTORY_REFLECT_SHADERS=1`.
+    #[test]
+    fn reflect_shaders_mixed_phi_image_store_splits_cleanly() {
+        set_host_max_wave(32);
+        let words = [
+            0xBE81_0380u32, // 0: s_mov_b32 s1, 0
+            0x7E04_02F2,    // 1: v_mov_b32 v2, 1.0
+            0x7E06_02F0,    // 2: v_mov_b32 v3, 0.5
+            0x7E08_0280,    // 3: v_mov_b32 v4, 0
+            0x7E0A_0280,    // 4: v_mov_b32 v5, 0
+            0xBF06_8000,    // 5: s_cmp_eq_u32 s0, 0
+            0xBF85_0007,    // 6: s_cbranch_scc1 +7 -> word 14 (float arm)
+            // Packed arm (words 7..13):
+            0xF40C_0200,
+            0xFA00_0020,    // 7-8: s_load_dwordx8 s[8:15], s[0:1], 0x20
+            0x3804_0081,    // 9: v_or_b32 v2, 1, v0
+            0x7E06_0302,    // 10: v_mov_b32 v3, v2
+            0x7E08_0302,    // 11: v_mov_b32 v4, v2
+            0x7E0A_0302,    // 12: v_mov_b32 v5, v2
+            0xBF82_0003,    // 13: s_branch +3 -> word 17 (join)
+            // Float arm (words 14..16):
+            0xF40C_0200,
+            0xFA00_0000,    // 14-15: s_load_dwordx8 s[8:15], s[0:1], 0x00
+            0x7E0A_0280,    // 16: v_mov_b32 v5, 0
+            // Join (words 17..21):
+            0x7E0C_0300,    // 17: v_mov_b32 v6, v0
+            0x7E0E_0280,    // 18: v_mov_b32 v7, 0
+            0xF020_1F08,
+            0x0002_0206,    // 19-20: image_store v[2:5], v[6:7], s[8:15] dmask:0xf 2D
+            0xBF81_0000,    // 21: s_endpgm
+        ];
+        let native = cs_store_program(&words, 8, 0, false);
+        let off = with_program("71883e40620a567a", || {
+            with_reflect_shaders(false, || emit_native(&native))
+        });
+        let on = with_program("71883e40620a567a", || {
+            with_reflect_shaders(true, || emit_native(&native))
+        });
+        assert_ne!(off.dxil, on.dxil, "mixed-Phi store must emit split i32/f32 path when ON");
+        // Split adds the packed i32 handle & branch, so DXIL must be larger than the unsplit store.
+        assert!(on.dxil.len() > off.dxil.len());
+    }
+
+    /// `with_exact_lds` emits ordered LDS barriers on a folded wave64 program
+    /// and coalesces consecutive straight-line `ds_read_b32` accesses.
+    #[test]
+    fn reflect_shaders_exact64_ordered_lds_coalesces_consecutive_reads() {
+        set_host_max_wave(32);
+        let words = [
+            0xBE81_0380u32, // s_mov_b32 s1, 0
+            0xF40C_0200,
+            0xFA00_0000,    // s_load_dwordx8 s[8:15], s[0:1], 0
+            0x3402_0082,    // v_lshlrev_b32 v1, 2, v0
+            0xD834_0000,
+            0x0000_0001,    // ds_write_b32 v1, v0
+            0xD8D8_0000,
+            0x0200_0001,    // ds_read_b32 v2, v1
+            0xD8D8_0000,
+            0x0300_0001,    // ds_read_b32 v3, v1
+            0xD8D8_0000,
+            0x0400_0001,    // ds_read_b32 v4, v1
+            0x7E0A_0280,    // v_mov_b32 v5, 0
+            0x7E0C_0300,    // v_mov_b32 v6, v0
+            0x7E0E_0280,    // v_mov_b32 v7, 0
+            0xF020_1F08,
+            0x0002_0206,    // image_store v[2:5], v[6:7], s[8:15] dmask:0xf 2D
+            0xBF81_0000,    // s_endpgm
+        ];
+        let native = cs_store_program(&words, 8, 64, true);
+        let c = Container {
+            version: (1, 0),
+            parts: vec![],
+            digest: [0; 16],
+        };
+        let plain = folded(&c, &native, false).expect("plain fold");
+        let exact = with_exact_lds(|| folded(&c, &native, false)).expect("exact fold");
+        assert_ne!(plain.dxil, exact.dxil, "with_exact_lds must add ordering barriers");
     }
 }

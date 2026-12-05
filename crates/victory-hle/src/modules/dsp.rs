@@ -27,6 +27,11 @@ use crate::{HleModule, hle_export};
 
 mod convolve;
 
+#[cfg(test)]
+pub(crate) fn bench_convolve_pair() -> (f64, f64) {
+    convolve::bench_convolve_pair()
+}
+
 /// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=0`: not).
 fn convolve_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

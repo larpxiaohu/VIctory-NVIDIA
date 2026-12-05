@@ -162,7 +162,21 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        let found = host_override(module, name).unwrap_or_else(|| {
+            let addr = host::get_proc_address(module, name);
+            #[cfg(windows)]
+            if crate::fast::enabled() && !addr.is_null() && (name as usize) >= 0x1_0000 {
+                // SAFETY: non-ordinal name from title is NUL-terminated.
+                if let Ok(sym) = unsafe { CStr::from_ptr(name.cast()) }.to_str() {
+                    let wrapped = crate::fast::spin::import(sym, addr as usize);
+                    if wrapped != addr as usize {
+                        return wrapped as *mut c_void;
+                    }
+                }
+            }
+            addr
+        });
+        return title_export(module, name, found);
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -182,6 +196,26 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
             std::ptr::null_mut()
         }
     }
+}
+
+/// An export of one of the title's own DLLs, looked up by name, as the
+/// loader binds an import of it: the FidelityFX interposer (DLSS / PC FSR)
+/// sees it too, not only imports (ported from Darner, GPL-3.0-or-later).
+fn title_export(module: *mut c_void, name: *const u8, found: *mut c_void) -> *mut c_void {
+    if found.is_null() || (name as usize) < 0x1_0000 {
+        return found;
+    }
+    let Some(dll) = runtime::image_path(module as usize)
+        .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+    else {
+        return found;
+    };
+    let symbol = narrow(name);
+    #[cfg(windows)]
+    let address = super::fidelityfx::wrap(&dll, &symbol, found as usize);
+    #[cfg(not(windows))]
+    let address = found as usize;
+    address as *mut c_void
 }
 
 /// What a host module's `name` (or ordinal) is bound to at import binding
@@ -483,19 +517,103 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     let max = priority_max();
     let given = held_at(base, max);
     if max.is_some() {
-        static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-        if !asked.contains(&priority) {
-            asked.push(priority);
-            tracing::info!(
-                asked = priority,
-                given,
-                "a title thread asks for this priority (logged once per value)"
-            );
+        if crate::fast::enabled() && (-16..=47).contains(&priority) {
+            static ASKED_BITS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let bit = 1u64 << (priority + 16) as u32;
+            if ASKED_BITS.load(std::sync::atomic::Ordering::Relaxed) & bit == 0
+                && ASKED_BITS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0
+            {
+                tracing::info!(
+                    asked = priority,
+                    given,
+                    "a title thread asks for this priority (logged once per value)"
+                );
+            }
+        } else {
+            static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+            let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            if !asked.contains(&priority) {
+                asked.push(priority);
+                tracing::info!(
+                    asked = priority,
+                    given,
+                    "a title thread asks for this priority (logged once per value)"
+                );
+            }
         }
     }
     // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
+    let ok = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) };
+    if ok != 0 && crate::fast::enabled() {
+        crate::fast::bump_priority_epoch();
+    }
+    ok
+}
+
+/// Intercepts the Xbox title's `SetThreadGroupAffinity` calls when opt-in
+/// `VICTORY_HYBRID_PCORE=1` is enabled (100% pass-through when unset or on
+/// homogeneous desktop CPUs).
+///
+/// The Xbox Series X title pins its worker pools to console processors `0..13`
+/// (`0x3FFF`). On hybrid laptops (e.g. Intel Core Ultra 9 185H: 6P/12T on
+/// `0..11` + 8E on `12..19` + 2 LP-E on `20..21`), raw console masks lock all
+/// title threads onto `0..13` while leaving E-cores `14..19` completely idle at
+/// 0%. Remapping multi-core worker pools onto all compute-tile E-cores (while
+/// keeping single-core pins on one dedicated core and never touching LP-E)
+/// unlocks the idle E-cores and relieves P-core SMT contention.
+#[cfg(windows)]
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    use victory_gpu::TitleAffinityMode;
+    use windows_sys::Win32::System::Threading::{
+        GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
+    };
+
+    if affinity.is_null() || !victory_gpu::hybrid_pcore_enabled() {
+        // SAFETY: forwarding the title's arguments unchanged.
+        return unsafe { host_set(thread, affinity, previous) };
+    }
+    match victory_gpu::hybrid_title_affinity_mode() {
+        TitleAffinityMode::Keep => {
+            // SAFETY: forwarding the title's arguments unchanged.
+            unsafe { host_set(thread, affinity, previous) }
+        }
+        TitleAffinityMode::Free => {
+            if !previous.is_null() {
+                // SAFETY: valid handle and out pointer from the title.
+                return unsafe { GetThreadGroupAffinity(thread, previous) };
+            }
+            1
+        }
+        TitleAffinityMode::Remap => {
+            // SAFETY: checked non-null; the title passes a readable GROUP_AFFINITY.
+            let mut asked = unsafe { *affinity };
+            if asked.Group == 0 {
+                let raw = asked.Mask;
+                let mapped = victory_gpu::remap_title_affinity_mask(raw);
+                if mapped != 0 && mapped != raw {
+                    static LOGGED: std::sync::Mutex<Vec<(usize, usize)>> =
+                        std::sync::Mutex::new(Vec::new());
+                    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+                    if logged.len() < 64 && !logged.contains(&(raw, mapped)) {
+                        logged.push((raw, mapped));
+                        tracing::info!(
+                            asked = format_args!("{raw:#x}"),
+                            given = format_args!("{mapped:#x}"),
+                            "VICTORY_HYBRID_PCORE: remapped title thread group affinity (logged once per mask)"
+                        );
+                    }
+                    asked.Mask = mapped;
+                }
+            }
+            // SAFETY: forwarding the title's thread handle and our remapped affinity copy.
+            unsafe { host_set(thread, &asked, previous) }
+        }
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -506,6 +624,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -535,6 +654,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            #[cfg(windows)]
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -965,5 +1086,32 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_thread_group_affinity_is_exported_and_safe() {
+        use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadGroupAffinity};
+
+        assert_eq!(
+            crate::registry::lookup(
+                "api-ms-win-core-processtopology-l1-1-0.dll",
+                "SetThreadGroupAffinity"
+            ),
+            Some(SetThreadGroupAffinity as *const () as usize)
+        );
+        std::thread::spawn(|| {
+            // SAFETY: plain query/set on our own test thread.
+            unsafe {
+                let mut cur = GROUP_AFFINITY::default();
+                assert_ne!(GetThreadGroupAffinity(GetCurrentThread(), &mut cur), 0);
+                let mut prev = GROUP_AFFINITY::default();
+                assert_ne!(SetThreadGroupAffinity(GetCurrentThread(), &cur, &mut prev), 0);
+                assert_eq!(prev.Mask, cur.Mask);
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

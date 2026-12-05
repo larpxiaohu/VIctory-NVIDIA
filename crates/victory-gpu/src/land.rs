@@ -55,6 +55,13 @@ pub(crate) fn mt_pool_threads(hw: usize, min_floor: usize) -> usize {
     (hw / 2).min(12).max(min_floor.min(hw)).max(1)
 }
 
+/// Default landing thread count when neither `VICTORY_LAND_THREADS` nor
+/// `VICTORY_COPIES_MT=1` is specified: scales with 3/8 of hardware threads
+/// up to 6 so 8c/16t live gameplay matches the 6-thread benchmark pool.
+pub(crate) fn default_land_threads(hw: usize) -> usize {
+    (hw * 3 / 8).clamp(1, 6)
+}
+
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
@@ -66,7 +73,7 @@ fn threads() -> usize {
                 if crate::safecopy::copies_mt() {
                     mt_pool_threads(hw, 4)
                 } else {
-                    (hw / 4).clamp(1, 4)
+                    default_land_threads(hw)
                 }
             })
             .clamp(1, 16)
@@ -289,9 +296,11 @@ impl Pool {
                 if name == "victory-land" {
                     if crate::cores::offload_to_ccd1() {
                         crate::cores::keep_off_the_frames_cores(name);
-                    } else {
+                    } else if !crate::host::affinity::place_land_worker(name) {
                         crate::cores::keep_helper_on_fast_cores(name);
                     }
+                } else if matches!(name, "victory-views" | "victory-texpar") && crate::host::affinity::place_aux_worker(name) {
+                    // Routed to compute-tile E-cores on hybrid CPUs under VICTORY_HYBRID_PCORE=1.
                 } else if crate::cores::fast_cores_crit() && matches!(name, "victory-under" | "victory-records") {
                     crate::cores::keep_helper_on_fast_cores(name);
                 } else {
@@ -366,7 +375,9 @@ impl Pool {
             (0..count).for_each(f);
             return;
         }
-        let use_atomic = crate::safecopy::copies_mt();
+        let wide_fast = crate::shadow::wide_fast();
+        let v2 = crate::host::submit_v2_under() || crate::host::submit_v2_copies();
+        let use_atomic = crate::safecopy::copies_mt() || wide_fast || v2;
         let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the lifetime is left out only until this call returns, and
@@ -413,7 +424,64 @@ impl Pool {
         // Awake a little while for the helpers' last calls, if that is asked
         // for (`crate::shadow::wait_spin`): no helper can begin another now,
         // so `running` only falls; the wait below is the one that counts.
-        let most = crate::shadow::wait_spin();
+        let most = if wide_fast || v2 { crate::shadow::wait_spin().max(100) } else { crate::shadow::wait_spin() };
+        if most > 0 && state.running > 0 {
+            drop(state);
+            crate::shadow::spin_for(most, || self.state.try_lock().is_ok_and(|state| state.running == 0));
+            state = self.state();
+        }
+        while state.running > 0 {
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let panicked = state.panicked;
+        drop(state);
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(!panicked, "a job of landing panicked");
+    }
+
+    /// Lock-free atomic work-stealing [`Pool::each`] with bounded caller join
+    /// spin (`VICTORY_COMPARE_FETCH_FAST=1`), sharing the existing pool threads.
+    fn each_fast(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        if count < 2 || self.threads < 2 {
+            (0..count).for_each(f);
+            return;
+        }
+        let _spread = crate::timeline::span("landing: spread over threads");
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the lifetime is left out only until this call returns, and
+        // it does not before no helper is inside `f` and none can enter.
+        let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
+        let mut state = self.state();
+        state.work = Some(work);
+        state.next = 0;
+        state.count = count;
+        state.panicked = false;
+        state.use_atomic = true;
+        state.generation = state.generation.wrapping_add(1);
+        self.next_atomic.store(0, Ordering::Relaxed);
+        drop(state);
+        if count >= self.threads {
+            self.more.notify_all();
+        } else {
+            (1..count).for_each(|_| self.more.notify_one());
+        }
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loop {
+                let i = self.next_atomic.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
+                f(i);
+            }
+        }));
+        let mut state = self.state();
+        state.work = None;
+        if ran.is_err() {
+            self.next_atomic.fetch_max(count, Ordering::Relaxed);
+        }
+        let most = crate::shadow::wait_spin().max(60);
         if most > 0 && state.running > 0 {
             drop(state);
             crate::shadow::spin_for(most, || self.state.try_lock().is_ok_and(|state| state.running == 0));
@@ -441,18 +509,38 @@ fn take(state: &mut State) -> Option<(Work, usize)> {
     Some((work, state.next - 1))
 }
 
+fn land_pool() -> &'static Pool {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("victory-land", threads()))
+}
+
+fn under_pool() -> &'static Pool {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("victory-under", under_threads_count()))
+}
+
 /// [`Pool::each`] on the threads kept for landing.
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
-    static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
+    land_pool().each(count, f);
+}
+
+/// Lock-free atomic [`each`] on the existing `victory-land` pool
+/// (`VICTORY_COMPARE_FETCH_FAST=1`).
+pub(crate) fn each_fast(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    land_pool().each_fast(count, f);
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
 /// (`VICTORY_UNDER_THREADS`, 6 with this one; scaled by core count under
 /// `VICTORY_COPIES_MT=1`).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
-    static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new("victory-under", under_threads_count())).each(count, f);
+    under_pool().each(count, f);
+}
+
+/// Lock-free atomic [`each_under`] on the existing `victory-under` pool
+/// (`VICTORY_COMPARE_FETCH_FAST=1`).
+pub(crate) fn each_under_fast(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    under_pool().each_fast(count, f);
 }
 
 #[cfg(test)]
@@ -656,6 +744,9 @@ pub(crate) struct Notes {
     /// address, bytes) where `held` took title bytes that were kept, for the
     /// caller to send up to the card (`Shadow::land_card`). Taken by it.
     pub(crate) kept: Vec<(usize, usize)>,
+    /// Set when `take` updated `held` on an unmapped title page (`!done.there`):
+    /// the CPU mirror now holds GPU bytes that title memory cannot reconstruct.
+    pub(crate) unmapped_taken: bool,
 }
 
 /// Whether what lands the direct way is noted in the journal: with
@@ -782,7 +873,10 @@ unsafe fn piece_at(
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
     let mut first_diff = [0u16; BLOCK / PAGE + 1];
-    let fast_skip = (crate::safecopy::fast_copies() || crate::safecopy::copies_mt()) && parts.len() == 1 && !crate::land_clash::on();
+    let wc_fast = crate::safecopy::wc_stream_fast();
+    let fast_skip = (wc_fast || crate::safecopy::fast_copies() || crate::safecopy::copies_mt() || crate::host::compare_fetch_fast())
+        && parts.len() == 1
+        && !crate::land_clash::on();
     let base = title / PAGE;
     if beside.is_none() {
         drop(reading);
@@ -790,7 +884,12 @@ unsafe fn piece_at(
         for_pages(title, parts, |from, n| {
             // SAFETY: the caller's.
             if fast_skip {
-                if let Some(off) = unsafe { crate::safecopy::differ_first(now.add(from), held.add(from), n) } {
+                let found = if wc_fast {
+                    unsafe { crate::safecopy::differ_first_fast(now.add(from), held.add(from), n) }
+                } else {
+                    unsafe { crate::safecopy::differ_first(now.add(from), held.add(from), n) }
+                };
+                if let Some(off) = found {
                     let idx = (title + from) / PAGE - base;
                     differing[idx] = true;
                     first_diff[idx] = if (title + from).is_multiple_of(32) { off as u16 } else { 0 };
@@ -838,8 +937,22 @@ unsafe fn piece_at(
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let keep = take;
+        let title_wins = if !copy.is_null() && crate::card_owner::on() {
+            // SAFETY: caller guarantees `copy` lives through `piece_at`.
+            unsafe { (*copy).title_wins_at(title + m_from, m_n) }
+        } else {
+            crate::land_clash::title_wins()
+        };
         let merge = |take| unsafe {
-            crate::safecopy::merge(into.wrapping_add(m_from) as *mut u8, now.add(m_from), held.add(m_from), m_n, take, keep)
+            crate::safecopy::merge_with_wins(
+                into.wrapping_add(m_from) as *mut u8,
+                now.add(m_from),
+                held.add(m_from),
+                m_n,
+                take,
+                keep,
+                title_wins,
+            )
         };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
@@ -870,12 +983,25 @@ unsafe fn piece_at(
             }
         }
         if done.kept > 0 {
-            // `held` took title bytes: the caller sends them up.
-            notes.kept.push((title + from, n));
+            // `held` took title bytes on genuine clashes: push ONLY the exact
+            // differing runs (`held != now`), never the whole 4 KiB page (which
+            // would re-upload stale Flight-N bytes over Flight-(N+1) GPU writes).
+            // SAFETY: `now` and `held` are valid for `[m_from, m_from + m_n)`.
+            unsafe {
+                push_kept_runs(
+                    title + m_from,
+                    std::slice::from_raw_parts(now.add(m_from), m_n),
+                    std::slice::from_raw_parts(held.add(m_from), m_n),
+                    &mut notes.kept,
+                );
+            }
         }
         blocks += done.new;
         dwords += done.dwords;
         missing += u64::from(!done.there);
+        if take && !done.there {
+            notes.unmapped_taken = true;
+        }
         if done.new > 0 {
             new_pages += 1;
             if beside.is_some() {
@@ -907,6 +1033,27 @@ unsafe fn piece_at(
     dwords * 4
 }
 
+/// Appends contiguous `(title_addr, len)` runs where `held` differs from `now`
+/// (exact genuine-clash bytes that `held` kept from title memory under
+/// `VICTORY_LAND_TITLE_WINS=1`) without marking innocent neighbouring bytes in
+/// the same 4 KiB page dirty.
+fn push_kept_runs(title_base: usize, now: &[u8], held: &[u8], out: &mut Vec<(usize, usize)>) {
+    let n = now.len().min(held.len());
+    let mut i = 0usize;
+    while i < n {
+        if held[i] == now[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < n && held[i] != now[i] {
+            i += 1;
+        }
+        out.push((title_base + start, i - start));
+    }
+}
+
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title
 /// memory end: offset and bytes.
 fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, usize)) {
@@ -922,3 +1069,30 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod default_threads_tests {
+    use super::default_land_threads;
+
+    #[test]
+    fn default_land_threads_scales_to_six_on_16t() {
+        assert_eq!(default_land_threads(1), 1);
+        assert_eq!(default_land_threads(4), 1);
+        assert_eq!(default_land_threads(8), 3);
+        assert_eq!(default_land_threads(12), 4);
+        assert_eq!(default_land_threads(16), 6);
+        assert_eq!(default_land_threads(24), 6);
+        assert_eq!(default_land_threads(32), 6);
+    }
+
+    #[test]
+    fn push_kept_runs_marks_only_exact_clashed_bytes() {
+        let now = vec![0xAAu8; 4096];
+        let mut held = now.clone();
+        held[120..124].copy_from_slice(&[1, 2, 3, 4]);
+        held[3000] = 0x55;
+        let mut out = Vec::new();
+        super::push_kept_runs(0x10000, &now, &held, &mut out);
+        assert_eq!(out, vec![(0x10000 + 120, 4), (0x10000 + 3000, 1)]);
+    }
+}

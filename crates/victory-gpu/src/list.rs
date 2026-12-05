@@ -216,6 +216,13 @@ fn run_external(this: This, work: External) {
     });
 }
 
+/// Records a hardware ray-tracing operation (`VICTORY_HW_RT=1`) at this point
+/// in title command list `this` (safe with `VICTORY_THIN=1` via [`external`]).
+#[cfg(windows)]
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    external(this, Box::new(move |host| crate::hwrt::execute_op(host, op)));
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -265,6 +272,13 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// Read-only peek of the host list behind a closed, translated thin recording
+/// (`VICTORY_WATCH_ASK_FAST=1`), without mutating `quiet_waits` or `title_call`.
+#[cfg(windows)]
+pub(crate) fn host_list_peek<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    host_list_held(this)
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -415,10 +429,14 @@ fn reclaimable(len: usize, stale: usize, warm: usize) -> usize {
 /// takes it while submitting); the lists are destroyed after it is let go.
 #[cfg(windows)]
 pub(crate) fn trim_idle(now: u64) {
+    // Pace idle list COM teardown on non-critical passes so releasing dozens of
+    // command lists/allocators at once does not spike `the pressure trims`.
+    const MAX_PER_SWEEP: usize = 8;
+    let max_drop = if crate::residency::critical_commit() { usize::MAX } else { MAX_PER_SWEEP };
     let gone: Vec<Idle> = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let old = stale(idle.0.iter().map(|i| i.2), now, RECLAIM_REST_MS);
-        let n = reclaimable(idle.0.len(), old, RECLAIM_WARM);
+        let n = reclaimable(idle.0.len(), old, RECLAIM_WARM).min(max_drop);
         let gone: Vec<Idle> = idle.0.drain(..n).collect();
         idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
         gone
@@ -429,7 +447,7 @@ pub(crate) fn trim_idle(now: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     IDLE_RECLAIMED[0].fetch_add(gone.len() as u64, Relaxed);
     IDLE_RECLAIMED[1].fetch_add(gone.iter().map(|i| i.1).sum::<u64>(), Relaxed);
-    drop(gone);
+    crate::host::sweeper::drop_paced("the pressure trims", gone, 2);
 }
 
 /// Whether host lists that have run are used again (on by default;
@@ -495,13 +513,17 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
             // frames did not need for that long are destroyed, with their
             // allocators. Their submissions have run, as every idle list's.
+            // Capped per recycle call so `late_helper` never drops a large
+            // batch of command lists/allocators synchronously in one burst.
             if let Some(secs) = idle_trim() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                drop(idle);
-                drop(gone);
+                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000).min(2);
+                if n > 0 {
+                    let gone: Vec<Idle> = idle.0.drain(..n).collect();
+                    idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                    TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    drop(idle);
+                    drop(gone);
+                }
             }
         }
     }
@@ -889,10 +911,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(list, _)| list != this as usize);
+    if !crate::pipeline::pso_lookup_fast()
+        || VALUE_WAITS_LEN.load(std::sync::atomic::Ordering::Acquire) != 0
+    {
+        let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        waits.retain(|&(list, _)| list != this as usize);
+        VALUE_WAITS_LEN.store(waits.len(), std::sync::atomic::Ordering::Release);
+    }
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -946,8 +971,17 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
+            // With `VICTORY_ALIAS_CAST=1`, an actively cast placed alias view
+            // reads its castable `R32_UINT` source directly, so redirect title
+            // barriers on `b.first` to `source`.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
+            let cast_source = if crate::resource::alias_cast_on() {
+                crate::resource::alias_cast_active(b.first)
+            } else {
+                None
+            };
+            let target = cast_source.as_ref().map_or(b.first, |src| src.get());
+            let (texture, before) = list.transition(target, wanted)?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
@@ -975,10 +1009,19 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             } else {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
+                // on the texture shaders write. For an actively cast
+                // `VICTORY_ALIAS_CAST=1` placed view, redirect to its source.
                 match crate::resource::twin_resource(b.first) {
                     Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
+                    None => {
+                        let cast_source = if crate::resource::alias_cast_on() {
+                            crate::resource::alias_cast_active(b.first)
+                        } else {
+                            None
+                        };
+                        let target = cast_source.as_ref().map_or(b.first, |src| src.get());
+                        host(target)?
+                    }
                 }
             },
             ..*b
@@ -1003,6 +1046,82 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list_for_wait(this)
         && !barriers.is_null()
     {
+        if crate::pipeline::pso_lookup_fast() {
+            if count > 0 {
+                with_state_on(Some(list), this, |_, state| state.synced());
+            }
+            // SAFETY: the title passes `count` barriers.
+            let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            // Stack fast path avoids heap allocation on 99.9% of ResourceBarrier calls (`count <= 15`).
+            const STACK_CAP: usize = 16;
+            if barriers.len() < STACK_CAP {
+                let mut stack = [UAV_BARRIER; STACK_CAP];
+                let mut len = 0usize;
+                for b in barriers {
+                    if let Some(h) = host_barrier(list, b) {
+                        stack[len] = h;
+                        len += 1;
+                    }
+                }
+                if len > 0 {
+                    list.quiet_waits.work();
+                }
+                if barriers.iter().any(|b| {
+                    b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+                }) && list.quiet_waits.keep()
+                {
+                    stack[len] = UAV_BARRIER;
+                    len += 1;
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+                }
+                if len > 0 {
+                    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                    const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                    // SAFETY: identical layout; borrowed resource pointers.
+                    let host = unsafe {
+                        std::slice::from_raw_parts(
+                            stack.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                            len,
+                        )
+                    };
+                    // SAFETY: an open list and live resources.
+                    unsafe { list.list.ResourceBarrier(host) };
+                }
+                return 0;
+            }
+            let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len() + 1);
+            for b in barriers {
+                if let Some(h) = host_barrier(list, b) {
+                    host.push(h);
+                }
+            }
+            if !host.is_empty() {
+                list.quiet_waits.work();
+            }
+            if barriers.iter().any(|b| {
+                b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            }) && list.quiet_waits.keep()
+            {
+                host.push(UAV_BARRIER);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+            if !host.is_empty() {
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                // SAFETY: identical layout; borrowed resource pointers.
+                let host = unsafe {
+                    std::slice::from_raw_parts(
+                        host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                        host.len(),
+                    )
+                };
+                // SAFETY: an open list and live resources.
+                unsafe { list.list.ResourceBarrier(host) };
+            }
+            return 0;
+        }
         if count > 0 {
             with_state_on(host_list_for_wait(this), this, |_, state| state.synced());
         }
@@ -1150,9 +1269,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // is noted of the textures stays as it was. After
             // triippywhale 6e502b3b.
             let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
+            // `VICTORY_ALIAS_CAST=1` (cardcut.md Counterexample #2): if `src` is a
+            // placed alias texture whose SRVs read directly from its source, refresh
+            // `src` before any non-SRV texture copy reads it.
+            let aliased = crate::resource::alias_cast_on()
+                && crate::resource::alias_of(src)
+                    .is_some_and(|source| crate::texture::alias(list, src, source.get()));
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
-            if crate::texture::title_written(from) {
+            if !aliased && crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
             // Depth textures shaders also write: what they wrote, first.
@@ -1162,6 +1287,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
             crate::texture::host_written(dst);
+            crate::texture::host_write_listed(list, dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1181,6 +1307,44 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.card_copy(crate::host::card_times::Kind::CopyTexTex, || crate::host::card_times::texture_bytes(to, None, None));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // Views placed over `dst` before this copy (`VICTORY_PLACED_COPIED=1`).
+            for (twin, twin_levels) in crate::resource::placed_twins(dst) {
+                let same_layout = crate::resource::texture_memory(dst)
+                    .zip(crate::resource::texture_memory(twin))
+                    .is_some_and(|((_, a), (_, b))| {
+                        // SAFETY: 56 bytes in the description's layout each.
+                        let (a, b) = unsafe {
+                            (
+                                std::ptr::from_ref(&a).cast::<[u32; 14]>().read_unaligned(),
+                                std::ptr::from_ref(&b).cast::<[u32; 14]>().read_unaligned(),
+                            )
+                        };
+                        a[7] >> 16 == twin_levels
+                            && crate::resource::family(crate::resource::pc_format(a[8]))
+                                == crate::resource::family(crate::resource::pc_format(b[8]))
+                    });
+                if !same_layout {
+                    continue;
+                }
+                if !crate::texture::host_wrote(twin as usize) {
+                    crate::resource::want_level(twin, 0);
+                }
+                let Some(other) = crate::resource::host_resource(twin) else { continue };
+                // A whole copy only between host textures laid out alike (`523485ba2`).
+                // SAFETY: live textures.
+                let (a, b) = unsafe { (to.GetDesc(), other.GetDesc()) };
+                if (a.Width, a.Height, a.DepthOrArraySize, a.MipLevels)
+                    != (b.Width, b.Height, b.DepthOrArraySize, b.MipLevels)
+                {
+                    crate::resource::twin_copy_left_out(twin, u32::MAX, "whole copy, other layout");
+                    continue;
+                }
+                crate::texture::host_written(twin);
+                crate::texture::host_write_listed(list, twin);
+                ensure_state(list, twin, COPY_DEST);
+                // SAFETY: an open list; live textures laid out alike.
+                unsafe { list.list.CopyResource(other, from) };
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1316,7 +1480,10 @@ extern "system" fn copy_texture_region(
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
             list.twin_use(src.resource, false, false);
-            if crate::texture::title_written(texture) {
+            let aliased = crate::resource::alias_cast_on()
+                && crate::resource::alias_of(src.resource)
+                    .is_some_and(|source| crate::texture::alias(list, src.resource, source.get()));
+            if !aliased && crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
             }
             if !same {
@@ -1366,6 +1533,7 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        crate::texture::host_write_listed(list, dst.resource);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1420,6 +1588,48 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        // Views placed over the destination before this copy (`VICTORY_PLACED_COPIED=1`).
+        if crate::resource::placed_copied() {
+            let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
+                // SAFETY: 56 bytes in the description's layout.
+                (unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() }[7] >> 16).max(1)
+            });
+            for (twin, twin_levels) in crate::resource::placed_twins(dst.resource) {
+                let sub = dst.footprint.offset as u32;
+                let (level, layer) = (sub % dst_levels, sub / dst_levels);
+                if level >= twin_levels.max(1) {
+                    continue;
+                }
+                if !crate::texture::host_wrote(twin as usize) {
+                    crate::resource::want_level(twin, 0);
+                }
+                // Map title subresource to the twin's held-level host subresource
+                // across all array slices and planes (`523485ba2` + `b2ce68fab`).
+                let twin_sub = level + layer * twin_levels.max(1);
+                let Some((other, host_sub)) = crate::resource::host_target(twin, twin_sub) else {
+                    crate::resource::twin_copy_left_out(twin, twin_sub, "level not held");
+                    continue;
+                };
+                crate::texture::host_written(twin);
+                crate::texture::host_write_listed(list, twin);
+                ensure_state(list, twin, COPY_DEST);
+                let mut location = dst;
+                location.resource = other.as_raw().cast_const().cast();
+                location.footprint.offset = u64::from(host_sub);
+                // SAFETY: as above; the twin's subresource is as large as the
+                // destination's (`crate::resource::host_target`).
+                unsafe {
+                    list.list.CopyTextureRegion(
+                        (&raw const location).cast(),
+                        x,
+                        y,
+                        z,
+                        (&raw const from).cast(),
+                        host_box,
+                    )
+                };
+            }
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1461,7 +1671,10 @@ fn read_back(
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
-    if crate::texture::title_written(texture) {
+    let aliased = crate::resource::alias_cast_on()
+        && crate::resource::alias_of(src.resource)
+            .is_some_and(|source| crate::texture::alias(list, src.resource, source.get()));
+    if !aliased && crate::texture::title_written(texture) {
         crate::texture::upload(list, src.resource, texture);
     }
     ensure_state(list, src.resource, COPY_SOURCE);
@@ -1486,6 +1699,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    list.note_buffer_write();
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -1538,6 +1752,7 @@ extern "system" fn resolve(
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
+        crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         list.card_kind(crate::host::card_times::Kind::Resolve, 0);
@@ -1736,6 +1951,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
+        list.note_buffer_write();
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
@@ -1986,7 +2202,11 @@ mod state {
         with_binding(this, |s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_binding(this, |s| s.set_constants(true, slot, &[value], offset));
+        if crate::pm4_fast::on() {
+            with_binding(this, |s| s.set_constant_one(true, slot, value, offset));
+        } else {
+            with_binding(this, |s| s.set_constants(true, slot, &[value], offset));
+        }
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -1994,7 +2214,11 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_binding(this, |s| s.set_constants(false, slot, &[value], offset));
+        if crate::pm4_fast::on() {
+            with_binding(this, |s| s.set_constant_one(false, slot, value, offset));
+        } else {
+            with_binding(this, |s| s.set_constants(false, slot, &[value], offset));
+        }
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2048,6 +2272,29 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        // SAFETY: the title passes a handle or null.
+        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        if crate::pipeline::pso_lookup_fast() || crate::pm4_fast::on() {
+            if one_range != 0 && !handles.is_null() {
+                // SAFETY: the title passes the first handle.
+                let first = unsafe { *handles };
+                let n = count as usize;
+                if n <= 8 {
+                    let mut buf = [0u64; 8];
+                    for (i, slot) in buf[..n].iter_mut().enumerate() {
+                        *slot = first + 128 * (i as u64);
+                    }
+                    with_state(this, |list, s| s.set_targets(list, &buf[..n], depth));
+                } else {
+                    let buf: Vec<u64> = (0..u64::from(count)).map(|i| first + 128 * i).collect();
+                    with_state(this, |list, s| s.set_targets(list, &buf, depth));
+                }
+            } else {
+                let slice = items(handles, count);
+                with_state(this, |list, s| s.set_targets(list, slice, depth));
+            }
+            return;
+        }
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
@@ -2055,8 +2302,6 @@ mod state {
         } else {
             items(handles, count).to_vec()
         };
-        // SAFETY: the title passes a handle or null.
-        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
@@ -2146,9 +2391,38 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
+#[repr(align(64))]
+struct ListCounterStripe {
+    draws: std::sync::atomic::AtomicU64,
+    draws_ever: std::sync::atomic::AtomicU64,
+    dispatches: std::sync::atomic::AtomicU64,
+    indirect: std::sync::atomic::AtomicU64,
+}
+
+impl ListCounterStripe {
+    const fn new() -> Self {
+        Self {
+            draws: std::sync::atomic::AtomicU64::new(0),
+            draws_ever: std::sync::atomic::AtomicU64::new(0),
+            dispatches: std::sync::atomic::AtomicU64::new(0),
+            indirect: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+static LIST_COUNTERS_FAST: [ListCounterStripe; crate::pipeline::COUNTER_STRIPES] =
+    [const { ListCounterStripe::new() }; crate::pipeline::COUNTER_STRIPES];
+
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::pipeline::pso_lookup_fast() {
+        let stripe = &LIST_COUNTERS_FAST[crate::pipeline::thread_stripe()];
+        stripe.draws.fetch_add(1, Relaxed);
+        stripe.draws_ever.fetch_add(1, Relaxed);
+        return;
+    }
+    DRAWS.fetch_add(1, Relaxed);
+    DRAWS_EVER.fetch_add(1, Relaxed);
 }
 
 /// Every draw recorded since the start (the warm-up start watches it).
@@ -2156,7 +2430,12 @@ static DRAWS_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 /// Draws recorded since the start, any kind ([`take_counts`] empties its own count).
 pub(crate) fn draws_ever() -> u64 {
-    DRAWS_EVER.load(std::sync::atomic::Ordering::Relaxed)
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut total = DRAWS_EVER.load(Relaxed);
+    for stripe in &LIST_COUNTERS_FAST {
+        total += stripe.draws_ever.load(Relaxed);
+    }
+    total
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2261,11 +2540,17 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    let fast = crate::heap_marks::indirect_heap_fast();
+    let count_buf = if fast && count.is_null() {
+        None
+    } else {
+        crate::resource::buffer_bytes(count).map(|(p, w)| (p as u64, w))
+    };
     let (address, counter) = indirect_ranges(
         indirect_range(),
         (args, stride, max),
         (crate::resource::buffer_bytes(arguments).map(|(p, w)| (p as u64, w)), offset),
-        (crate::resource::buffer_bytes(count).map(|(p, w)| (p as u64, w)), count_offset),
+        (count_buf, count_offset),
     );
     let mut ran = false;
     #[cfg(windows)]
@@ -2291,11 +2576,89 @@ extern "system" fn execute_indirect(
     if ran {
         return;
     }
+    if crate::pipeline::pso_lookup_fast() {
+        LIST_COUNTERS_FAST[crate::pipeline::thread_stripe()]
+            .indirect
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sig = signature as usize;
+        // 8-entry thread-local seen-signature filter avoids 630+/f global SEEN mutex hits
+        // across all 12 parallel list workers on left-out indirect RT dispatches.
+        thread_local! {
+            static SEEN_SIG_TLS: std::cell::Cell<([usize; 8], u8)> = const { std::cell::Cell::new(([0; 8], 0)) };
+        }
+        let seen_locally = SEEN_SIG_TLS.with(|c| {
+            let (arr, len) = c.get();
+            arr[..usize::from(len)].contains(&sig)
+        });
+        if seen_locally {
+            return;
+        }
+        static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&sig) {
+            seen.push(sig);
+            tracing::info!(
+                stride,
+                ?args,
+                max,
+                address = ?address.map(|(at, _)| format!("{at:#x}")),
+                counted = !count.is_null(),
+                "indirect execution dropped (first time for this signature)"
+            );
+        }
+        drop(seen);
+        SEEN_SIG_TLS.with(|c| {
+            let (mut arr, mut len) = c.get();
+            let n = usize::from(len);
+            if !arr[..n].contains(&sig) && n < arr.len() {
+                arr[n] = sig;
+                len += 1;
+                c.set((arr, len));
+            }
+        });
+        return;
+    }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sig_key = signature as usize;
+    if fast {
+        thread_local! {
+            static SEEN_TL: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if SEEN_TL.with_borrow(|tl| tl.contains(&sig_key)) {
+            return;
+        }
+        static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let first = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.contains(&sig_key) {
+                false
+            } else {
+                seen.push(sig_key);
+                true
+            }
+        };
+        let _ = SEEN_TL.try_with(|tl| {
+            let mut tl = tl.borrow_mut();
+            if !tl.contains(&sig_key) {
+                tl.push(sig_key);
+            }
+        });
+        if first {
+            tracing::info!(
+                stride,
+                ?args,
+                max,
+                address = ?address.map(|(at, _)| format!("{at:#x}")),
+                counted = !count.is_null(),
+                "indirect execution dropped (first time for this signature)"
+            );
+        }
+        return;
+    }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    if !seen.contains(&sig_key) {
+        seen.push(sig_key);
         tracing::info!(
             stride,
             ?args,
@@ -2309,11 +2672,23 @@ extern "system" fn execute_indirect(
 
 /// Indirect executions dropped since the last call.
 pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut total = INDIRECT.swap(0, Relaxed);
+    for stripe in &LIST_COUNTERS_FAST {
+        total += stripe.indirect.swap(0, Relaxed);
+    }
+    total
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::pipeline::pso_lookup_fast() {
+        LIST_COUNTERS_FAST[crate::pipeline::thread_stripe()]
+            .dispatches
+            .fetch_add(1, Relaxed);
+        return;
+    }
+    DISPATCHES.fetch_add(1, Relaxed);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {
@@ -2326,7 +2701,13 @@ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    let mut draws = DRAWS.swap(0, Relaxed);
+    let mut dispatches = DISPATCHES.swap(0, Relaxed);
+    for stripe in &LIST_COUNTERS_FAST {
+        draws += stripe.draws.swap(0, Relaxed);
+        dispatches += stripe.dispatches.swap(0, Relaxed);
+    }
+    (draws, dispatches)
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
@@ -2418,6 +2799,7 @@ impl ValueWait {
 
 /// The waits lists recorded since their last reset, by list.
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
+static VALUE_WAITS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The waits of the submitted `lists` that are not met yet (taken from
 /// them): what the console's GPU would stop at. The title orders work
@@ -2428,6 +2810,11 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 /// shortcut: a wait holds its whole list (and submission) back, not only
 /// the commands after it.
 pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
+    if crate::pipeline::pso_lookup_fast()
+        && VALUE_WAITS_LEN.load(std::sync::atomic::Ordering::Acquire) == 0
+    {
+        return Vec::new();
+    }
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut unmet = Vec::new();
     waits.retain(|&(list, wait)| {
@@ -2439,6 +2826,7 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
         }
         false
     });
+    VALUE_WAITS_LEN.store(waits.len(), std::sync::atomic::Ordering::Release);
     unmet
 }
 
@@ -2446,6 +2834,11 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 /// met or not, at the list's first place in the submission.
 #[cfg(windows)]
 pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
+    if crate::pipeline::pso_lookup_fast()
+        && VALUE_WAITS_LEN.load(std::sync::atomic::Ordering::Acquire) == 0
+    {
+        return vec![Vec::new(); lists.len()];
+    }
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut by = vec![Vec::new(); lists.len()];
     waits.retain(|&(list, wait)| {
@@ -2457,6 +2850,7 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
             None => true,
         }
     });
+    VALUE_WAITS_LEN.store(waits.len(), std::sync::atomic::Ordering::Release);
     by
 }
 
@@ -2468,7 +2862,13 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         wide,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+    let log_wait = if crate::pipeline::pso_lookup_fast() {
+        SEEN.load(std::sync::atomic::Ordering::Relaxed) < 12
+            && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12
+    } else {
+        SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12
+    };
+    if log_wait {
         tracing::info!(
             address = format_args!("{address:#x}"),
             comparison,
@@ -2493,10 +2893,9 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         cut(this, wait);
         return;
     }
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((this as usize, wait));
+    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    waits.push((this as usize, wait));
+    VALUE_WAITS_LEN.store(waits.len(), std::sync::atomic::Ordering::Release);
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
     wait_for(this, address, comparison, reference, false);
@@ -3334,5 +3733,60 @@ mod tests {
         for object in [list, allocator, heap, texture] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn pso_list_fast_counters_and_empty_waits() {
+        let _ = take_counts();
+        let ever_before = draws_ever();
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    crate::pipeline::with_pso_lookup_fast(true, || {
+                        for _ in 0..100 {
+                            count_draw();
+                        }
+                        for _ in 0..50 {
+                            count_dispatch();
+                        }
+                    });
+                });
+            }
+        });
+        let (draws, dispatches) = take_counts();
+        assert!(draws >= 1200, "striped draw counter lost draws: {draws}");
+        assert!(dispatches >= 600, "striped dispatch counter lost dispatches: {dispatches}");
+        assert!(draws_ever() >= ever_before + 1200);
+
+        // Empty wait queue fast-path and non-empty drain consistency.
+        crate::pipeline::with_pso_lookup_fast(true, || {
+            let dummy = 0xDEAD_BEEF_1234usize as This;
+            assert!(unmet_waits(&[dummy]).is_empty());
+            #[cfg(windows)]
+            assert_eq!(waits_by_list(&[dummy]).len(), 1);
+
+            let wait = ValueWait {
+                address: 0,
+                comparison: 8,
+                reference: 0,
+                wide: false,
+            };
+            {
+                let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                waits.push((dummy as usize, wait));
+                VALUE_WAITS_LEN.store(waits.len(), std::sync::atomic::Ordering::Release);
+            }
+            #[cfg(windows)]
+            {
+                let by = waits_by_list(&[dummy]);
+                assert_eq!(by.len(), 1);
+                assert_eq!(by[0].len(), 1);
+                assert!(waits_by_list(&[dummy])[0].is_empty());
+            }
+            #[cfg(not(windows))]
+            {
+                assert!(unmet_waits(&[dummy]).is_empty());
+            }
+        });
     }
 }

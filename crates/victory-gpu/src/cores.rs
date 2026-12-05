@@ -243,9 +243,50 @@ pub(crate) fn place_process() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        if crate::host::ccd::try_place_process() {
+            let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
+                keep_off_the_frames_cores("victory-cores");
+                loop {
+                    if crate::frame_trace::detailed() {
+                        crate::frame_trace::mark("timer.cores", 0, 0);
+                    }
+                    keep_runtime_compiles_off_the_frames_cores();
+                    if crate::frame_trace::detailed() {
+                        crate::frame_trace::mark("timer.cores_end", 0, 0);
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            });
+            if let Err(error) = watch {
+                tracing::warn!(%error, "VICTORY_X3D_CCD_PIN: background compile watcher did not start");
+            }
+            return;
+        }
         let Some((big, rest)) = halves() else {
+            let hybrid_bg = crate::host::affinity::background_e_core_sets();
             let (_, slow, _) = hybrid_sets();
-            if slow_cores_bg() && !slow.is_empty() {
+            if let Some(e_sets) = hybrid_bg {
+                tracing::info!(
+                    e_cores = e_sets.len(),
+                    "VICTORY_HYBRID_PCORE=1: steering background pools and D3D background compiles onto compute-tile E-cores"
+                );
+                let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
+                    keep_off_the_frames_cores("victory-cores");
+                    loop {
+                        if crate::frame_trace::detailed() {
+                            crate::frame_trace::mark("timer.cores", 0, 0);
+                        }
+                        keep_runtime_compiles_off_the_frames_cores();
+                        if crate::frame_trace::detailed() {
+                            crate::frame_trace::mark("timer.cores_end", 0, 0);
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                });
+                if let Err(error) = watch {
+                    tracing::warn!(%error, "VICTORY_HYBRID_PCORE: background compile watcher did not start");
+                }
+            } else if slow_cores_bg() && !slow.is_empty() {
                 tracing::info!(
                     slow = slow.len(),
                     "VICTORY_SLOW_CORES_BG=1: steering background pools and D3D background compiles onto efficiency cores"
@@ -343,7 +384,7 @@ fn keep_runtime_compiles_off_the_frames_cores() {
     };
     static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let Some(rest) = background_sets() else { return };
-    let move_log = slow_cores_bg() || ccd1_offload();
+    let move_log = crate::host::affinity::hybrid_pcore_enabled() || slow_cores_bg() || ccd1_offload();
     let mut moved = 0;
     // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
     unsafe {
@@ -367,7 +408,7 @@ fn keep_runtime_compiles_off_the_frames_cores() {
                     let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
                     LocalFree(name.cast());
                     let is_d3d_bg = text.starts_with("D3D") && text.to_lowercase().contains("background");
-                    let is_log = move_log && text == "victory-log";
+                    let is_log = (move_log || crate::host::ccd::background_ccd1_sets().is_some()) && text == "victory-log";
                     if is_d3d_bg || is_log {
                         let ok = SetThreadSelectedCpuSets(thread, rest.as_ptr(), rest.len() as u32) != 0;
                         if is_d3d_bg {
@@ -394,8 +435,14 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 /// Effective background CPU sets on this host: CCD1 when dual-CCD placed,
 /// else Intel E-cores when `VICTORY_SLOW_CORES_BG=1`, else `None`.
 fn background_sets() -> Option<&'static [u32]> {
+    if let Some(ccd1) = crate::host::ccd::background_ccd1_sets() {
+        return Some(ccd1);
+    }
     if let Some((_, rest)) = placed() {
         return Some(rest.as_slice());
+    }
+    if let Some(e_sets) = crate::host::affinity::background_e_core_sets() {
+        return Some(e_sets);
     }
     if slow_cores_bg() {
         let (_, slow, _) = hybrid_sets();
@@ -406,9 +453,10 @@ fn background_sets() -> Option<&'static [u32]> {
     None
 }
 
-/// Whether `VICTORY_CCD1_OFFLOAD=1` should route cache-cold threads onto CCD1.
+/// Whether `VICTORY_CCD1_OFFLOAD=1` (or `VICTORY_X3D_CCD_PIN=1` on dual-CCD) should route
+/// cache-cold threads onto CCD1.
 pub(crate) fn offload_to_ccd1() -> bool {
-    ccd1_offload() && placed().is_some()
+    (ccd1_offload() && placed().is_some()) || crate::host::ccd::background_ccd1_sets().is_some()
 }
 
 /// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
@@ -432,6 +480,9 @@ pub(crate) fn off_the_frames_cores() -> usize {
 /// Logical processors available to frame-side worker pools: the V-Cache half
 /// when [`place_process`] placed the process there, else all hardware threads.
 pub(crate) fn frame_logical_processors() -> usize {
+    if let Some(n) = crate::host::ccd::ccd0_count() {
+        return n;
+    }
     PROCESS_SETS
         .get()
         .map(Vec::len)
@@ -474,13 +525,18 @@ fn cached_relay_priority() -> Option<i32> {
 /// `VICTORY_SUBMIT_PRIORITY` overrides it).
 pub(crate) fn keep_submit_core(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
-    keep_on_fast_cores(what);
+    if !crate::host::affinity::prefer_submit_p_cores(what) {
+        keep_on_fast_cores(what);
+    }
     let prio = submit_priority(
         std::env::var("VICTORY_SUBMIT_PRIORITY").ok().as_deref(),
         PLACED.load(std::sync::atomic::Ordering::Acquire),
     );
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+    if crate::host::ccd::prefer_submit_ccd0(what) {
+        return;
+    }
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
     if id != 0 {
         let ids = [id];
@@ -499,7 +555,7 @@ pub(crate) fn place_relay(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     if offload_to_ccd1() {
         keep_off_the_frames_cores(what);
-    } else {
+    } else if !crate::host::affinity::prefer_p_cores(what) {
         keep_on_fast_cores(what);
     }
     if let Some(prio) = cached_relay_priority() {
@@ -513,7 +569,15 @@ pub(crate) fn place_relay(what: &str) {
 /// soft P-core selection + `THREAD_PRIORITY_ABOVE_NORMAL` (unless `VICTORY_HELPER_PRIORITY` overrides).
 pub(crate) fn place_present(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    if crate::host::affinity::prefer_p_cores(what) {
+        if helper_priority().is_none() {
+            // SAFETY: our own thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        }
+        return;
+    }
     if !fast_cores_crit() {
+        let _ = crate::host::ccd::prefer_ccd0(what);
         return;
     }
     keep_on_fast_cores(what);
@@ -524,8 +588,12 @@ pub(crate) fn place_present(what: &str) {
 }
 
 /// Promotes a critical/submit-blocking thread (e.g. `xmem` `mapping-*`, dedicated texture
-/// pass thread) onto Intel P-cores when `VICTORY_FAST_CORES_CRIT=1`; no-op when unset.
+/// pass thread) onto Intel P-cores when `VICTORY_FAST_CORES_CRIT=1` or CCD0 when
+/// `VICTORY_X3D_CCD_PIN=1`; no-op when unset.
 pub(crate) fn keep_critical_on_fast_cores(what: &str) {
+    if crate::host::ccd::prefer_ccd0(what) {
+        return;
+    }
     if !fast_cores_crit() {
         return;
     }
@@ -537,6 +605,9 @@ pub(crate) fn keep_critical_on_fast_cores(what: &str) {
 /// so list translation and inline `heap_textures` prefer P-cores without oversubscribing
 /// small P-core counts; unset = v2.1 `keep_many_on_fast_cores`.
 pub(crate) fn keep_list_worker_on_fast_cores(what: &str, worker_index: usize) {
+    if crate::host::ccd::place_worker_ccd1(what) {
+        return;
+    }
     if fast_cores_crit() {
         let (fast, _, _) = hybrid_sets();
         if worker_index < fast_list_worker_cap(fast.len()) {
@@ -552,18 +623,27 @@ pub(crate) fn keep_list_worker_on_fast_cores(what: &str, worker_index: usize) {
 /// thread was found on a slow one in 1,529 looks of 24,021. (A selection holds
 /// unless its processors are parked.) The title's threads are not asked for.
 pub(crate) fn keep_on_fast_cores(what: &str) {
+    if crate::host::ccd::prefer_ccd0(what) {
+        return;
+    }
     ask(what, 1);
 }
 
 /// [`keep_on_fast_cores`] for one of the threads a submission's preparing or
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {
+    if crate::host::ccd::place_worker_ccd1(what) {
+        return;
+    }
     ask(what, 2);
 }
 
 /// [`keep_on_fast_cores`] for one of many threads whose work is ahead of what
 /// a frame waits for.
 pub(crate) fn keep_many_on_fast_cores(what: &str) {
+    if crate::host::ccd::place_worker_ccd1(what) {
+        return;
+    }
     ask(what, 3);
 }
 

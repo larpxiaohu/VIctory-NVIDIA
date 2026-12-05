@@ -152,15 +152,18 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
-            let address = this as usize;
-            let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
+            if !crate::pipeline::pso_lookup_fast()
+                || PRIVATE_LEN.load(Ordering::Acquire) != 0
             {
+                let address = this as usize;
+                let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
                 let mut data = private_data();
                 // An object's IDs are contiguous in key order. Seek directly to
                 // them so releases don't visit private data held by other objects.
                 while let Some((&key, _)) = data.range(keys.clone()).next() {
                     data.remove(&key);
                 }
+                PRIVATE_LEN.store(data.len(), Ordering::Release);
             }
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
@@ -173,6 +176,7 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
+static PRIVATE_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -188,6 +192,10 @@ extern "system" fn get_private_data(
     let (Some(id), Some(size)) = (unsafe { (id.as_ref(), size.as_mut()) }) else {
         return E_INVALIDARG;
     };
+    if crate::pipeline::pso_lookup_fast() && PRIVATE_LEN.load(Ordering::Acquire) == 0 {
+        *size = 0;
+        return NOT_FOUND;
+    }
     let map = private_data();
     let Some(value) = map.get(&(this as usize, *id)) else {
         *size = 0;
@@ -225,6 +233,7 @@ extern "system" fn set_private_data(
         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
         map.insert((this as usize, id), value.to_vec());
     }
+    PRIVATE_LEN.store(map.len(), Ordering::Release);
     S_OK
 }
 

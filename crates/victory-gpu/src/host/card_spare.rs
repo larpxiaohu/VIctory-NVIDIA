@@ -48,6 +48,11 @@ pub(crate) fn on() -> bool {
     crate::asked_for!("VICTORY_CARD_SPARES")
 }
 
+/// Active when either `VICTORY_CARD_SPARES=1` or `VICTORY_RESIDENT_FAST=1`.
+pub(crate) fn active() -> bool {
+    on() || super::resident_fast()
+}
+
 /// The largest buffer kept; larger ones are made as before.
 const ITEM_MOST: u64 = 16 << 20;
 /// The most bytes the store holds (in use by lists or not).
@@ -83,15 +88,22 @@ fn class(size: u64) -> Option<u64> {
 
 /// A buffer in the card's own memory of at least `size` bytes that shaders
 /// may write, in the common state, alive while the caller (or a list, or a
-/// slot) holds it. With the store on its bytes are whatever its last user
+/// slot) holds it. With the store active its bytes are whatever its last user
 /// left; else it is [`Host::uav_buffer`]'s, new and zeroed.
 pub(crate) fn buffer(host: &Host, size: u64) -> Option<ID3D12Resource> {
-    if !on() {
-        return host.uav_buffer(size);
+    buffer_marked(host, size).map(|(buf, _)| buf)
+}
+
+/// Like [`buffer`], also returning whether the returned buffer was reused
+/// (`true`: may contain non-zero bytes from an earlier recording; `false`:
+/// freshly created and zero-initialized by D3D12).
+pub(crate) fn buffer_marked(host: &Host, size: u64) -> Option<(ID3D12Resource, bool)> {
+    if !active() {
+        return host.uav_buffer(size).map(|b| (b, false));
     }
     let Some(class) = class(size) else {
         STATS[2].fetch_add(1, Ordering::Relaxed);
-        return host.uav_buffer(size);
+        return host.uav_buffer(size).map(|b| (b, false));
     };
     let now = now_ms();
     {
@@ -109,7 +121,7 @@ pub(crate) fn buffer(host: &Host, size: u64) -> Option<ID3D12Resource> {
                     let out = buffer.clone();
                     kept.push_back(Kept(buffer, now));
                     said(STATS[0].fetch_add(1, Ordering::Relaxed) + 1);
-                    return Some(out);
+                    return Some((out, true));
                 }
                 kept.push_back(Kept(buffer, last));
             }
@@ -127,7 +139,7 @@ pub(crate) fn buffer(host: &Host, size: u64) -> Option<ID3D12Resource> {
     } else {
         STATS[2].fetch_add(1, Ordering::Relaxed);
     }
-    Some(made)
+    Some((made, false))
 }
 
 /// Lets go of the buffers nothing took for [`IDLE_MS`] and nothing holds:

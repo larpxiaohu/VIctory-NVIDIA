@@ -105,6 +105,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// DXR 1.1 inline ray tracing (`RayQuery`, `VICTORY_HW_RT`).
+    pub raytracing_tier_1_1: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -2700,6 +2702,8 @@ impl Module {
                     u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
+                } else if name == "allocateRayQuery" || name.starts_with("rayQuery_") {
+                    u.raytracing_tier_1_1 = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
@@ -5504,6 +5508,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 marks: Default::default(),
+                ray_queries: Default::default(),
             };
             (shader, inst_count, loop_insts, elapsed)
         }
@@ -5606,6 +5611,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 marks: Default::default(),
+                ray_queries: Default::default(),
             };
             (shader, inst_count, loop_insts, elapsed)
         }
@@ -5727,6 +5733,7 @@ mod tests {
                 root_uavs: lowered.root_uavs,
                 root_indexed_views: Vec::new(),
                 marks: Default::default(),
+                ray_queries: Default::default(),
             };
             (shader, elapsed)
         }
@@ -6122,6 +6129,7 @@ mod tests {
                     root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
                     marks: Default::default(),
+                    ray_queries: Default::default(),
                 };
                 validate_dxil(&shader.dxil);
                 shader
@@ -6304,6 +6312,7 @@ mod tests {
                     root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
                     marks: Default::default(),
+                    ray_queries: Default::default(),
                 };
                 validate_dxil(&shader.dxil);
                 shader
@@ -6594,6 +6603,7 @@ mod tests {
                     root_uavs: Vec::new(),
                     root_indexed_views: Vec::new(),
                     marks: Default::default(),
+                    ray_queries: Default::default(),
                 };
                 (shader, barriers_left)
             };
@@ -6799,6 +6809,7 @@ mod tests {
                     root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
                     marks: Default::default(),
+                    ray_queries: Default::default(),
                 };
                 let (_, gpu_us) =
                     dispatch_timed(&host, &wf_shader, &[0; 4], 32, 2, [4096, 1, 1], 5, 25).unwrap();

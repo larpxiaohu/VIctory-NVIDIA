@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Mutex, mpsc};
 
 /// Producers publish in FIFO order as soon as the previous slot owner is
@@ -11,12 +12,56 @@ pub(super) struct Queue<T> {
 struct Reader<T> {
     receive: mpsc::Receiver<(u64, T)>,
     front: Option<(u64, T)>,
+    pending: VecDeque<(u64, T)>,
+    ordered: bool,
+}
+
+/// Moves every entry with `at <= finished` from `entries` into `done`, keeping
+/// arrival order in both groups without dropping anything under the caller's
+/// lock. Uses a prefix fast path while `ordered` holds and automatically
+/// recovers `ordered = true` once the remaining queue is non-decreasing.
+/// (Ported from Darner PR #81 `412a0ec` by `ALeCs1080`, GPL-3.0-or-later.)
+pub(super) fn select_ready_deque<T>(
+    entries: &mut VecDeque<(u64, T)>,
+    ordered: &mut bool,
+    finished: u64,
+    done: &mut Vec<T>,
+) {
+    if *ordered {
+        let n = entries.iter().take_while(|(at, _)| *at <= finished).count();
+        if n > 0 {
+            done.extend(entries.drain(..n).map(|(_, obj)| obj));
+        }
+        return;
+    }
+    *ordered = true;
+    let mut last_kept: Option<u64> = None;
+    for _ in 0..entries.len() {
+        let Some((at, obj)) = entries.pop_front() else { break };
+        if at <= finished {
+            done.push(obj);
+        } else {
+            if last_kept.is_some_and(|prev| prev > at) {
+                *ordered = false;
+            }
+            last_kept = Some(at);
+            entries.push_back((at, obj));
+        }
+    }
 }
 
 impl<T> Queue<T> {
     pub(super) fn new() -> Self {
         let (send, receive) = mpsc::channel();
-        Self { send, collect: Mutex::new(Reader { receive, front: None }) }
+        Self {
+            send,
+            collect: Mutex::new(Reader {
+                receive,
+                front: None,
+                pending: VecDeque::new(),
+                ordered: true,
+            }),
+        }
     }
 
     pub(super) fn push(&self, at: u64, object: T) {
@@ -33,6 +78,28 @@ impl<T> Queue<T> {
             }
             done.push(object);
         }
+        done
+    }
+
+    /// Drains all currently queued entries whose `at <= finished`, even when
+    /// an out-of-order entry with a higher `at` arrived earlier.
+    pub(super) fn ready_unordered(&self, finished: u64) -> Vec<T> {
+        let mut reader = self.collect.lock().unwrap_or_else(|e| e.into_inner());
+        let Reader { receive, front, pending, ordered } = &mut *reader;
+        if let Some(item) = front.take() {
+            if pending.back().is_some_and(|(at, _)| *at > item.0) {
+                *ordered = false;
+            }
+            pending.push_back(item);
+        }
+        while let Ok(item) = receive.try_recv() {
+            if pending.back().is_some_and(|(at, _)| *at > item.0) {
+                *ordered = false;
+            }
+            pending.push_back(item);
+        }
+        let mut done = Vec::new();
+        select_ready_deque(pending, ordered, finished, &mut done);
         done
     }
 }
@@ -116,6 +183,48 @@ mod tests {
                 }
             }
             assert_eq!(queue.ready(u64::MAX), baseline.into_iter().map(|(_, id)| id).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn ready_unordered_releases_eligible_items_behind_out_of_order_head() {
+        let queue = Queue::new();
+        for (at, id) in [(120, 'a'), (100, 'b'), (140, 'c'), (110, 'd'), (130, 'e'), (110, 'f')] {
+            queue.push(at, id);
+        }
+        assert!(queue.ready_unordered(99).is_empty());
+        assert_eq!(queue.ready_unordered(110), vec!['b', 'd', 'f']);
+        assert_eq!(queue.ready_unordered(130), vec!['a', 'e']);
+        // After draining 130, only (140, 'c') remains -> ordered fast path recovered.
+        queue.push(139, 'g');
+        assert_eq!(queue.ready_unordered(140), vec!['c', 'g']);
+        assert!(queue.ready_unordered(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn select_ready_deque_matches_partition_for_small_sequences() {
+        for code in 0usize..4usize.pow(5) {
+            let mut entries = VecDeque::new();
+            let mut ordered = true;
+            let mut expected = Vec::new();
+            for i in 0..5 {
+                let at = ((code >> (2 * i)) & 3) as u64;
+                if entries.back().is_some_and(|(prev, _)| *prev > at) {
+                    ordered = false;
+                }
+                entries.push_back((at, i));
+                expected.push((at, i));
+            }
+            for finished in 0..4 {
+                let (ready, waiting): (Vec<_>, Vec<_>) = expected.into_iter().partition(|(at, _)| *at <= finished);
+                let mut done = Vec::new();
+                select_ready_deque(&mut entries, &mut ordered, finished, &mut done);
+                let want: Vec<usize> = ready.into_iter().map(|(_, id)| id).collect();
+                assert_eq!(done, want);
+                assert!(entries.iter().eq(waiting.iter()));
+                assert_eq!(ordered, waiting.windows(2).all(|p| p[0].0 <= p[1].0));
+                expected = waiting;
+            }
         }
     }
 }

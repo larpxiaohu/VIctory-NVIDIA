@@ -1,21 +1,22 @@
-# One-click GTA VI on VIctory-NVIDIA (foxhound base): DLSS Super Resolution + DLSS frame generation.
+# One-click GTA VI on Xiaohu (foxhound base): DLSS Super Resolution + DLSS frame generation.
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in this folder, else near this folder, else a search of every drive; asks if none)
 #   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A) and checks every file by SHA-256
 #   3. gets NVIDIA's DLSS files once (scripts\get-nvidia-sdks.ps1, from github.com/NVIDIA-RTX/Streamline)
 #   4. starts scripts\play-foxhound.ps1, which builds the layer the first time (a few minutes)
-# Modes: 1 Series X 1440p + DLSS Quality + frame generation 2x (default)
+# Modes: 1 Series X 1440p + DLSS Quality + frame generation 2x
 #        2 same without frame generation
-#        3 Series S + DLSS Quality + frame generation 2x (faster, softer)
+#        3 Series S + DLSS/FSR Quality + frame generation 2x (Recommended, default)
 #        4 Series X 1440p + DLSS Performance + frame generation 2x
 #        7 LOW SPEC (8 GB cards): Series S + DLSS Performance + frame generation 2x + the 8 GB profile
 #          (less texture memory, a little softer; it turns itself on anyway on a card under 10 GB)
 param(
-    [ValidateSet('1', '2', '3', '4', '5', '6', '7')][string]$Mode = '1',
+    [ValidateSet('1', '2', '3', '4', '5', '6', '7')][string]$Mode = '3',
     [string]$GameDir = '',
     [switch]$Check,
+    [switch]$PreloadOnly,
     [switch]$NoBackup,
-    # 启用人脸网格重定位计算，修复人物只剩眼睛、牙齿而脸部网格缺失的问题。
+    # Enable facial mesh relocation compute to fix missing character face meshes.
     [switch]$FaceMeshFix,
     # 16 GB RAM profile: Series S, no frame generation, lower texture/worker/staging memory caps.
     [switch]$Ram16
@@ -23,8 +24,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 
-# 标题管线哈希：前者负责人脸网格重定位，后者负责热浪/折射。
-# 默认启动为了性能会同时跳过两者；FaceMeshFix 只保留热浪跳过。
+# Title pipeline hashes: face mesh relocation and heat haze / refraction.
+# Both are skipped by default for performance; -FaceMeshFix keeps only heat haze skipped.
 $FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
 $HEAT_HAZE_HASH = '731a39171b568298'
 
@@ -92,14 +93,16 @@ if ($Ram16) {
     switch ($Mode) {
         '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
         '2' { $opts = @{}; $what = 'Series X 2560x1440, DLSS Quality, no frame generation' }
-        '3' { $opts = @{ SeriesS = $true; FrameGen = $true }; $what = 'Series S, DLSS Quality, frame generation 2x' }
+        '3' { $opts = @{ SeriesS = $true; FrameGen = $true }; $what = 'Series S, DLSS/FSR Quality, frame generation 2x (Recommended, default)' }
         '4' { $opts = @{ Dlss = 'performance'; FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Performance, frame generation 2x' }
         '5' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
         '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
         '7' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S, DLSS Performance, frame generation 2x, the 8 GB profile (less texture memory)' }
     }
 }
-$sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
+$slDefault = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
+$sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { $slDefault }
+$slCustom = [bool]$env:VICTORY_STREAMLINE_DIR
 $victory = Join-Path $repo 'target\release\victory.exe'
 # The checks play-foxhound.ps1 makes before the game loads (scripts\launch-checks.ps1; GPU scheduling read there).
 $checks = $false
@@ -111,14 +114,26 @@ if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue) {
         if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
         elseif ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $savedFgType = $Matches[1].Trim() }
+        elseif ($line -match '^\s*VICTORY_STREAMLINE_DIR\s*=(.*)$') {
+            $v = $Matches[1].Trim()
+            if ($v) { $sl = $v; $slCustom = $true }
+            else { $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { $slDefault }; $slCustom = [bool]$env:VICTORY_STREAMLINE_DIR }
+        }
     }
 }
-$gpuName = if ($checks) { Get-CardOwnMB $adapter -NameOnly }
+$selectedCard = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapter } else { $null }
+$gpuName = if ($selectedCard) { [string]$selectedCard.Name } elseif ($checks) { Get-CardOwnMB $adapter -NameOnly } else { '' }
 if (-not $gpuName) {
-    $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
+    $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+    $gpuName = ($gpus | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
+    if (-not $gpuName) {
+        $gpuName = ($gpus | Where-Object { $_.Name -match 'Radeon|\bAMD\b' } | Select-Object -First 1).Name
+    }
 }
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
-if ($noDlss) { $what = 'Series S, game upscaling, no frame generation' }
+$amdFsr4 = $checks -and (Test-AmdFsr4Card $gpuName)
+if ($noDlss -and -not $amdFsr4) { $what = 'Series S, game upscaling, no frame generation' }
+elseif ($amdFsr4) { $what = $what -replace 'DLSS', 'AMD FSR 3.1/4' }
 $hags = if ($checks) { Get-HagsState } else { '' }
 $hagsText = switch ($hags) {
     'on' { 'on' }
@@ -132,7 +147,10 @@ if ($Check) {
     Write-Host "game:    $gameExe"
     Write-Host "mode:    $(if ($Ram16) { '16gb' } else { $Mode }) ($what)"
     Write-Host "DLSS:    $(if ($noDlss) { 'unavailable on this card' } elseif (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
-    if ($noDlss) {
+    if ($amdFsr4) {
+        $fsrState = if (Test-PcFsrFiles (Get-FsrDir $repo -IncludeUpscaler)) { 'present' } else { 'downloaded on first start (~85 MB)' }
+        Write-Host "AMD FSR: PC FidelityFX FSR 3.1 / FSR 4 upscaler and frame generation files $fsrState."
+    } elseif ($noDlss) {
         $fsrState = if (Test-FsrFiles (Get-FsrDir $repo)) { 'present' } else { 'downloaded on first start' }
         Write-Host "FSR 3:   files $fsrState. Frame generation needs DLSS and stays off on this card."
     }
@@ -142,7 +160,7 @@ if ($Check) {
     if ($checks) {
         $ErrorActionPreference = 'Continue'
         try {
-            $cardMB = Get-CardOwnMB $adapter
+            $cardMB = if ($selectedCard) { [int64]$selectedCard.DedicatedMB } else { Get-CardOwnMB $adapter }
             $r = Get-LaunchReadings $GameDir (Get-CacheDir $env:VICTORY_CACHE_DIR $repo)
             $small = $cardMB -gt 0 -and $cardMB -lt $card8BelowMB
             $found = @(Format-LaunchChecks $r ([bool]$opts.FrameGen -and -not $noDlss) $cardMB $small '(the launcher turns it on; -NoCard8GB there turns it off)')
@@ -150,6 +168,11 @@ if ($Check) {
             Write-Host ("memory:  RAM {0:N1} GB, with the page files up to about {1:N0} GB; page files on {2}; %LOCALAPPDATA% on {3}, {4} GB free" -f ($r.RamMB / 1024), ($r.CommitMB / 1024), $(if ($pages) { $pages } else { 'none' }), "$($r.DataDrive)".TrimEnd('\'), [int]($r.FreeMB[$r.DataDrive] / 1024))
             if ($r.GameDrive) { Write-Host ("disks:   the game's folder on {0}, {1} GB free (whether that drive spins is not checked)" -f "$($r.GameDrive)".TrimEnd('\'), [int]($r.FreeMB[$r.GameDrive] / 1024)) }
             Write-Host "card:    $(if ($cardMB -gt 0) { "$cardMB MB of its own memory" } else { 'own memory not read' })"
+            if (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue) {
+                $ss = Get-ShaderCacheStatus -Repo $repo -SettingsFile $menuFile
+                Write-Host "shaders: $($ss.Summary)"
+                if ($ss.CheckLine) { $found += $ss.CheckLine }
+            }
             if ($found.Count) { $found | ForEach-Object { Write-Host "CHECK:   $_" } } else { Write-Host 'checks:  nothing wrong' }
         }
         catch { Write-Host 'checks:  could not be made' }
@@ -157,6 +180,13 @@ if ($Check) {
     exit 0
 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'The game is already running. Close it first.'; exit 1 }
+
+if ($PreloadOnly) {
+    $env:VICTORY_GAME_DIR = $GameDir
+    $ErrorActionPreference = 'Continue'
+    & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release -Dlss off -PreloadOnly
+    exit $LASTEXITCODE
+}
 
 # 2. Saves backup, verified file by file.
 if (-not $NoBackup) {
@@ -179,8 +209,8 @@ if (-not $NoBackup) {
     }
 }
 
-# 3. NVIDIA's DLSS and frame generation files, once.
-if (-not $noDlss -and -not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
+# 3. NVIDIA's DLSS and frame generation files, once (skip auto-download when a custom VICTORY_STREAMLINE_DIR is configured).
+if (-not $noDlss -and -not $slCustom -and -not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
     Write-Host 'Getting NVIDIA DLSS files (about 70 MB, once) ...'
     try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
     catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without DLSS and frame generation." }
@@ -189,7 +219,7 @@ if (-not $noDlss -and -not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
 
 # 4. Start (play-foxhound.ps1 builds target\release\victory.exe the first time).
 if (-not (Test-Path $victory)) { Write-Host 'First start: building the layer, a few minutes ...' }
-Write-Host "Starting GTA VI: $what"
+Write-Host "Starting GTA VI on Xiaohu: $what"
 Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
 $env:VICTORY_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
@@ -216,8 +246,11 @@ if (Test-Path -LiteralPath $menuFile) {
         if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $menuFgType = $Matches[1].Trim() }
     }
 }
-if ($opts.FrameGen -and -not $noDlss) {
-    if ($menuFgType -eq 'fsr') {
+if ($opts.FrameGen -and $amdFsr4) {
+    $opts.FrameGenX = 2
+    Write-Host ('GPU: {0}; AMD FSR 4 / FSR 3 frame generation 2x (FSR: 2X MAX)' -f $gpuName)
+} elseif ($opts.FrameGen -and -not $noDlss) {
+    if ($menuFgType -in 'fsr', 'fsr4') {
         $opts.FrameGenX = 2
         Write-Host ('GPU: {0}; frame generation 2x (FSR: 2X MAX)' -f $gpuName)
     } else {

@@ -21,6 +21,8 @@ mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+mod card_owner;
+#[cfg(windows)]
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -29,6 +31,8 @@ mod copystat;
 mod cpu_counts;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+#[cfg(windows)]
+mod flicker_diag;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
@@ -55,12 +59,36 @@ mod gpudetile;
 mod heap_marks;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub mod hwrt;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Optional hook called just before the F1 settings menu terminates the process for a restart
+/// (registered by input to stop pad rumble and release DualSense adaptive triggers).
+static ON_MENU_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn set_on_menu_exit(hook: fn()) {
+    let _ = ON_MENU_EXIT.set(hook);
+}
+
+#[cfg(windows)]
+pub(crate) fn run_on_menu_exit() {
+    if let Some(hook) = ON_MENU_EXIT.get() {
+        hook();
+    }
+}
+/// Low-latency input path (`VICTORY_INPUT_FAST=1`, off by default):
+/// decouples raw mouse/keyboard `WM_INPUT` onto a dedicated message-only thread,
+/// refreshes FOXHOUND/MAPPER readings on `GetCurrentReading` (with 4 ms background
+/// pad polling), and trims default mouse smoothing/return tails without changing FPS.
+pub fn fast_input() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPUT_FAST").is_some_and(|v| v == "1"))
+}
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -71,12 +99,18 @@ mod port;
 mod land;
 mod land_clash;
 pub mod list;
+#[cfg(windows)]
+mod mirror;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
+pub(crate) mod pm4_fast;
+#[cfg(windows)]
 mod pool;
+#[cfg(windows)]
+mod reflect_fast;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
@@ -102,6 +136,8 @@ mod sampler;
 mod sampled;
 #[cfg(windows)]
 pub mod shader_cache;
+#[cfg(windows)]
+pub mod shader_key;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -133,6 +169,10 @@ mod wswatch;
 #[cfg(windows)]
 mod texback;
 
+#[cfg(windows)]
+pub use host::adapter;
+#[cfg(windows)]
+pub use host::{MenuPadButton, push_menu_pad_button};
 #[cfg(windows)]
 pub use host::on_failure;
 /// Drops spare D3D12 upload scratch buffers to reclaim Windows committed memory.
@@ -184,7 +224,35 @@ pub fn keep_off_the_frames_cores(what: &str) {
 /// no-op when unset.
 #[cfg(windows)]
 pub fn keep_critical_on_fast_cores(what: &str) {
-    cores::keep_critical_on_fast_cores(what);
+    if !host::affinity::prefer_p_cores(what) {
+        cores::keep_critical_on_fast_cores(what);
+    }
+}
+
+/// How `victory-hle` handles the title's `SetThreadGroupAffinity` masks under
+/// `VICTORY_HYBRID_PCORE=1`.
+#[cfg(windows)]
+pub use host::affinity::TitleAffinityMode;
+
+/// Whether `VICTORY_HYBRID_PCORE=1` opt-in hybrid P-core / E-core affinity mode
+/// is enabled (strictly false when unset).
+#[cfg(windows)]
+pub fn hybrid_pcore_enabled() -> bool {
+    host::affinity::hybrid_pcore_enabled()
+}
+
+/// Effective title-affinity mode when `VICTORY_HYBRID_PCORE=1` is active.
+#[cfg(windows)]
+pub fn hybrid_title_affinity_mode() -> TitleAffinityMode {
+    host::affinity::title_affinity_mode()
+}
+
+/// Remaps an Xbox title processor mask onto physical P-cores and compute-tile
+/// E-cores on hybrid CPUs when `VICTORY_HYBRID_PCORE=1`; strict identity when
+/// unset or on homogeneous desktop CPUs.
+#[cfg(windows)]
+pub fn remap_title_affinity_mask(mask: usize) -> usize {
+    host::affinity::remap_title_affinity_mask(mask)
 }
 
 /// The logical processors [`keep_off_the_frames_cores`] leaves a thread on.
@@ -218,7 +286,7 @@ pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, stream_written as stream_memory_written,
-    title_memory_allocated, title_memory_freed, title_memory_made_real,
+    title_memory_allocated, title_memory_freed, title_memory_freed_gathered, title_memory_made_real,
     title_memory_notes_gathered, title_memory_reading, title_memory_remapped, title_memory_remapping,
     title_memory_splitting, title_memory_unmapping, title_memory_written, title_placeholder_reserved,
     use_lazy_views, use_soft_views,

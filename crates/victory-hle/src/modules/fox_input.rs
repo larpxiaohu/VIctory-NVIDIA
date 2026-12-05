@@ -148,6 +148,34 @@ fn fox_pad(c: &Controls, held: impl Fn(u8) -> bool, stick: (f32, f32)) -> PadSta
 mod profile_input;
 use profile_input::ProfileInput;
 
+fn mouse_smooth_seconds(layout: Option<&fox::profiles::Layout>, moving: bool, fast: bool) -> f32 {
+    match layout {
+        None => {
+            if !fast {
+                0.025
+            } else if moving {
+                0.008
+            } else {
+                0.012
+            }
+        }
+        Some(l) => {
+            let ms = if !moving {
+                if fast && (l.mouse_return - 65.).abs() < 0.01 {
+                    15.
+                } else {
+                    l.mouse_return
+                }
+            } else if fast && (l.mouse_smooth - 25.).abs() < 0.01 {
+                8.
+            } else {
+                l.mouse_smooth
+            };
+            ms / 1000.
+        }
+    }
+}
+
 pub(super) fn sample(keys: &[KeyState]) -> PadState {
     if fox::modes_enabled() && auto_enabled() {
         static OBSERVER: OnceLock<Mutex<seat::Observer>> = OnceLock::new();
@@ -190,15 +218,10 @@ pub(super) fn sample(keys: &[KeyState]) -> PadState {
         .replace(now)
         .map_or(0.008, |t| now.duration_since(t).as_secs_f32())
         .clamp(0.001, 0.1);
+    let fast = victory_gpu::fast_input();
     let stick = if c.mouse {
         for (v, d) in m.velocity.iter_mut().zip([dx, dy]) {
-            let seconds = c.layout.as_ref().map_or(0.025, |l| {
-                if d == 0 {
-                    l.mouse_return / 1000.
-                } else {
-                    l.mouse_smooth / 1000.
-                }
-            });
+            let seconds = mouse_smooth_seconds(c.layout.as_deref(), d != 0, fast);
             *v += (d as f32 / dt - *v) * (dt / seconds.max(f32::EPSILON)).min(1.);
         }
         if let Some(layout) = &c.layout {
@@ -282,4 +305,15 @@ fn scripted_spin_reaches_pad_with_mouse_idle() {
     }];
     let pad = sampled_pad(&Controls::default(), &keys, (0., 0.), |_| false);
     assert_eq!(pad.right_x, 1.);
+}
+
+#[cfg(test)]
+#[test]
+fn latency_fox_mouse_smooth_defaults_and_fast_mode() {
+    // Unset (`fast == false`): exact 25 ms classic FOXHOUND constant.
+    assert_eq!(mouse_smooth_seconds(None, true, false), 0.025);
+    assert_eq!(mouse_smooth_seconds(None, false, false), 0.025);
+    // `VICTORY_INPUT_FAST=1`: crisp 8 ms attack / 12 ms return.
+    assert_eq!(mouse_smooth_seconds(None, true, true), 0.008);
+    assert_eq!(mouse_smooth_seconds(None, false, true), 0.012);
 }

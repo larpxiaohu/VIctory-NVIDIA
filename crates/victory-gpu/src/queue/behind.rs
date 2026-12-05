@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -110,6 +110,21 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// For `VICTORY_PRESENT_OVERLAP=1` targeted recording-wake: returns the
+    /// opaque token of the first unfinished recording in a folded `Ask`, if any.
+    fn waiting_token(_ask: &Self::Ask) -> Option<usize> {
+        None
+    }
+    /// Whether the specific recording identified by `token` in `ask` has
+    /// finished (`SeqCst` read pairing with `thin::Recording::translated`).
+    fn token_done(_ask: &Self::Ask, _token: usize) -> bool {
+        false
+    }
+    /// Number of host lists if this item is a single `Job::Run` (for joined-part
+    /// tracking under `VICTORY_WATCH_ASK_FAST=1`); `None` for other variants.
+    fn run_list_count(&self) -> Option<usize> {
+        None
+    }
 }
 
 struct Entry<W> {
@@ -135,6 +150,14 @@ struct State<W> {
     /// Presents and submissions in the line or being done.
     presents: usize,
     runs: usize,
+    /// Overlapped presents currently in flight on `victory-send`
+    /// (`VICTORY_PRESENT_OVERLAP=1`): counted alongside `presents` in
+    /// [`Lane::wait_presents`] so title-frame input latency matches the
+    /// baseline inline-present path (zero extra queued frame).
+    in_flight_shows: usize,
+    /// Threads currently waiting on [`Lane::moved`], used to elide redundant
+    /// `notify_all()` broadcasts when no waiter is parked.
+    moved_waiters: u32,
     /// Per queue, the highest [`Work::mark_later`] of the waits it went past:
     /// what is behind a wait may have been written only before the wait was
     /// met, not before it was put in the line.
@@ -161,6 +184,16 @@ pub(super) struct Lane<W: Work> {
     work: Condvar,
     /// Something was done, or a look at the line ended.
     moved: Condvar,
+    /// Lock-free wake counter (`VICTORY_PRESENT_OVERLAP=1`): bumped without
+    /// taking `self.state` while `victory-submit` is actively working.
+    pending_wakes: AtomicU64,
+    /// True while `victory-submit` is parked inside `self.work.wait*()`
+    /// (Dekker-paired with `pending_wakes` via `SeqCst`).
+    sleeping: AtomicBool,
+    /// When parked on a single folded `Job::Lists` head under
+    /// `VICTORY_PRESENT_OVERLAP=1`, holds the address of its first undone
+    /// `Recording` (`0` = wake on any recording).
+    waiting_recording: AtomicUsize,
 }
 
 impl<W: Work> Lane<W> {
@@ -174,10 +207,15 @@ impl<W: Work> Lane<W> {
                 served: 0,
                 presents: 0,
                 runs: 0,
+                in_flight_shows: 0,
+                moved_waiters: 0,
                 floors: Vec::new(),
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
+            pending_wakes: AtomicU64::new(0),
+            sleeping: AtomicBool::new(false),
+            waiting_recording: AtomicUsize::new(0),
         }
     }
 
@@ -229,6 +267,16 @@ impl<W: Work> Lane<W> {
 
     /// Has the line looked at: something an entry stands at may have moved.
     pub(super) fn wake(&self) {
+        self.wake_inner(crate::host::present_overlap_asked());
+    }
+
+    pub(super) fn wake_inner(&self, overlap: bool) {
+        if overlap {
+            self.pending_wakes.fetch_add(1, SeqCst);
+            if !self.sleeping.load(SeqCst) {
+                return;
+            }
+        }
         let mut state = self.lock();
         if state.items.is_empty() {
             return;
@@ -236,6 +284,55 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         drop(state);
         self.work.notify_one();
+    }
+
+    /// Targeted recording-completion wake (`VICTORY_PRESENT_OVERLAP=1`): skips
+    /// both `LANE.state` lock and condvar wake when `victory-submit` is either
+    /// not sleeping or parked specifically waiting on a different `Recording`.
+    pub(super) fn wake_for_recording(&self, recording: usize) {
+        self.wake_for_recording_inner(recording, crate::host::present_overlap_asked());
+    }
+
+    pub(super) fn wake_for_recording_inner(&self, recording: usize, overlap: bool) {
+        if !overlap {
+            self.wake_inner(false);
+            return;
+        }
+        let target = self.waiting_recording.load(SeqCst);
+        if target != 0 && target != recording {
+            return;
+        }
+        self.pending_wakes.fetch_add(1, SeqCst);
+        if !self.sleeping.load(SeqCst) {
+            return;
+        }
+        let mut state = self.lock();
+        if state.items.is_empty() {
+            return;
+        }
+        state.asked += 1;
+        drop(state);
+        self.work.notify_one();
+    }
+
+    /// Notes an overlapped present published onto `victory-send` so
+    /// [`Lane::wait_presents`] preserves exact baseline input-frame backpressure.
+    pub(super) fn show_queued(&self) {
+        let mut state = self.lock();
+        state.in_flight_shows += 1;
+    }
+
+    /// Notes an overlapped present finished on `victory-send` and wakes any
+    /// title thread waiting in [`Lane::wait_presents`].
+    pub(super) fn show_done(&self) {
+        let notify = {
+            let mut state = self.lock();
+            state.in_flight_shows = state.in_flight_shows.saturating_sub(1);
+            !crate::host::present_overlap_asked() || state.moved_waiters > 0
+        };
+        if notify {
+            self.moved.notify_all();
+        }
     }
 
     /// Waits until everything in the line that is free to run has been done
@@ -251,69 +348,160 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         let ticket = state.asked;
         self.work.notify_one();
-        while state.served < ticket {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.served < ticket {
+            state.moved_waiters += 1;
+            while state.served < ticket {
+                state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.moved_waiters -= 1;
         }
     }
 
-    /// Waits until at most `most` presents are in the line.
+    /// Waits until at most `most` presents are in the line (including any
+    /// overlapped present currently executing on `victory-send`).
     pub(super) fn wait_presents(&self, most: usize) {
         let mut state = self.lock();
-        while state.presents > most {
+        if state.presents + state.in_flight_shows <= most {
+            return;
+        }
+        state.moved_waiters += 1;
+        while state.presents + state.in_flight_shows > most {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.moved_waiters -= 1;
     }
 
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
         let mut state = self.lock();
+        if !(state.runs > most && state.served < state.asked) {
+            return;
+        }
+        state.moved_waiters += 1;
         while state.runs > most && state.served < state.asked {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.moved_waiters -= 1;
     }
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        self.serve_inner(crate::host::present_overlap_asked())
+    }
+
+    fn serve_inner(&self, overlap: bool) -> ! {
         let measured = crate::cpu_counts::enabled();
         let mut blocked_lists = false;
+        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool, bool)> = Vec::with_capacity(8);
+        let mut blocked_target: Option<(usize, W::Ask)> = None;
+        let mut seen_wakes = if overlap { self.pending_wakes.load(Acquire) } else { 0 };
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    if overlap {
+                        let wakes_now = self.pending_wakes.load(SeqCst);
+                        if wakes_now != seen_wakes {
+                            seen_wakes = wakes_now;
+                            break;
+                        }
+                        if blocked_lists
+                            && let Some((token, ref ask)) = blocked_target
+                        {
+                            self.waiting_recording.store(token, SeqCst);
+                            self.sleeping.store(true, SeqCst);
+                            if W::token_done(ask, token) || self.pending_wakes.load(SeqCst) != seen_wakes {
+                                self.sleeping.store(false, Release);
+                                self.waiting_recording.store(0, Release);
+                                seen_wakes = self.pending_wakes.load(Acquire);
+                                break;
+                            }
+                        } else {
+                            self.waiting_recording.store(0, SeqCst);
+                            self.sleeping.store(true, SeqCst);
+                            if self.pending_wakes.load(SeqCst) != seen_wakes {
+                                self.sleeping.store(false, Release);
+                                seen_wakes = self.pending_wakes.load(Acquire);
+                                break;
+                            }
+                        }
+                    }
                     if state.items.is_empty() {
+                        let empty_start = crate::host::long_frames::enabled().then(Instant::now);
                         let _wall = crate::cpu_counts::wall::span("empty");
                         let _title = crate::cpu_counts::wall::title_idle();
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        if overlap {
+                            self.sleeping.store(false, Release);
+                            self.waiting_recording.store(0, Release);
+                            seen_wakes = self.pending_wakes.load(Acquire);
+                        }
+                        crate::host::long_frames::empty_title(empty_start);
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let waiting = (measured && blocked_lists).then(Instant::now);
+                        let lf_wait = crate::host::long_frames::enabled().then(Instant::now);
                         let _wall = crate::cpu_counts::wall::span(if blocked_lists { "waiting for lists" } else { "queue predicate" });
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         if let Some(start) = waiting { crate::cpu_counts::SUBMIT_WAIT.elapsed(start); }
+                        if blocked_lists {
+                            crate::host::long_frames::waiting_for_lists(lf_wait);
+                        } else {
+                            crate::host::long_frames::queue_predicate(lf_wait);
+                        }
                         state = back;
+                        if overlap {
+                            self.sleeping.store(false, Release);
+                            self.waiting_recording.store(0, Release);
+                            seen_wakes = self.pending_wakes.load(Acquire);
+                        }
                         if out.timed_out() {
                             break;
                         }
                     }
                 }
+                if overlap {
+                    self.sleeping.store(false, Release);
+                    self.waiting_recording.store(0, Release);
+                    seen_wakes = self.pending_wakes.load(SeqCst);
+                }
                 (state.asked, state.next)
             };
             blocked_lists = false;
-            while self.step(limit, &mut blocked_lists) {}
-            let mut state = self.lock();
-            state.served = state.served.max(asked);
-            drop(state);
-            self.moved.notify_all();
+            blocked_target = None;
+            while self.step_inner(limit, &mut blocked_lists, overlap, &mut heads, &mut blocked_target) {
+                blocked_lists = false;
+                blocked_target = None;
+            }
+            let notify = {
+                let mut state = self.lock();
+                state.served = state.served.max(asked);
+                !overlap || state.moved_waiters > 0
+            };
+            if notify {
+                self.moved.notify_all();
+            }
         }
     }
 
     /// Does what is free to run of the entries before number `limit`.
     #[cfg(test)]
     pub(super) fn look(&self, limit: u64) {
-        while self.step(limit, &mut false) {}
+        let mut heads = Vec::new();
+        let mut blocked_target = None;
+        while self.step_inner(limit, &mut false, false, &mut heads, &mut blocked_target) {}
+    }
+
+    /// As [`Lane::look`], with explicit `overlap` mode for unit tests and
+    /// microbenchmarks.
+    #[cfg(test)]
+    pub(super) fn look_overlap(&self, limit: u64, overlap: bool) {
+        let mut heads = Vec::with_capacity(8);
+        let mut blocked_target = None;
+        while self.step_inner(limit, &mut false, overlap, &mut heads, &mut blocked_target) {}
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -331,56 +519,98 @@ impl<W: Work> Lane<W> {
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64, blocked_lists: &mut bool) -> bool {
+    fn step_inner(
+        &self,
+        limit: u64,
+        blocked_lists: &mut bool,
+        overlap: bool,
+        heads: &mut Vec<(u64, usize, Option<W::Ask>, bool, bool)>,
+        blocked_target: &mut Option<(usize, W::Ask)>,
+    ) -> bool {
         // Each queue's first entry, oldest first.
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
-        // Whether one of them stands for others not known yet.
-        let mut folded = false;
+        heads.clear();
+        // How many of them stand for others not known yet.
+        let mut folded_count: usize = 0;
+        let mut single_folded_idx: usize = 0;
+        let mut fast_entry: Option<Entry<W>> = None;
         {
-            let state = self.lock();
+            let mut state = self.lock();
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
-                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
-                    folded |= e.what.folded();
+                    let ask = e.what.ask();
+                    let shows = e.what.shows();
+                    let is_folded = e.what.folded();
+                    if is_folded {
+                        folded_count += 1;
+                        single_folded_idx = heads.len();
+                    }
+                    heads.push((e.number, e.queue, ask, shows, is_folded));
                 }
+            }
+            if overlap
+                && let Some((_, _, None, _, _)) = heads.first()
+                && let Some(entry) = state.items.pop_front()
+            {
+                state.running = Some(entry.queue);
+                fast_entry = Some(entry);
             }
         }
-        let Some(&(first, ..)) = heads.first() else {
-            return false;
-        };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
-            Some(ask) => W::met(ask),
-            // A present comes behind everything given before it.
-            None => !shows || *number == first || !super::forces(),
-        });
-        let (number, forced) = match ready {
-            Some(head) => (head.0, false),
-            None => {
-                // Nothing is free to run. With a present in the line the
-                // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
-                if folded {
-                    *blocked_lists = true;
-                    return false;
+        let folded = folded_count > 0;
+        let (mut entry, forced) = if let Some(entry) = fast_entry {
+            (entry, false)
+        } else {
+            let Some((first, ..)) = heads.first() else {
+                return false;
+            };
+            let first = *first;
+            let ready = heads.iter().find(|(number, _, ask, shows, _)| match ask {
+                Some(ask) => W::met(ask),
+                // A present comes behind everything given before it.
+                None => !shows || *number == first || !super::forces(),
+            });
+            match ready {
+                Some(head) => {
+                    let number = head.0;
+                    let mut state = self.lock();
+                    let Some(at) = state.items.iter().position(|e| e.number == number) else {
+                        return false;
+                    };
+                    let Some(entry) = state.items.remove(at) else {
+                        return false;
+                    };
+                    state.running = Some(entry.queue);
+                    (entry, false)
                 }
-                let state = self.lock();
-                if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
-                    return false;
+                None => {
+                    // Nothing is free to run. With a present in the line the
+                    // oldest goes on regardless: a wait is not kept across
+                    // frames (`super::present`). (Not while there is work whose
+                    // parts are not known: it may be what is waited for.)
+                    if folded {
+                        *blocked_lists = true;
+                        if overlap
+                            && folded_count == 1
+                            && let Some(ask) = heads[single_folded_idx].2.take()
+                            && let Some(token) = W::waiting_token(&ask)
+                        {
+                            *blocked_target = Some((token, ask));
+                        }
+                        return false;
+                    }
+                    let mut state = self.lock();
+                    if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
+                        return false;
+                    }
+                    let Some(at) = state.items.iter().position(|e| e.number == first) else {
+                        return false;
+                    };
+                    let Some(entry) = state.items.remove(at) else {
+                        return false;
+                    };
+                    state.running = Some(entry.queue);
+                    (entry, true)
                 }
-                (first, true)
             }
-        };
-        let mut entry = {
-            let mut state = self.lock();
-            let Some(at) = state.items.iter().position(|e| e.number == number) else {
-                return false;
-            };
-            let Some(entry) = state.items.remove(at) else {
-                return false;
-            };
-            state.running = Some(entry.queue);
-            entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         // The highest mark of what it is made of (`crate::heap_marks`).
@@ -395,21 +625,39 @@ impl<W: Work> Lane<W> {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
             // is found first).
-            let mut state = self.lock();
-            state.running = None;
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
-            drop(state);
-            self.moved.notify_all();
+            let notify = {
+                let mut state = self.lock();
+                state.running = None;
+                let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
+                Self::unfold(&mut state, at, entry);
+                !overlap || state.moved_waiters > 0
+            };
+            if notify {
+                self.moved.notify_all();
+            }
             return true;
         }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
+        let mut floor: Option<u64> = None;
+        let track_parts = crate::watch::watch_ask_fast();
+        if track_parts {
+            GOING_PARTS.with(|cell| cell.borrow_mut().clear());
+        }
+        let mut passed_wait = false;
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
                 let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| Some((at, state.items.remove(at)?)))
+                match at.and_then(|at| Some((at, state.items.remove(at)?))) {
+                    Some(found) => Some(found),
+                    None => {
+                        if overlap {
+                            floor = Some(state.floor(entry.queue));
+                        }
+                        None
+                    }
+                }
             };
             let Some((at, next)) = next else {
                 break;
@@ -423,27 +671,45 @@ impl<W: Work> Lane<W> {
                     continue;
                 }
                 state.items.insert(at, next);
+                if overlap {
+                    floor = Some(state.floor(entry.queue));
+                }
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
-            let waits = what.ask().is_some() && what.raises();
+            let has_ask = what.ask().is_some();
+            let waits = has_ask && what.raises();
+            let part_len = if track_parts { what.run_list_count() } else { None };
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
+                    if has_ask {
+                        passed_wait = true;
+                    }
+                    if track_parts
+                        && run
+                        && let Some(len) = part_len
+                    {
+                        GOING_PARTS.with(|cell| cell.borrow_mut().push((number, len, passed_wait)));
+                    }
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    let mut state = self.lock();
+                    state.items.insert(at, Entry { number, queue, what, mark: theirs });
+                    if overlap {
+                        floor = Some(state.floor(entry.queue));
+                    }
                     break;
                 }
             }
         }
         if runs > 0 {
-            let floor = self.lock().floor(entry.queue);
+            let floor = floor.unwrap_or_else(|| self.lock().floor(entry.queue));
             entry.what.marked(mark.max(floor));
         }
         GOING.set(entry.number);
@@ -451,13 +717,19 @@ impl<W: Work> Lane<W> {
             FORCED_UNTIL.store(PRESENTS_GONE.load(Relaxed) + 2, Relaxed);
         }
         entry.what.go(forced);
-        {
+        if track_parts {
+            GOING_PARTS.with(|cell| cell.borrow_mut().clear());
+        }
+        let notify = {
             let mut state = self.lock();
             state.running = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
+            !overlap || state.moved_waiters > 0
+        };
+        if notify {
+            self.moved.notify_all();
         }
-        self.moved.notify_all();
         true
     }
 }
@@ -574,6 +846,23 @@ impl Work for Job {
         }
     }
 
+    fn waiting_token(ask: &Ask) -> Option<usize> {
+        let Ask::Lists(recordings) = ask else {
+            return None;
+        };
+        recordings.iter().find(|r| !r.done()).map(|r| std::sync::Arc::as_ptr(r) as usize)
+    }
+
+    fn token_done(ask: &Ask, token: usize) -> bool {
+        let Ask::Lists(recordings) = ask else {
+            return false;
+        };
+        recordings
+            .iter()
+            .find(|r| std::sync::Arc::as_ptr(r) as usize == token)
+            .is_none_or(|r| r.done_seqcst())
+    }
+
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
     }
@@ -584,6 +873,13 @@ impl Work for Job {
 
     fn waits(&self) -> bool {
         matches!(self, Job::Wait(..))
+    }
+
+    fn run_list_count(&self) -> Option<usize> {
+        match self {
+            Job::Run(_, _, order) => Some(order.len()),
+            _ => None,
+        }
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -750,6 +1046,9 @@ static LANE: Lane<Job> = Lane::new();
 thread_local! {
     /// On our thread: the number of the entry being done ([`going`]).
     static GOING: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    /// On our thread (`VICTORY_WATCH_ASK_FAST=1`): `(entry_number, list_count, passed_wait)`
+    /// for each additional `Job::Run` joined onto the current submission via `take_along`.
+    static GOING_PARTS: std::cell::RefCell<Vec<(u64, usize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Presents done, and the count of them up to which a wait was not met at a
@@ -762,6 +1061,15 @@ static FORCED_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// is doing now (what it took along goes with it). Elsewhere `u64::MAX`.
 pub(crate) fn going() -> u64 {
     if OURS.get() { GOING.get() } else { u64::MAX }
+}
+
+/// Snapshot of joined-part metadata `(entry_number, list_count, passed_wait)`
+/// for the current submission on `victory-submit` (`VICTORY_WATCH_ASK_FAST=1`).
+pub(crate) fn going_parts() -> Vec<(u64, usize, bool)> {
+    if !OURS.get() {
+        return Vec::new();
+    }
+    GOING_PARTS.with(|cell| cell.borrow().clone())
 }
 
 /// Why [`next_run`] gave nothing: not our thread; a wait not met at a
@@ -805,6 +1113,118 @@ pub(crate) fn next_run() -> Result<(u64, Vec<*const crate::host::HostList>), usi
     }
 }
 
+/// Under `VICTORY_SUBMIT_STEPS_FAST=1`: like [`next_run`], but mirrors
+/// [`Lane::step`]'s oldest-ready-head selection across queues by skipping
+/// leading `Job::Signal`s and already-met / flight-met waits, and unfolding at
+/// most one already-translated `Job::Lists` in place so `ask_ahead` can start
+/// `GetWriteWatch` on `victory-ask` while the current submission finishes its
+/// card copies (~1.6 ms) and `card_steps` (~1.5 ms). Never blocks on `LANE`
+/// (`try_lock`), never holds `LANE` while checking fences/memory/flights, and
+/// never peeks past a ready `Job::Present` or an unmet wait on the same queue.
+pub(crate) fn next_run_peek(
+    current_runs: &[&crate::host::HostList],
+) -> Result<(u64, Vec<*const crate::host::HostList>), usize> {
+    if !OURS.get() {
+        return Err(NEXT_NOT_OURS);
+    }
+    if PRESENTS_GONE.load(Relaxed) < FORCED_UNTIL.load(Relaxed) {
+        return Err(NEXT_FORCED);
+    }
+    enum Probe {
+        Found(u64, Vec<*const crate::host::HostList>),
+        Fence(usize, usize, u64),
+        Value(usize, crate::list::ValueWait),
+        Unfolded,
+        Done(usize),
+    }
+    let mut blocked_queues: Vec<usize> = Vec::new();
+    let mut unfolded_one = false;
+    let mut idx = 0usize;
+    loop {
+        let probe = {
+            let mut state = match LANE.state.try_lock() {
+                Ok(state) => state,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Err(NEXT_BUSY),
+            };
+            if state.items.is_empty() {
+                Probe::Done(NEXT_EMPTY)
+            } else {
+                loop {
+                    if idx >= state.items.len() {
+                        break Probe::Done(NEXT_NOT_A_RUN);
+                    }
+                    let queue = state.items[idx].queue;
+                    if blocked_queues.contains(&queue) {
+                        idx += 1;
+                        continue;
+                    }
+                    match &state.items[idx].what {
+                        Job::Signal(..) => {
+                            idx += 1;
+                        }
+                        &Job::Wait(fence, value) => {
+                            break Probe::Fence(queue, fence, value);
+                        }
+                        Job::Value(_, wait) => {
+                            break Probe::Value(queue, *wait);
+                        }
+                        Job::Lists(_, recordings) => {
+                            if !unfolded_one && recordings.iter().all(|r| r.done()) {
+                                unfolded_one = true;
+                                let entry = state.items.remove(idx).unwrap();
+                                Lane::unfold(&mut state, idx, entry);
+                                break Probe::Unfolded;
+                            }
+                            blocked_queues.push(queue);
+                            idx += 1;
+                        }
+                        Job::Run(_, lists, order) => {
+                            let number = state.items[idx].number;
+                            let hosts = order.iter().map(|&i| std::ptr::from_ref(lists[i].host())).collect();
+                            break Probe::Found(number, hosts);
+                        }
+                        Job::Present(..) => {
+                            if blocked_queues.is_empty() {
+                                break Probe::Done(NEXT_NOT_A_RUN);
+                            }
+                            blocked_queues.push(queue);
+                            idx += 1;
+                        }
+                        Job::Joined(..) => {
+                            blocked_queues.push(queue);
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        };
+        match probe {
+            Probe::Found(number, hosts) => return Ok((number, hosts)),
+            Probe::Done(why) => return Err(why),
+            Probe::Unfolded => {
+                LANE.moved.notify_all();
+                // Re-inspect `idx`, which now holds the first unfolded entry.
+            }
+            Probe::Fence(queue, fence, value) => {
+                if crate::fence::completed(fence as This) < value {
+                    blocked_queues.push(queue);
+                }
+                idx += 1;
+            }
+            Probe::Value(queue, wait) => {
+                let met = wait.met()
+                    || (crate::host::late() && crate::host::late_met_known(&wait) == Some(true))
+                    || current_runs.iter().any(|l| crate::host::will_meet(l, &wait));
+                if !met {
+                    blocked_queues.push(queue);
+                }
+                idx += 1;
+            }
+        }
+    }
+}
+
 /// Contiguous prefix of ready `Job::Run` entries at the front of `LANE`
 /// (before any wait, present, or non-run item), as `(entry_number, list_count)`.
 /// Used under `VICTORY_WATCH_FAST=1` right BEFORE a submission's `GetWriteWatch`
@@ -828,6 +1248,192 @@ pub(crate) fn ready_runs_prefix() -> Vec<(u64, usize)> {
         match &entry.what {
             Job::Run(_, _, order) => out.push((entry.number, order.len())),
             _ => break,
+        }
+    }
+    out
+}
+
+/// Result of [`next_run_fast`]: the next wait-free submission's entry number,
+/// its read-only host-list pointers, and an optional [`Recordings`] guard
+/// keeping translated `Job::Lists` recordings alive while `hosts` are read.
+pub(crate) struct NextRun {
+    pub(crate) number: u64,
+    pub(crate) hosts: Vec<*const crate::host::HostList>,
+    pub(crate) from_lists: bool,
+    _keep: Option<Recordings>,
+}
+
+/// Entry in the wait-free ready prefix snapshotted right before a write-watch
+/// asking begins (`VICTORY_WATCH_ASK_FAST=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadyRun {
+    pub(crate) number: u64,
+    /// Known list count of the entry's first `Job::Run`, or `None` if the entry
+    /// was still translating (`Job::Lists`) when snapshotted.
+    pub(crate) lists: Option<usize>,
+    /// True iff the entire entry is known to contain no internal `ValueWait`.
+    pub(crate) wait_free: bool,
+}
+
+/// `VICTORY_WATCH_ASK_FAST=1` version of [`next_run`]: skips leading
+/// transparent `Job::Signal` entries (no wait, no submission lock, no title
+/// writes) and peeks both unfolded `Job::Run` and fully-translated `Job::Lists`
+/// (up to the first `cut_list`, matching [`jobs_of`]). Stops at any wait,
+/// present, `cut_list` at index 0, or still-translating `Job::Lists`.
+pub(crate) fn next_run_fast() -> Result<NextRun, usize> {
+    if !OURS.get() {
+        return Err(NEXT_NOT_OURS);
+    }
+    if PRESENTS_GONE.load(Relaxed) < FORCED_UNTIL.load(Relaxed) {
+        return Err(NEXT_FORCED);
+    }
+    enum Peek {
+        Run(u64, Vec<*const crate::host::HostList>),
+        Lists(u64, Recordings),
+    }
+    let peek = {
+        let state = match LANE.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(NEXT_BUSY),
+        };
+        let mut found = None;
+        for entry in &state.items {
+            match &entry.what {
+                Job::Signal(..) => continue,
+                Job::Run(_, lists, order) => {
+                    let hosts: Vec<*const crate::host::HostList> =
+                        order.iter().map(|&i| std::ptr::from_ref(lists[i].host())).collect();
+                    found = Some(Ok(Peek::Run(entry.number, hosts)));
+                    break;
+                }
+                Job::Lists(_, recordings) => {
+                    if recordings.iter().all(|r| r.done()) {
+                        found = Some(Ok(Peek::Lists(entry.number, recordings.clone())));
+                    } else {
+                        found = Some(Err(NEXT_NOT_A_RUN));
+                    }
+                    break;
+                }
+                _ => {
+                    found = Some(Err(NEXT_NOT_A_RUN));
+                    break;
+                }
+            }
+        }
+        match found {
+            Some(Ok(p)) => p,
+            Some(Err(why)) => return Err(why),
+            None => return Err(NEXT_EMPTY),
+        }
+    };
+    match peek {
+        Peek::Run(number, hosts) => {
+            if hosts.is_empty() {
+                return Err(NEXT_NOT_A_RUN);
+            }
+            Ok(NextRun { number, hosts, from_lists: false, _keep: None })
+        }
+        Peek::Lists(number, recordings) => {
+            let mut hosts = Vec::with_capacity(recordings.len());
+            for r in recordings.iter() {
+                let back = r.back();
+                if back.is_null() {
+                    continue;
+                }
+                if crate::list::cut_list(back) {
+                    if hosts.is_empty() {
+                        return Err(NEXT_NOT_A_RUN);
+                    }
+                    break;
+                }
+                if let Some(h) = crate::list::host_list_peek(back) {
+                    hosts.push(std::ptr::from_ref(h));
+                }
+            }
+            if hosts.is_empty() {
+                return Err(NEXT_NOT_A_RUN);
+            }
+            Ok(NextRun { number, hosts, from_lists: true, _keep: Some(recordings) })
+        }
+    }
+}
+
+/// `VICTORY_WATCH_ASK_FAST=1` version of [`ready_runs_prefix`]: collects all
+/// contiguous wait-free `Job::Run` and `Job::Lists` entries at the front of
+/// `LANE` (skipping transparent `Job::Signal`s), stopping at any `Job::Wait`,
+/// `Job::Value`, `Job::Present`, `cut_list`, or incomplete `Job::Lists` (whose
+/// first pre-wait part is still eligible because it was already submitted
+/// before the asking started).
+pub(crate) fn ready_runs_prefix_fast() -> Vec<ReadyRun> {
+    if !OURS.get() {
+        return Vec::new();
+    }
+    if PRESENTS_GONE.load(Relaxed) < FORCED_UNTIL.load(Relaxed) {
+        return Vec::new();
+    }
+    enum Candidate {
+        Run(u64, usize),
+        DoneLists(u64, Recordings),
+    }
+    let candidates = {
+        let state = match LANE.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+        };
+        let mut list = Vec::new();
+        for entry in &state.items {
+            if list.len() >= 32 {
+                break;
+            }
+            match &entry.what {
+                Job::Signal(..) => continue,
+                Job::Run(_, _, order) => list.push(Candidate::Run(entry.number, order.len())),
+                Job::Lists(_, recordings) => {
+                    if recordings.iter().all(|r| r.done()) {
+                        list.push(Candidate::DoneLists(entry.number, recordings.clone()));
+                    } else {
+                        // Do not carry an untranslated `Job::Lists`: it may start with a
+                        // `cut_list` (`Job::Value`) whose unfolded `Job::Run` shares `entry.number`.
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        list
+    };
+    let mut out = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        match cand {
+            Candidate::Run(number, len) => {
+                out.push(ReadyRun { number, lists: Some(len), wait_free: true });
+            }
+            Candidate::DoneLists(number, recordings) => {
+                let mut first = 0usize;
+                let mut has_cut = false;
+                for r in recordings.iter() {
+                    let back = r.back();
+                    if back.is_null() {
+                        continue;
+                    }
+                    if crate::list::cut_list(back) {
+                        has_cut = true;
+                        break;
+                    }
+                    if crate::list::host_list_peek(back).is_some() {
+                        first += 1;
+                    }
+                }
+                if first == 0 {
+                    break;
+                }
+                out.push(ReadyRun { number, lists: Some(first), wait_free: !has_cut });
+                if has_cut {
+                    break;
+                }
+            }
         }
     }
     out
@@ -966,6 +1572,63 @@ fn frames_most() -> usize {
     *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
 }
 
+/// Just-in-time title pacing (`VICTORY_JIT_SIM=1`, off by default):
+/// shifts excess `wait_presents(1)` slack to BEFORE the title simulates and
+/// samples input for the next frame, keeping a 4 ms safety cushion so
+/// `victory-submit` is never starved.
+fn jit_sim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JIT_SIM").is_some_and(|v| v == "1"))
+}
+
+const JIT_WINDOW: usize = 8;
+const JIT_MARGIN_US: u64 = 4_000;
+const JIT_MAX_SLEEP_US: u64 = 12_000;
+const JIT_BAIL_WAITED_US: u64 = 1_000;
+
+struct JitPacer {
+    slack: [u64; JIT_WINDOW],
+    cursor: usize,
+    filled: usize,
+    prev_sleep_us: u64,
+}
+
+impl JitPacer {
+    const fn new() -> Self {
+        Self {
+            slack: [0; JIT_WINDOW],
+            cursor: 0,
+            filled: 0,
+            prev_sleep_us: 0,
+        }
+    }
+
+    /// Records how long `wait_presents` blocked on the frame just queued, and
+    /// returns how many microseconds to sleep BEFORE returning to the title
+    /// (shifting idle slack ahead of next-frame input sampling).
+    fn next_sleep_us(&mut self, waited_us: u64) -> u64 {
+        let total_slack = self.prev_sleep_us.saturating_add(waited_us);
+        self.slack[self.cursor] = total_slack;
+        self.cursor = (self.cursor + 1) % JIT_WINDOW;
+        if self.filled < JIT_WINDOW {
+            self.filled += 1;
+        }
+        if waited_us < JIT_BAIL_WAITED_US {
+            // CPU-bound frame or hitch touched the floor: bail immediately to 0.
+            self.slack = [0; JIT_WINDOW];
+            self.filled = 0;
+            self.prev_sleep_us = 0;
+            return 0;
+        }
+        let min_slack = self.slack[..self.filled].iter().copied().min().unwrap_or(0);
+        let sleep = min_slack.saturating_sub(JIT_MARGIN_US).min(JIT_MAX_SLEEP_US);
+        self.prev_sleep_us = sleep;
+        sleep
+    }
+}
+
+static JIT_PACER: Mutex<JitPacer> = Mutex::new(JitPacer::new());
+
 fn number(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
 }
@@ -986,7 +1649,11 @@ pub(super) fn on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        (std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1") || crate::list::thin::wanted()) && started()
+        let wanted = match std::env::var_os("VICTORY_ASYNC_SUBMIT") {
+            Some(v) => v == "1",
+            None => crate::list::thin::wanted(),
+        };
+        wanted && started()
     })
 }
 
@@ -1045,6 +1712,43 @@ pub(super) fn queued() -> u64 {
 /// Something a queue may stand at moved.
 pub(super) fn wake() {
     LANE.wake();
+}
+
+/// A thin-list recording at `recording` finished translating
+/// (`VICTORY_PRESENT_OVERLAP=1` targeted wake).
+pub(super) fn wake_for_recording(recording: usize) {
+    LANE.wake_for_recording(recording);
+}
+
+/// RAII ticket held by an overlapped `Published::Show` on `victory-send`
+/// (`VICTORY_PRESENT_OVERLAP=1`). Keeps `LANE.state.in_flight_shows` elevated
+/// until `Present` and `present_ends` complete so title-thread `wait_presents`
+/// preserves exact baseline input-frame backpressure with zero extra input lag.
+pub(crate) struct ShowTicket {
+    active: bool,
+}
+
+impl ShowTicket {
+    /// No-op ticket (for inline fallback / tests).
+    #[allow(dead_code)]
+    pub(crate) fn none() -> Self {
+        ShowTicket { active: false }
+    }
+}
+
+impl Drop for ShowTicket {
+    fn drop(&mut self) {
+        if self.active {
+            LANE.show_done();
+        }
+    }
+}
+
+/// Acquires a [`ShowTicket`] before publishing an overlapped `Show` onto
+/// `victory-send`.
+pub(crate) fn show_queued() -> ShowTicket {
+    LANE.show_queued();
+    ShowTicket { active: true }
 }
 
 /// This thread does work the line waits for.
@@ -1170,7 +1874,17 @@ pub(super) fn present(
     crate::frame_trace::mark("prior.wait", shown.frame, 0);
     LANE.wait_presents(frames_most());
     crate::frame_trace::mark("prior.resume", shown.frame, 0);
-    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let waited_us = began.elapsed().as_micros() as u64;
+    STATS[AT_PRESENT].fetch_add(waited_us, Relaxed);
+    if jit_sim() && frames_most() >= 1 {
+        let sleep_us = JIT_PACER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_sleep_us(waited_us);
+        if sleep_us > 0 {
+            std::thread::sleep(Duration::from_micros(sleep_us));
+        }
+    }
 }
 
 /// For the frame-rate line.
@@ -1612,5 +2326,329 @@ mod remap_tests {
         counts.sub(0x3000, 1);
         assert_eq!(counts.of(0x4000), 0);
         assert_eq!(counts.of(B), 1);
+    }
+
+    #[test]
+    fn latency_jit_pacer_cuts_gpu_slack_and_bails_on_cpu_bound() {
+        let mut pacer = JitPacer::new();
+        // Steady GPU-bound gameplay: title waits 11 ms in wait_presents(1).
+        // Frame 1: prev_sleep=0, waited=11ms -> total_slack=11ms -> sleep=11-4=7ms.
+        let s1 = pacer.next_sleep_us(11_000);
+        assert_eq!(s1, 7_000);
+        // Frame 2: slept 7ms before sim, so wait_presents now waits only 4ms -> total_slack=11ms -> stays steady at 7ms (no oscillation!).
+        let s2 = pacer.next_sleep_us(4_000);
+        assert_eq!(s2, 7_000);
+        // Frame 3: slightly tighter frame (waited 3ms -> total_slack=10ms) -> sleep trims to 6ms.
+        let s3 = pacer.next_sleep_us(3_000);
+        assert_eq!(s3, 6_000);
+        // Frame 4: sudden BOAT shore sweep / CPU-bound spike (waited 500us < 1ms) -> instant bailout to 0!
+        let s4 = pacer.next_sleep_us(500);
+        assert_eq!(s4, 0);
+        // Frame 5: still CPU-bound (waited 2ms < 4ms margin) -> stays 0.
+        let s5 = pacer.next_sleep_us(2_000);
+        assert_eq!(s5, 0);
+        // Very high slack is capped at JIT_MAX_SLEEP_US (12 ms).
+        let mut high = JitPacer::new();
+        assert_eq!(high.next_sleep_us(25_000), JIT_MAX_SLEEP_US);
+    }
+
+    /// `VICTORY_WATCH_ASK_FAST=1`: verifies `Lane::step` records joined-part
+    /// `(entry_number, list_count, passed_wait)` accurately across transparent
+    /// signals (`passed_wait == false`) and met waits (`passed_wait == true`).
+    #[test]
+    fn watch_ask_fast_going_parts_tracks_wait_boundaries() {
+        let _one = crate::watch::one_submission();
+        crate::watch::set_test_watch_ask_fast(Some(true));
+
+        #[derive(Clone)]
+        enum Mock {
+            Run(usize, Arc<Mutex<Vec<(u64, usize, bool)>>>),
+            Signal,
+            MetWait,
+        }
+        impl Work for Mock {
+            type Ask = bool;
+            fn ask(&self) -> Option<bool> {
+                match self {
+                    Mock::MetWait => Some(true),
+                    _ => None,
+                }
+            }
+            fn met(&a: &bool) -> bool {
+                a
+            }
+            fn shows(&self) -> bool {
+                false
+            }
+            fn runs(&self) -> bool {
+                matches!(self, Mock::Run(..))
+            }
+            fn run_list_count(&self) -> Option<usize> {
+                match self {
+                    Mock::Run(n, _) => Some(*n),
+                    _ => None,
+                }
+            }
+            fn take_along(&mut self, next: Self) -> Result<bool, Self> {
+                match (&mut *self, next) {
+                    (Mock::Run(n, _), Mock::Run(m, _)) => {
+                        *n += m;
+                        Ok(true)
+                    }
+                    (Mock::Run(..), Mock::Signal | Mock::MetWait) => Ok(false),
+                    (_, other) => Err(other),
+                }
+            }
+            fn go(self, _: bool) {
+                if let Mock::Run(_, out) = self {
+                    OURS.set(true);
+                    *out.lock().unwrap() = going_parts();
+                    OURS.set(false);
+                }
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let lane: Lane<Mock> = Lane::new();
+        // Entry 0: Run(2), Entry 1: Signal, Entry 2: Run(3), Entry 3: MetWait, Entry 4: Run(1)
+        lane.push(
+            A,
+            [
+                Mock::Run(2, captured.clone()),
+                Mock::Signal,
+                Mock::Run(3, captured.clone()),
+                Mock::MetWait,
+                Mock::Run(1, captured.clone()),
+            ],
+        );
+        lane.look(u64::MAX);
+        let got = captured.lock().unwrap().clone();
+        crate::watch::set_test_watch_ask_fast(None);
+        assert_eq!(
+            got,
+            vec![(2, 3, false), (4, 1, true)],
+            "part after Signal must have passed_wait=false; part after MetWait must have passed_wait=true"
+        );
+    }
+}
+
+#[cfg(test)]
+mod present_overlap_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    enum ShowJob {
+        Present,
+    }
+
+    impl Work for ShowJob {
+        type Ask = ();
+        fn ask(&self) -> Option<()> {
+            None
+        }
+        fn met(_: &()) -> bool {
+            true
+        }
+        fn shows(&self) -> bool {
+            matches!(self, ShowJob::Present)
+        }
+        fn runs(&self) -> bool {
+            false
+        }
+        fn waits(&self) -> bool {
+            false
+        }
+        fn go(self, _: bool) {}
+    }
+
+    #[test]
+    fn present_overlap_show_ticket_zero_extra_input_lag_backpressure() {
+        let lane = Lane::<ShowJob>::new();
+        // Frame 1 dequeued from LANE and now in flight on `victory-send`.
+        lane.show_queued();
+        // Title queues Frame 2 into LANE (`presents = 1`, `in_flight_shows = 1` => 2 > 1).
+        lane.push(1, [ShowJob::Present]);
+
+        std::thread::scope(|scope| {
+            let title = scope.spawn(|| lane.wait_presents(1));
+            std::thread::sleep(Duration::from_millis(25));
+            assert!(
+                !title.is_finished(),
+                "title must block while 1 present is queued and 1 is in flight on victory-send"
+            );
+            // Frame 1's Show finishes on `victory-send` (`ShowTicket::drop`).
+            lane.show_done();
+            title.join().unwrap();
+        });
+
+        // Also check `most = 0`: an in-flight Show alone blocks `wait_presents(0)`.
+        lane.look_overlap(u64::MAX, true);
+        lane.show_queued();
+        std::thread::scope(|scope| {
+            let title = scope.spawn(|| lane.wait_presents(0));
+            std::thread::sleep(Duration::from_millis(25));
+            assert!(!title.is_finished(), "wait_presents(0) must block while Show is in flight");
+            lane.show_done();
+            title.join().unwrap();
+        });
+    }
+
+    enum RecJob {
+        Folded(Arc<AtomicBool>, Arc<AtomicU64>),
+        Run(Arc<AtomicU64>),
+        Signal,
+    }
+
+    impl Work for RecJob {
+        type Ask = Arc<AtomicBool>;
+        fn ask(&self) -> Option<Self::Ask> {
+            match self {
+                RecJob::Folded(flag, _) => Some(flag.clone()),
+                _ => None,
+            }
+        }
+        fn met(flag: &Self::Ask) -> bool {
+            flag.load(Acquire)
+        }
+        fn waiting_token(flag: &Self::Ask) -> Option<usize> {
+            if flag.load(Acquire) {
+                None
+            } else {
+                Some(Arc::as_ptr(flag) as usize)
+            }
+        }
+        fn token_done(flag: &Self::Ask, token: usize) -> bool {
+            Arc::as_ptr(flag) as usize != token || flag.load(SeqCst)
+        }
+        fn folded(&self) -> bool {
+            matches!(self, RecJob::Folded(..))
+        }
+        fn unfold(self) -> Vec<Self> {
+            match self {
+                RecJob::Folded(_, done) => vec![RecJob::Run(done)],
+                other => vec![other],
+            }
+        }
+        fn shows(&self) -> bool {
+            false
+        }
+        fn runs(&self) -> bool {
+            matches!(self, RecJob::Run(..) | RecJob::Folded(..))
+        }
+        fn waits(&self) -> bool {
+            false
+        }
+        fn go(self, _: bool) {
+            if let RecJob::Run(done) = self {
+                done.fetch_add(1, AcqRel);
+            }
+        }
+    }
+
+    #[test]
+    fn present_overlap_targeted_recording_wake_and_lock_fusion_bench() {
+        // 1) Dekker zero-lost-wakeup stress test with targeted recording wakes.
+        let lane: &'static Lane<RecJob> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve_inner(true));
+
+        let completed = Arc::new(AtomicU64::new(0));
+        const ROUNDS: u64 = 200;
+        for round in 0..ROUNDS {
+            let target = Arc::new(AtomicBool::new(false));
+            let target_id = Arc::as_ptr(&target) as usize;
+            lane.push(1, [RecJob::Folded(target.clone(), completed.clone())]);
+
+            std::thread::scope(|scope| {
+                // 3 noise threads finishing unrelated recordings + 1 thread finishing target.
+                for w in 0..3usize {
+                    scope.spawn(move || {
+                        for k in 0..8usize {
+                            let unrelated = 0xDEAD_0000 + w * 1024 + k * 8;
+                            lane.wake_for_recording_inner(unrelated, true);
+                        }
+                    });
+                }
+                let target_clone = target.clone();
+                scope.spawn(move || {
+                    if round % 3 == 0 {
+                        std::thread::yield_now();
+                    }
+                    target_clone.store(true, SeqCst);
+                    lane.wake_for_recording_inner(target_id, true);
+                });
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while completed.load(Acquire) <= round {
+                assert!(
+                    Instant::now() < deadline,
+                    "lost wakeup on round {round} (completed={})",
+                    completed.load(Acquire)
+                );
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(completed.load(Acquire), ROUNDS);
+
+        // 2) Microbenchmark A: 200 unrelated recording completions/frame while
+        //    worker is parked on a specific target recording.
+        let bench_lane = Lane::<RecJob>::new();
+        let waited_flag = Arc::new(AtomicBool::new(false));
+        let waited_id = Arc::as_ptr(&waited_flag) as usize;
+        bench_lane.push(1, [RecJob::Folded(waited_flag.clone(), Arc::new(AtomicU64::new(0)))]);
+        bench_lane.waiting_recording.store(waited_id, SeqCst);
+        bench_lane.sleeping.store(true, SeqCst);
+
+        const WAKE_FRAMES: usize = 2_000;
+        const UNRELATED_PER_FRAME: usize = 200;
+        let t0 = Instant::now();
+        for f in 0..WAKE_FRAMES {
+            for k in 0..UNRELATED_PER_FRAME {
+                bench_lane.wake_for_recording_inner(0xBEEF_0000 + ((f + k) & 0xFF) * 8, false);
+            }
+        }
+        let base_wake_us = t0.elapsed().as_secs_f64() * 1e6 / WAKE_FRAMES as f64;
+
+        let t1 = Instant::now();
+        for f in 0..WAKE_FRAMES {
+            for k in 0..UNRELATED_PER_FRAME {
+                bench_lane.wake_for_recording_inner(0xBEEF_0000 + ((f + k) & 0xFF) * 8, true);
+            }
+        }
+        let opt_wake_us = t1.elapsed().as_secs_f64() * 1e6 / WAKE_FRAMES as f64;
+        eprintln!(
+            "[bench] recording wake (200 unrelated/frame): baseline={base_wake_us:.2} us/f, overlap={opt_wake_us:.2} us/f ({:.2}x)",
+            base_wake_us / opt_wake_us.max(1e-6)
+        );
+
+        // 3) Microbenchmark B: Lane::step_inner lock fusion + reusable heads Vec
+        //    (40 entries/frame: 20 Run + 20 Signal).
+        let step_lane = Lane::<RecJob>::new();
+        let sink = Arc::new(AtomicU64::new(0));
+        const STEP_FRAMES: usize = 3_000;
+        let mut base_total = Duration::ZERO;
+        let mut opt_total = Duration::ZERO;
+        for _ in 0..STEP_FRAMES {
+            for _ in 0..20 {
+                step_lane.push(1, [RecJob::Run(sink.clone()), RecJob::Signal]);
+            }
+            let s = Instant::now();
+            step_lane.look_overlap(u64::MAX, false);
+            base_total += s.elapsed();
+
+            for _ in 0..20 {
+                step_lane.push(1, [RecJob::Run(sink.clone()), RecJob::Signal]);
+            }
+            let s = Instant::now();
+            step_lane.look_overlap(u64::MAX, true);
+            opt_total += s.elapsed();
+        }
+        assert_eq!(sink.load(Relaxed), (STEP_FRAMES * 40) as u64);
+        let base_step_us = base_total.as_secs_f64() * 1e6 / STEP_FRAMES as f64;
+        let opt_step_us = opt_total.as_secs_f64() * 1e6 / STEP_FRAMES as f64;
+        eprintln!(
+            "[bench] Lane::step (40 items/frame): baseline={base_step_us:.2} us/f, overlap={opt_step_us:.2} us/f ({:.2}x)",
+            base_step_us / opt_step_us.max(1e-6)
+        );
     }
 }

@@ -71,17 +71,28 @@ pub(super) struct Placed {
     from: Option<usize>,
 }
 
+/// [`Placed::waits`]'s rule as a pure function for tests.
+pub(super) fn waits_for(src: usize, dst: usize, len: usize, from_upload: bool, written: &[(usize, usize)]) -> Waits {
+    let source = touches(written, src, src + len);
+    if source && from_upload {
+        return Waits::Yes;
+    }
+    match source || touches(written, dst, dst + len) {
+        true => Waits::ForReaders,
+        false => Waits::No,
+    }
+}
+
 impl Placed {
+    /// Whether this placed copy reads title memory on the CPU into upload memory
+    /// (`false` when copying GPU-to-GPU out of a shader-written host copy).
+    pub(super) fn from_upload(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
-        let source = touches(written, self.src, self.src + self.len);
-        if source && self.from.is_some() {
-            return Waits::Yes;
-        }
-        match source || touches(written, self.dst, self.dst + self.len) {
-            true => Waits::ForReaders,
-            false => Waits::No,
-        }
+        waits_for(self.src, self.dst, self.len, self.from.is_some(), written)
     }
 
     /// At submission, in the order of the steps: the list's upload memory
@@ -97,7 +108,15 @@ impl Placed {
         copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
         if let Some(to) = self.from {
             // SAFETY: the list's own upload memory of that many bytes.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
+            unsafe {
+                if crate::safecopy::wc_stream_fast() {
+                    if crate::safecopy::copy_to_wc_stream_v2(to as *mut u8, bytes.as_ptr(), self.len) {
+                        crate::safecopy::stream_fence();
+                    }
+                } else {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len);
+                }
+            }
         }
         if !free {
             return None;
@@ -142,8 +161,14 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
 /// # Safety
 /// An open list.
 unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+    // Default to legacy `ALIASING(NULL) + UAV(NULL)` barriers so command lists
+    // never mix Enhanced `list7.Barrier()` with legacy `list.ResourceBarrier()`
+    // on NVIDIA Blackwell/Ada drivers. Opt in via `VICTORY_PLACE_ENHANCED_BARRIER=1`.
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
+        if !std::env::var_os("VICTORY_PLACE_ENHANCED_BARRIER").is_some_and(|v| v == "1") {
+            return false;
+        }
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         // SAFETY: a feature structure of its size.
         let known = unsafe {
@@ -262,7 +287,7 @@ impl HostList {
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
         deferred.placed_written.push((dst, dst + len, to.clone()));
-        deferred.copies.push(Step::Placed(Placed {
+        deferred.push_step(Step::Placed(Placed {
             dst,
             src,
             len,
@@ -303,33 +328,40 @@ impl HostList {
             }
             let from = matched?;
             let slot = match deferred.placed_cbv.as_mut() {
-                Some((buf, cap, used)) if *used + alloc <= *cap => {
+                Some((buf, cap, used, dirty)) if *used + alloc <= *cap => {
                     let at = *used;
                     *used += alloc;
-                    Some((buf.clone(), at, true))
+                    Some((buf.clone(), at, true, *dirty))
                 }
                 _ => None,
             };
             (from, slot)
         };
+        let zero_pad = if super::resident_fast() { host.zero_pad_256() } else { None };
         if cbv_slot.is_none() {
             let cap = alloc.max(64 << 10);
             // The view includes the padding up to `alloc`, but the copy writes only
-            // `len`. Each aligned slot in a fresh buffer starts zeroed.
-            let buf = host.uav_buffer(cap)?;
+            // `len`. Fresh buffers start zeroed; reused `card_spare` buffers
+            // (`VICTORY_RESIDENT_FAST=1`) zero-pad `[at + len .. at + alloc)` via
+            // `zero_pad_256` while `cbv_buf` is in `COPY_DEST`.
+            let (buf, reused) = if zero_pad.is_some() {
+                card_spare::buffer_marked(host, cap)?
+            } else {
+                (host.uav_buffer(cap)?, false)
+            };
             name(&buf, || "placed constants on the card".into());
             let old = {
                 let mut deferred = self.deferred();
                 match deferred.placed_cbv.as_mut() {
-                    Some((existing, existing_cap, used)) if *used + alloc <= *existing_cap => {
+                    Some((existing, existing_cap, used, dirty)) if *used + alloc <= *existing_cap => {
                         let at = *used;
                         *used += alloc;
-                        cbv_slot = Some((existing.clone(), at, true));
+                        cbv_slot = Some((existing.clone(), at, true, *dirty));
                         None
                     }
                     _ => {
-                        cbv_slot = Some((buf.clone(), 0, false));
-                        deferred.placed_cbv.replace((buf, cap, alloc)).map(|(b, _, _)| b)
+                        cbv_slot = Some((buf.clone(), 0, false, reused));
+                        deferred.placed_cbv.replace((buf, cap, alloc, reused)).map(|(b, _, _, _)| b)
                     }
                 }
             };
@@ -337,11 +369,12 @@ impl HostList {
                 self.keep(&old);
             }
         }
-        let (cbv_buf, at, was_used) = cbv_slot?;
+        let (cbv_buf, at, was_used, dirty) = cbv_slot?;
+        let pad_len = placed_cbv_pad_len(dirty, len as u64, alloc);
         self.card_kind(super::card_times::Kind::OwnPlace, 0);
         // SAFETY: `self.list` is open; `cbv_buf` is kept alive in `Deferred`
         // until reset, `from` is a live host copy covering `[src, end)`, and
-        // `at..at + len` fits in `cbv_buf`.
+        // `at..at + alloc` fits in `cbv_buf` with `pad_len < 256 <= zero_pad`.
         unsafe {
             if was_used {
                 self.list.ResourceBarrier(&[transition(
@@ -352,6 +385,11 @@ impl HostList {
             }
             wait_for_all(host, &self.list);
             self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64);
+            if pad_len > 0
+                && let Some(zeros) = zero_pad
+            {
+                self.list.CopyBufferRegion(&cbv_buf, at + len as u64, zeros, 0, pad_len);
+            }
             self.list.ResourceBarrier(&[transition(
                 &cbv_buf,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -393,6 +431,12 @@ impl HostList {
         self.keep(&buffer);
         Some(buffer)
     }
+}
+
+/// Tail padding bytes `[at + len .. at + alloc)` that must be zeroed in a
+/// reused `placed_cbv` slot (always `< 256`, matching `Host::zero_pad_256`).
+fn placed_cbv_pad_len(dirty: bool, len: u64, alloc: u64) -> u64 {
+    if dirty { alloc.saturating_sub(len) } else { 0 }
 }
 
 #[cfg(test)]
@@ -475,6 +519,17 @@ mod tests {
         // SAFETY: `base` was allocated with `VirtualAlloc` and `list` has finished.
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn ram_tex_deep_placed_cbv_zero_pad_tail_math() {
+        for len in [1u64, 16, 255, 256, 257, 300, 512, 4097] {
+            let alloc = len.next_multiple_of(256);
+            assert_eq!(super::placed_cbv_pad_len(false, len, alloc), 0);
+            let pad = super::placed_cbv_pad_len(true, len, alloc);
+            assert_eq!(pad, alloc - len);
+            assert!(pad < 256, "pad {pad} must fit in permanent 256-byte zero buffer");
         }
     }
 }

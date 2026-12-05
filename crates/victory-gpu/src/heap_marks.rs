@@ -29,6 +29,23 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Whether the opt-in indirect + heap-sync + heap-buffer CPU fast path is on
+/// (`VICTORY_INDIRECT_HEAP_FAST=1`, read once; strictly off when unset so
+/// unset is 100% bit-identical to `rel/v2.2-tester`).
+#[inline]
+pub(crate) fn indirect_heap_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_INDIRECT_HEAP_FAST");
+        if on {
+            tracing::info!(
+                "VICTORY_INDIRECT_HEAP_FAST=1: fast indirect batching, zero-alloc RootArgs/Table, lock-free heap_marks & heap-buffer/texture pass enabled"
+            );
+        }
+        on
+    })
+}
+
 /// Whether the switch is on.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -43,6 +60,16 @@ pub(crate) fn on() -> bool {
 /// now; with `asked == done + 1` round `asked` may be running already.
 pub(crate) fn round_after(asked: u64, done: u64) -> (u64, bool) {
     if asked >= done + 2 { (asked, false) } else { (asked + 1, true) }
+}
+
+/// With rounds `asked` asked for and `started` already folded into the
+/// currently running or completed pass (`VICTORY_INDIRECT_HEAP_FAST=1`):
+/// any round `asked > started` has not yet begun its `sync_heaps()` scan and
+/// is therefore guaranteed to begin strictly after this call; otherwise a new
+/// round `asked + 1` must be requested.
+#[inline]
+pub(crate) fn round_after_started(asked: u64, started: u64) -> (u64, bool) {
+    if asked > started { (asked, false) } else { (asked + 1, true) }
 }
 
 thread_local! {
@@ -184,6 +211,75 @@ mod tests {
         for (call, round) in given {
             if let Some(&at) = began.get(&round) {
                 assert!(at > call, "round {round} began at {at}, before the call at {call}");
+            }
+        }
+    }
+
+    #[test]
+    fn ihf_indirect_heap_fast_is_off_when_unset() {
+        if std::env::var_os("VICTORY_INDIRECT_HEAP_FAST").is_none() {
+            assert!(!indirect_heap_fast());
+        }
+    }
+
+    /// `round_after_started` coalesces bursts of queued rounds into one pass
+    /// while strictly preserving the happens-before guarantee: every pass that
+    /// satisfies `round` begins strictly after every caller handed `round`.
+    #[test]
+    fn ihf_round_after_started_coalesces_while_preserving_happens_before() {
+        assert_eq!(round_after_started(0, 0), (1, true));
+        assert_eq!(round_after_started(1, 0), (1, false));
+        assert_eq!(round_after_started(1, 1), (2, true));
+        assert_eq!(round_after_started(5, 3), (5, false));
+        assert_eq!(round_after_started(5, 5), (6, true));
+
+        let (mut asked, mut started, mut done) = (0u64, 0u64, 0u64);
+        // Each started pass covers `(prev_started + 1)..=target` and begins at `call`.
+        let mut pass_began: Vec<(u64, u64, u64)> = Vec::new();
+        let mut given: Vec<(u64, u64)> = Vec::new();
+        let mut running_target: Option<u64> = None;
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut passes = 0u64;
+        for call in 1..20_000u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed % 4 {
+                // Title submit: round_after_started
+                0 | 1 => {
+                    let (round, ask) = round_after_started(asked, started);
+                    if ask {
+                        asked = round;
+                    }
+                    given.push((call, round));
+                }
+                // Worker finishes current pass: done = target
+                2 => {
+                    if let Some(target) = running_target.take() {
+                        assert!(target > done);
+                        done = target;
+                    }
+                }
+                // Worker begins a coalesced pass for everything asked so far
+                _ => {
+                    if running_target.is_none() && asked > done {
+                        let prev_started = started;
+                        let target = asked;
+                        started = target;
+                        running_target = Some(target);
+                        pass_began.push((prev_started + 1, target, call));
+                        passes += 1;
+                    }
+                }
+            }
+        }
+        assert!(passes > 0);
+        for (call, round) in given {
+            if let Some(&(_, _, at)) = pass_began.iter().find(|&&(lo, hi, _)| round >= lo && round <= hi) {
+                assert!(
+                    at > call,
+                    "coalesced pass covering round {round} began at {at}, before caller at {call}"
+                );
             }
         }
     }

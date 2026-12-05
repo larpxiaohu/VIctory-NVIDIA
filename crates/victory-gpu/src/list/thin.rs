@@ -92,6 +92,15 @@ fn bakes(pipeline: This) -> bool {
     in_order() > 0 && !pipeline.is_null() && bakes(pipeline)
 }
 
+fn prefetch_pipeline(pipeline: This) {
+    #[cfg(not(test))]
+    if crate::hwrt::fast_load_on() && !pipeline.is_null() {
+        crate::pipeline::prefetch(pipeline);
+    }
+    #[cfg(test)]
+    let _ = pipeline;
+}
+
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -181,6 +190,7 @@ impl Front {
         self.here = false;
         self.bound(bakes(pipeline));
         self.hold_pipeline(pipeline);
+        prefetch_pipeline(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -268,18 +278,26 @@ impl Front {
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(pool::chunk_words() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
-        let schedule = {
+        let (schedule, handed) = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
             inner.handed += 1;
-            !std::mem::replace(&mut inner.scheduled, true)
+            (!std::mem::replace(&mut inner.scheduled, true), inner.handed)
         };
         if schedule {
             if let Some(pool) = POOL.get() {
                 let pref = recording.last_worker.load(Acquire);
                 pool.push(recording.clone(), pref);
             } else {
-                held(&READY).push_back(recording.clone());
+                let mut ready = held(&READY);
+                enqueue_ready(
+                    &mut ready,
+                    recording.clone(),
+                    handed,
+                    crate::shadow::list_fast_v2(),
+                );
+                READY_LEN.store(ready.len(), Release);
+                drop(ready);
                 WORK.notify_one();
             }
         }
@@ -300,6 +318,9 @@ impl Front {
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Lock-free length hint for [`READY`], updated under [`READY`]'s mutex for
+/// sub-5 us active-burst peeks before Condvar parking (`VICTORY_LIST_WORKERS_SMART`).
+static READY_LEN: AtomicUsize = AtomicUsize::new(0);
 static WORK: Condvar = Condvar::new();
 /// Work-stealing pool when `VICTORY_THIN_POOL=1`.
 static POOL: OnceLock<pool::ThinPool<Arc<Recording>>> = OnceLock::new();
@@ -316,6 +337,19 @@ static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Schedules a recording onto `READY`. Under `VICTORY_LIST_FAST_V2=1`,
+/// multi-chunk continuation recordings (`handed > 1`) push to the front so
+/// long straggler lists never queue behind short fresh lists while keeping
+/// all 12 list workers active.
+#[inline]
+fn enqueue_ready<T>(ready: &mut VecDeque<T>, item: T, handed: u64, priority_continuations: bool) {
+    if priority_continuations && handed > 1 {
+        ready.push_front(item);
+    } else {
+        ready.push_back(item);
+    }
 }
 
 /// One recording of a title list: what was written of it and not translated
@@ -368,6 +402,12 @@ impl Recording {
         self.done.load(Acquire)
     }
 
+    /// `SeqCst` completion check for `VICTORY_PRESENT_OVERLAP=1` targeted
+    /// recording-wake Dekker barrier.
+    pub(crate) fn done_seqcst(&self) -> bool {
+        self.done.load(SeqCst)
+    }
+
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
         let mut inner = held(&self.inner);
@@ -393,11 +433,13 @@ impl Recording {
         if pooled {
             self.last_worker.store(worker, Release);
         }
-        // Under `VICTORY_THIN_POOL=1`, hold one `KeepRefScope` across
-        // back-to-back queued chunks of the same recording and flush before
-        // `translated()` whenever the recording closes or its chunk queue
-        // empties (amortizing shard locks across finer 256-word chunks).
-        let _keep_ref = pooled.then(crate::descriptor::host::KeepRefScope::enter);
+        // Under `VICTORY_THIN_POOL=1` or `VICTORY_LIST_FAST_V2=1`, hold one
+        // `KeepRefScope` across back-to-back queued chunks of the same
+        // recording and flush before `translated()` whenever the recording
+        // closes or its chunk queue empties (amortizing shard locks across
+        // chunks without reducing the 12-worker pool).
+        let hold_scope = pooled || crate::shadow::list_fast_v2();
+        let _keep_ref = hold_scope.then(crate::descriptor::host::KeepRefScope::enter);
         let measured = crate::cpu_counts::enabled();
         loop {
             let (chunk, back, start, more_queued) = {
@@ -423,7 +465,7 @@ impl Recording {
             } else {
                 self.translate_on::<false>(back, &chunk)
             };
-            if pooled && (closed || !more_queued) {
+            if hold_scope && (closed || !more_queued) {
                 crate::descriptor::host::flush_local_scope();
             }
             self.translated(chunk, closed, true, start.map(|t| (t, worker, draws)));
@@ -494,7 +536,8 @@ impl Recording {
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
             let pipelines = std::mem::take(&mut inner.pipelines);
-            self.done.store(true, Release);
+            let overlap = crate::host::present_overlap_asked();
+            self.done.store(true, if overlap { SeqCst } else { Release });
             self.moved.notify_all();
             drop(inner);
             drop(pipelines);
@@ -502,9 +545,13 @@ impl Recording {
             STATS[2].fetch_add(1, Relaxed);
             // (Not in the tests, which have no line.)
             #[cfg(test)]
-            let _ = crate::queue::line_moved;
+            let _ = (crate::queue::line_moved, crate::queue::line_moved_recording);
             #[cfg(not(test))]
-            crate::queue::line_moved();
+            if overlap {
+                crate::queue::line_moved_recording(std::ptr::from_ref(self) as usize);
+            } else {
+                crate::queue::line_moved();
+            }
         }
     }
 }
@@ -575,41 +622,73 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let use_pool = pool::thin_pool_on();
+    let smart_workers = crate::host::affinity::list_workers_smart_enabled();
     let (threads, effective_lps) = if use_pool {
-        pool::worker_count()
+        let (t, lps) = pool::worker_count();
+        let t = if smart_workers {
+            crate::host::affinity::smart_list_worker_count(Some(t))
+        } else {
+            t
+        };
+        (t, lps)
     } else {
-        let t = std::env::var("VICTORY_THIN_THREADS")
+        let asked = std::env::var("VICTORY_THIN_THREADS")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(8usize)
-            .clamp(1, 32);
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let t = if smart_workers {
+            crate::host::affinity::smart_list_worker_count(asked)
+        } else {
+            asked.unwrap_or(8usize).clamp(1, 32)
+        };
         (t, 0)
     };
+    crate::host::affinity::log_startup_topology(threads);
     if use_pool {
         let _ = POOL.set(pool::ThinPool::new(threads));
     }
+    let smart_parking = crate::host::affinity::smart_idle_parking_enabled();
     for i in 0..threads {
         let worker = move || {
             if crate::cpu_counts::enabled() { crate::cpu_counts::WORKERS.add(1); }
             crate::host::long_frames::list_worker();
-            crate::cores::keep_list_worker_on_fast_cores("victory-list", i);
+            if !crate::host::affinity::place_list_worker("victory-list", i) {
+                crate::cores::keep_list_worker_on_fast_cores("victory-list", i);
+            }
             crate::queue::no_drain_here();
+            let mut just_worked = false;
             loop {
                 let recording = if let Some(pool) = POOL.get() {
                     let Some(r) = pool.pop_or_wait(i) else { break };
                     r
                 } else {
+                    if smart_parking && just_worked && READY_LEN.load(Acquire) == 0 {
+                        // Sub-3 us active-burst peek avoids ~50 us Condvar wake latency
+                        // on back-to-back recordings, then parks immediately (0 W idle).
+                        for _ in 0..16 {
+                            if READY_LEN.load(Acquire) > 0 {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
                     let mut ready = held(&READY);
                     loop {
                         match ready.pop_front() {
-                            Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                            Some(r) => {
+                                READY_LEN.store(ready.len(), Release);
+                                break r;
+                            }
+                            None => {
+                                READY_LEN.store(0, Release);
+                                ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+                            }
                         }
                     }
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(i))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                just_worked = true;
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
@@ -830,6 +909,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     // the call, or the first written down again ([`in_order`]).
     front(this).bound(bakes(pipeline));
     front(this).hold_pipeline(pipeline);
+    prefetch_pipeline(pipeline);
     put_pipeline(this, pipeline);
 }
 extern "system" fn list_close(this: This) -> HRESULT {
@@ -1477,5 +1557,129 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+}
+
+#[cfg(test)]
+mod cpu_list_refresh_thin {
+    use super::enqueue_ready;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn continuation_priority_ordering_and_tail_latency() {
+        // 1. Verify exact `enqueue_ready` semantics when OFF vs ON.
+        let mut q = VecDeque::new();
+        enqueue_ready(&mut q, ("fresh-1", 1u64), 1, false);
+        enqueue_ready(&mut q, ("fresh-2", 1u64), 1, false);
+        enqueue_ready(&mut q, ("cont-2", 2u64), 2, false);
+        assert_eq!(q.pop_front().unwrap().0, "fresh-1");
+        assert_eq!(q.pop_front().unwrap().0, "fresh-2");
+        assert_eq!(q.pop_front().unwrap().0, "cont-2");
+
+        enqueue_ready(&mut q, ("fresh-1", 1u64), 1, true);
+        enqueue_ready(&mut q, ("fresh-2", 1u64), 1, true);
+        enqueue_ready(&mut q, ("cont-2", 2u64), 2, true);
+        enqueue_ready(&mut q, ("fresh-3", 1u64), 1, true);
+        // Continuation jumps ahead of queued fresh lists while fresh lists stay FIFO.
+        assert_eq!(q.pop_front().unwrap().0, "cont-2");
+        assert_eq!(q.pop_front().unwrap().0, "fresh-1");
+        assert_eq!(q.pop_front().unwrap().0, "fresh-2");
+        assert_eq!(q.pop_front().unwrap().0, "fresh-3");
+
+        // 2. Deterministic 12-worker discrete-event simulation matching HEAVY
+        // frame shape: 1 heavy straggler list (24 serial chunks x 500 us = 12 ms)
+        // competing with bursts of short 1-chunk lists across 12 workers.
+        // Proves continuation-first (`priority = true`) cuts makespan /
+        // `waiting for lists` tail latency vs FIFO without reducing worker count.
+        let simulate = |priority: bool| -> u64 {
+            const WORKERS: usize = 12;
+            const HEAVY_CHUNKS: u64 = 24;
+            const HEAVY_CHUNK_US: u64 = 500;
+            const SHORT_CHUNK_US: u64 = 450;
+            const BURST_TIMES: [u64; 8] = [400, 1_400, 2_400, 3_400, 4_400, 5_400, 6_400, 7_400];
+            const BURST_SIZE: usize = 24;
+
+            let mut worker_free = [0u64; WORKERS];
+            let mut ready: VecDeque<(bool, u64, u64)> = VecDeque::new(); // (is_heavy, handed, arrival_us)
+            // Initial frame start: heavy list chunk 1 starts alongside 11 short lists.
+            enqueue_ready(&mut ready, (true, 1, 0), 1, priority);
+            for _ in 0..11 {
+                enqueue_ready(&mut ready, (false, 1, 0), 1, priority);
+            }
+            let mut next_burst = 0usize;
+            let mut heavy_done_at = 0u64;
+            let mut heavy_next_chunk = 2u64;
+            let mut pending_heavy: Option<(u64, u64)> = None;
+
+            loop {
+                let min_free = *worker_free.iter().min().unwrap();
+                while next_burst < BURST_TIMES.len() && BURST_TIMES[next_burst] <= min_free {
+                    let t = BURST_TIMES[next_burst];
+                    for _ in 0..BURST_SIZE {
+                        enqueue_ready(&mut ready, (false, 1, t), 1, priority);
+                    }
+                    next_burst += 1;
+                }
+                if let Some((handed, arrive)) = pending_heavy
+                    && arrive <= min_free
+                {
+                    enqueue_ready(&mut ready, (true, handed, arrive), handed, priority);
+                    pending_heavy = None;
+                }
+                if ready.is_empty() {
+                    let next_b = BURST_TIMES.get(next_burst).copied();
+                    match (pending_heavy, next_b) {
+                        (Some((handed, arrive)), Some(bt)) if bt <= arrive => {
+                            for _ in 0..BURST_SIZE {
+                                enqueue_ready(&mut ready, (false, 1, bt), 1, priority);
+                            }
+                            next_burst += 1;
+                            let _ = (handed, arrive);
+                        }
+                        (Some((handed, arrive)), _) => {
+                            pending_heavy = None;
+                            enqueue_ready(&mut ready, (true, handed, arrive), handed, priority);
+                        }
+                        (None, Some(bt)) => {
+                            for _ in 0..BURST_SIZE {
+                                enqueue_ready(&mut ready, (false, 1, bt), 1, priority);
+                            }
+                            next_burst += 1;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                let (is_heavy, _handed, arrive) = ready.pop_front().unwrap();
+                let (w_idx, &w_time) = worker_free
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, t)| *t)
+                    .unwrap();
+                let start = w_time.max(arrive);
+                let dur = if is_heavy { HEAVY_CHUNK_US } else { SHORT_CHUNK_US };
+                let end = start + dur;
+                worker_free[w_idx] = end;
+                if is_heavy {
+                    heavy_done_at = end;
+                    if heavy_next_chunk <= HEAVY_CHUNKS {
+                        pending_heavy = Some((heavy_next_chunk, end + 20));
+                        heavy_next_chunk += 1;
+                    }
+                }
+            }
+            let makespan = *worker_free.iter().max().unwrap();
+            assert!(makespan >= heavy_done_at);
+            makespan
+        };
+
+        let fifo_us = simulate(false);
+        let prio_us = simulate(true);
+        eprintln!(
+            "BENCH cpu_list_refresh thin_12w_straggler: fifo={:.2} ms, priority_cont={:.2} ms (saved {:.2} ms)",
+            fifo_us as f64 / 1000.0,
+            prio_us as f64 / 1000.0,
+            (fifo_us.saturating_sub(prio_us)) as f64 / 1000.0,
+        );
+        assert!(prio_us < fifo_us, "expected continuation-first ({prio_us} us) < FIFO ({fifo_us} us)");
     }
 }

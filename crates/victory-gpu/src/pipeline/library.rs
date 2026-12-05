@@ -49,7 +49,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -91,6 +91,125 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// at most every 20 s).
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_STORES: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_LIBRARY_STORE_DEFER=1` (unset: off): when a background
+/// `host-pipelines.bin` save holds `library.saving.write()` (1-4 s while
+/// serialising >1 GB), workers that finish compiling a new PSO defer
+/// `StorePipeline` to a bounded queue and return `Ok(pso)` immediately
+/// instead of stalling on the write lock; `save()` also drops the write lock
+/// before `replace_library()` and drains deferred stores before and after
+/// serialising.
+#[cfg(test)]
+fn defer_store_for(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_some_and(|v| v == "1")
+}
+
+fn defer_store_for_with_rt(env: Option<&std::ffi::OsStr>, hw_rt_perf: bool) -> bool {
+    match env {
+        Some(v) => v == "1",
+        None => hw_rt_perf,
+    }
+}
+
+fn defer_store() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = defer_store_for_with_rt(
+            std::env::var_os("VICTORY_LIBRARY_STORE_DEFER").as_deref(),
+            crate::hwrt::perf_on(),
+        );
+        if on {
+            tracing::info!("non-blocking deferred pipeline library stores enabled");
+        }
+        on
+    })
+}
+
+const PENDING_STORE_CAP: usize = 4096;
+
+struct PendingStore {
+    wide: HSTRING,
+    pso: ID3D12PipelineState,
+    guarded: bool,
+}
+
+// SAFETY: D3D12 pipeline state objects are free-threaded; HSTRING is Send.
+unsafe impl Send for PendingStore {}
+
+static PENDING_STORES: Mutex<Vec<PendingStore>> = Mutex::new(Vec::new());
+static SAVE_IO: Mutex<()> = Mutex::new(());
+
+fn store_into_library(library: &Library, wide: &HSTRING, pso: &ID3D12PipelineState, guarded: bool) {
+    // SAFETY: a live pipeline; a name already stored (a description that
+    // differs) is refused, which leaves the library as it was.
+    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+        library.added.fetch_add(1, Ordering::Relaxed);
+        if guarded {
+            GUARDED_STORED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Attempts an immediate store under `lock.try_read()`; if a writer holds
+/// `lock`, enqueues `item` in `pending` (up to `cap`) and returns `false`
+/// without blocking.
+fn try_store_or_defer<T>(
+    lock: &RwLock<()>,
+    pending: &Mutex<Vec<T>>,
+    cap: usize,
+    item: T,
+    store: impl FnOnce(T),
+) -> bool {
+    match lock.try_read() {
+        Ok(_guard) => {
+            store(item);
+            true
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let _guard = e.into_inner();
+            store(item);
+            true
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let mut q = pending.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < cap {
+                q.push(item);
+            }
+            false
+        }
+    }
+}
+
+fn drain_pending_stores(library: &Library) {
+    let items: Vec<PendingStore> = {
+        let mut q = PENDING_STORES.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *q)
+    };
+    let _all = one_call();
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    for item in items {
+        store_into_library(library, &item.wide, &item.pso, item.guarded);
+    }
+}
+
+/// Library open outcome for startup/health summaries:
+/// 0 = not opened yet, 1 = loaded from disk, 2 = new empty library,
+/// 3 = existing file rejected (started empty), 4 = unavailable/disabled.
+static STATUS: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn status_label() -> &'static str {
+    match STATUS.load(Ordering::Relaxed) {
+        1 => "loaded",
+        2 => "new_empty",
+        3 => "rejected_empty",
+        4 => "unavailable",
+        _ => "pending",
+    }
+}
 
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
@@ -212,12 +331,28 @@ enum Blob {
 
 impl Blob {
     /// The library file in `dir`: a library a save left beside it
-    /// ([`NEXT_FILE`]) takes its place first.
+    /// (`next_file`) takes its place first. When `VICTORY_HW_RT_FAST_LOAD` is
+    /// active under `VICTORY_HW_RT=1`, uses an RT-isolated library file and
+    /// skips loading it if its stamp does not match the current translator +
+    /// RT shader-cache key (Darner `34b0ba7`, avoids 8x slow cold compiles).
     fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
+        let (lib_file, next_file, stamp_file) = library_files();
+        let path = dir.join(lib_file);
+        let next = dir.join(next_file);
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
+        }
+        if let Some(stamp) = stamp_file {
+            let expected = crate::shader_cache::build_key_hex();
+            if !stamp_matches(&dir.join(stamp), &expected) {
+                if path.exists() {
+                    tracing::info!(
+                        file = lib_file,
+                        "RT host pipeline library stamp changed: starting an empty library"
+                    );
+                }
+                return Blob::None;
+            }
         }
         if mapped()
             && let Some(file) = Mapped::open(&path)
@@ -495,7 +630,11 @@ pub(crate) fn trim() {
     {
         return;
     }
-    let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let quiet_ms = if super::cache_diet() && super::make::waiting() == 0 {
+        2_000
+    } else {
+        crate::host::ram_idle_ms(crate::host::available_physical_ram())
+    };
     if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
         || TRIMMED.swap(true, Ordering::Relaxed)
     {
@@ -560,7 +699,65 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
+/// RT-isolated pipeline library + stamp used under `VICTORY_HW_RT=1` when
+/// `VICTORY_HW_RT_FAST_LOAD` is active, so RT-ON never loads a stale RT-OFF
+/// (or old-RT) 1+ GB library and never pollutes the RT-OFF `host-pipelines.bin`.
+const RT_LIBRARY_FILE: &str = "host-pipelines-rt.bin";
+const RT_NEXT_FILE: &str = "host-pipelines-rt.next";
+const RT_STAMP_FILE: &str = "host-pipelines-rt.stamp";
+/// The translator ([`crate::shader_key::translator_id`]) of the build that
+/// wrote [`LIBRARY_FILE`] beside it, written with every replacement.
+const TRANSLATOR_FILE: &str = "host-pipelines.translator";
+
+/// Whether the library in `dir` was written by another build's translator (or
+/// by a build before [`TRANSLATOR_FILE`]): its pipelines of changed shaders are
+/// never asked for again, but stay in it and slow every load from it (#188: a
+/// preload of 80 minutes with an old library, 10 from none).
+/// `VICTORY_LIBRARY_KEEP_OLD=1` keeps it, as before.
+/// Port of Darner `34b0ba7` & PR #192 `f3840d7` (Darner contributors /
+/// `tyr0nsur`, GPL-3.0-or-later).
+fn made_by_another_build(dir: &std::path::Path, keep_old: bool) -> bool {
+    if keep_old {
+        return false;
+    }
+    if !dir.join(LIBRARY_FILE).exists() && !dir.join(NEXT_FILE).exists() {
+        return false;
+    }
+    let ours = crate::shader_key::translator_id();
+    let theirs = std::fs::read_to_string(dir.join(TRANSLATOR_FILE)).unwrap_or_default();
+    if theirs.trim() == ours.trim() {
+        return false;
+    }
+    tracing::info!(
+        path = %dir.display(),
+        "host pipeline library made by another build's translator: starting an empty one (VICTORY_LIBRARY_KEEP_OLD=1 keeps it)"
+    );
+    true
+}
+
+/// Loads the library blob from `dir`, skipping stale libraries from another
+/// translator unless `keep_old` (`VICTORY_LIBRARY_KEEP_OLD=1`) is set.
+fn load_blob(dir: &std::path::Path, keep_old: bool) -> Blob {
+    if !crate::hwrt::fast_load_on() && made_by_another_build(dir, keep_old) {
+        return Blob::None;
+    }
+    Blob::of(dir)
+}
 const EARLY_FILE: &str = "early-pipelines.txt";
+
+fn library_files() -> (&'static str, &'static str, Option<&'static str>) {
+    if crate::hwrt::fast_load_on() {
+        (RT_LIBRARY_FILE, RT_NEXT_FILE, Some(RT_STAMP_FILE))
+    } else {
+        (LIBRARY_FILE, NEXT_FILE, None)
+    }
+}
+
+fn stamp_matches(stamp_path: &std::path::Path, expected: &str) -> bool {
+    std::fs::read_to_string(stamp_path)
+        .ok()
+        .is_some_and(|s| s.trim() == expected)
+}
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -569,9 +766,11 @@ fn library() -> Option<&'static Library> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+            let keep_old = std::env::var_os("VICTORY_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1");
+            let blob = DIR.get().map_or(Blob::None, |d| load_blob(d, keep_old));
             let library = open(&device, blob);
             if library.is_none() {
+                STATUS.store(4, Ordering::Relaxed);
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
             // `VICTORY_PRELOAD_AUTO=1`: what this open is for, for the next start's launcher.
@@ -616,6 +815,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
             Ok(library) => {
                 let bytes = blob.bytes().len();
                 BLOB.store(bytes as u64, Ordering::Relaxed);
+                STATUS.store(1, Ordering::Relaxed);
                 tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
                 if let Blob::Mapped(file) = &blob {
                     VIEW[1].store(file.len, Ordering::Relaxed);
@@ -629,9 +829,13 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     saving: RwLock::new(()),
                 });
             }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
+            Err(e) => {
+                STATUS.store(3, Ordering::Relaxed);
+                tracing::info!(error = %e, "host pipeline library rejected; starting an empty one");
+            }
         }
     } else {
+        STATUS.store(2, Ordering::Relaxed);
         tracing::info!("no host pipeline library yet; starting an empty one");
     }
     // The rejected bytes are let go (a mapped file is unmapped) before the
@@ -730,16 +934,26 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
+    if defer_store() && !serial_calls() {
+        let guarded = GUARDED.get();
+        let stored_now = try_store_or_defer(
+            &library.saving,
+            &PENDING_STORES,
+            PENDING_STORE_CAP,
+            PendingStore { wide, pso: pso.clone(), guarded },
+            |item| {
+                let _call = call("store", name);
+                store_into_library(library, &item.wide, &item.pso, item.guarded);
+            },
+        );
+        if !stored_now {
+            DEFERRED_STORES.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(pso);
+    }
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
-        if GUARDED.get() {
-            GUARDED_STORED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    store_into_library(library, &wide, &pso, GUARDED.get());
     Ok(pso)
 }
 
@@ -784,15 +998,37 @@ pub(crate) fn save_while_busy() {
 /// those pages pushed the title's own out, and its threads stalled on page
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
-pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+fn should_defer_save(
+    now: bool,
+    cache_diet: bool,
+    pressured: bool,
+    last_elapsed: Option<std::time::Duration>,
+    added: u64,
+) -> bool {
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
+    if now {
+        return false;
+    }
+    let every = if pressured { SAVE_EVERY_PRESSURED } else { SAVE_EVERY };
+    if let Some(elapsed) = last_elapsed {
+        return elapsed < every;
+    }
+    cache_diet && added > 0 && (pressured || added < 64)
+}
+
+pub(crate) fn save(now: bool) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let every = if crate::residency::pressured() { SAVE_EVERY_PRESSURED } else { SAVE_EVERY };
-        if !now && last.is_some_and(|t| t.elapsed() < every) {
+        let diet = super::cache_diet();
+        let pressured = crate::residency::pressured();
+        let added = library.added.load(Ordering::Relaxed);
+        if should_defer_save(now, diet, pressured, last.map(|t| t.elapsed()), added) {
+            if diet && last.is_none() {
+                *last = Some(std::time::Instant::now());
+            }
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -801,8 +1037,15 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
+    let defer = defer_store();
+    let _save_io = defer.then(|| SAVE_IO.lock().unwrap_or_else(|e| e.into_inner()));
+    if defer {
+        // Flush any stores deferred during an earlier save before serialising (critical for exit save).
+        drain_pending_stores(library);
+    }
     let protected = super::shutdown_deadlines() != (0, 0);
     let tmp = staging_path(dir, protected);
+    let mut staged_file: Option<std::fs::File> = None;
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -824,7 +1067,13 @@ pub(crate) fn save(now: bool) {
             let saved = if protected {
                 staging_file(&tmp).and_then(|mut file| {
                     serialise(&library.library, &tmp, Some(&mut file), size)?;
-                    replace_library(dir, &tmp)
+                    if defer {
+                        // Keep `file` open until `replace_library` completes outside `library.saving.write()`.
+                        staged_file = Some(file);
+                        Ok(())
+                    } else {
+                        replace_library(dir, &tmp)
+                    }
                 })
             } else {
                 serialise(&library.library, &tmp, None, size)
@@ -838,16 +1087,40 @@ pub(crate) fn save(now: bool) {
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
+            if super::cache_diet() {
+                let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
+                if at != 0 && len != 0 {
+                    // SAFETY: the mapped library view lives for the process lifetime.
+                    unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+                    TRIMMED.store(true, Ordering::Relaxed);
+                    TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+                    TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+                }
+            }
             size
         }
     };
+    if defer {
+        // Store any pipelines compiled while `library.saving.write()` was held.
+        drain_pending_stores(library);
+    }
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 && !protected { replace_library(dir, &tmp) } else { Ok(()) };
+    let library_written = if bytes > 0 && (!protected || defer) {
+        let res = replace_library(dir, &tmp);
+        drop(staged_file);
+        res
+    } else {
+        Ok(())
+    };
     if bytes > 0 && library_written.is_ok() {
+        let (_, next_file, stamp_file) = library_files();
+        if let Some(stamp) = stamp_file {
+            let _ = write_atomically(&dir.join(stamp), crate::shader_cache::build_key_hex().as_bytes());
+        }
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
+        let in_place = !dir.join(next_file).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -873,6 +1146,7 @@ pub(crate) fn save(now: bool) {
             static_guarded_loaded = GUARDED_LOADED.load(Ordering::Relaxed),
             static_guarded_stored = GUARDED_STORED.load(Ordering::Relaxed),
             static_unprimed_made = GUARDED_SKIPPED.load(Ordering::Relaxed),
+            deferred_stores = DEFERRED_STORES.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -883,18 +1157,27 @@ pub(crate) fn save(now: bool) {
 /// Give each guarded process its own path. Startup reads only LIBRARY_FILE
 /// and NEXT_FILE, so it ignores a partial file left by a killed writer.
 fn staging_path(dir: &std::path::Path, protected: bool) -> PathBuf {
+    let (lib_file, _, _) = library_files();
     if protected {
-        dir.join(format!("{LIBRARY_FILE}.{}.tmp", std::process::id()))
+        dir.join(format!("{lib_file}.{}.tmp", std::process::id()))
     } else {
-        dir.join(LIBRARY_FILE).with_extension("tmp")
+        dir.join(lib_file).with_extension("tmp")
     }
 }
 
-fn stale_staging_pid(name: &str, own: u32, is_live: impl Fn(u32) -> bool) -> Option<u32> {
-    let digits = name.strip_prefix(LIBRARY_FILE)?.strip_prefix('.')?.strip_suffix(".tmp")?;
+fn stale_staging_pid_for(name: &str, own: u32, is_live: impl Fn(u32) -> bool, include_rt: bool) -> Option<u32> {
+    let rest = name
+        .strip_prefix(LIBRARY_FILE)
+        .or_else(|| include_rt.then(|| name.strip_prefix(RT_LIBRARY_FILE)).flatten())?;
+    let digits = rest.strip_prefix('.')?.strip_suffix(".tmp")?;
     let pid: u32 = digits.parse().ok()?;
     // Only the canonical decimal names written by staging_path.
     (pid != 0 && digits == pid.to_string() && (pid == own || !is_live(pid))).then_some(pid)
+}
+
+#[cfg(test)]
+fn stale_staging_pid(name: &str, own: u32, is_live: impl Fn(u32) -> bool) -> Option<u32> {
+    stale_staging_pid_for(name, own, is_live, false)
 }
 
 fn pid_may_be_live(pid: u32) -> bool {
@@ -921,9 +1204,10 @@ fn remove_stale_staging(dir: &std::path::Path, own: u32, is_live: impl Fn(u32) -
         FileDispositionInfo, SetFileInformationByHandle,
     };
     let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let include_rt = crate::hwrt::perf_on();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| stale_staging_pid(n, own, &is_live)) else { continue };
+        let Some(pid) = name.to_str().and_then(|n| stale_staging_pid_for(n, own, &is_live, include_rt)) else { continue };
         let path = entry.path();
         // Pin the file against writes and renames, then recheck for PID reuse.
         // DIR is still unpublished here, so this process cannot have started a save.
@@ -990,7 +1274,21 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, staged: Op
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    let (lib_file, next_file, stamp_file) = library_files();
+    let next = dir.join(next_file);
+    // An existing pending save would take precedence over the primary file.
+    if next.try_exists()? || std::fs::rename(tmp, dir.join(lib_file)).is_err() {
+        std::fs::rename(tmp, next)?;
+    }
+    if stamp_file.is_none() {
+        // Which translator wrote it ([`made_by_another_build`]); a failure only
+        // costs the next start an empty library.
+        let _ = write_atomically(
+            &dir.join(TRANSLATOR_FILE),
+            crate::shader_key::translator_id().as_bytes(),
+        );
+    }
+    Ok(())
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1018,6 +1316,7 @@ const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+static SLOW_FAST: RwLock<Option<super::FxHashSet<String>>> = RwLock::new(None);
 
 fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -1037,6 +1336,18 @@ fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMa
 /// Whether making the title pipeline with `key` took [`SLOW_MS`] in this or
 /// an earlier run.
 pub(crate) fn slow(key: &str) -> bool {
+    if super::pso_lookup_fast() {
+        if let Some(set) = SLOW_FAST.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return set.contains(key);
+        }
+        // Strict lock order: `SLOW` -> `SLOW_FAST` (cold init runs once per process).
+        let s = slow_ones();
+        let mut fast = SLOW_FAST.write().unwrap_or_else(|e| e.into_inner());
+        let set = fast.get_or_insert_with(|| {
+            s.as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+        });
+        return set.contains(key);
+    }
     slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
 }
 
@@ -1046,16 +1357,22 @@ pub(crate) fn note_time(key: &str, ms: u64) {
         return;
     }
     let mut slow = slow_ones();
-    let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
+    let map = slow.get_or_insert_default();
+    let is_new = !map.contains_key(key);
+    let known = map.entry(key.to_owned()).or_insert(0);
     if ms > *known {
         *known = ms;
         // With the next save of the early list.
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
+    if is_new && let Some(set) = SLOW_FAST.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.insert(key.to_owned());
+    }
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static USED_FAST: RwLock<Option<super::FxHashSet<String>>> = RwLock::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
@@ -1090,6 +1407,37 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
+    if super::pso_lookup_fast() {
+        let listed = {
+            if let Some(set) = USED_FAST.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                set.contains(key)
+            } else {
+                // Strict lock order: `USED` -> `USED_FAST`.
+                let u = used();
+                let mut fast = USED_FAST.write().unwrap_or_else(|e| e.into_inner());
+                let set = fast.get_or_insert_with(|| {
+                    u.as_ref().map(|s| s.iter().cloned().collect()).unwrap_or_default()
+                });
+                set.contains(key)
+            }
+        };
+        if listed {
+            return true;
+        }
+        if early_save_every().is_none() {
+            return false;
+        }
+        if let Some(set) = MORE_FAST.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return set.contains(key);
+        }
+        // Strict lock order: `MORE` -> `MORE_FAST`.
+        let m = more();
+        let mut fast = MORE_FAST.write().unwrap_or_else(|e| e.into_inner());
+        let set = fast.get_or_insert_with(|| {
+            m.as_ref().map(|s| s.iter().cloned().collect()).unwrap_or_default()
+        });
+        return set.contains(key);
+    }
     let listed = used().as_ref().is_some_and(|s| s.contains(key));
     listed || (early_save_every().is_some() && more().as_ref().is_some_and(|s| s.contains(key)))
 }
@@ -1101,6 +1449,9 @@ pub(crate) fn note_used(key: &str) {
         let set = used.get_or_insert_with(HashSet::new);
         if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
             USED_CHANGED.store(true, Ordering::Relaxed);
+            if let Some(fast) = USED_FAST.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                fast.insert(key.to_owned());
+            }
         }
     }
     if early_save_every().is_some() {
@@ -1108,6 +1459,9 @@ pub(crate) fn note_used(key: &str) {
         let set = more.get_or_insert_with(HashSet::new);
         if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
             MORE_CHANGED.store(true, Ordering::Relaxed);
+            if let Some(fast) = MORE_FAST.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                fast.insert(key.to_owned());
+            }
         }
     }
 }
@@ -1149,6 +1503,7 @@ pub(crate) fn early_save_every() -> Option<std::time::Duration> {
 }
 
 static MORE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static MORE_FAST: RwLock<Option<super::FxHashSet<String>>> = RwLock::new(None);
 static MORE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 fn more() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
@@ -1458,5 +1813,136 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn rt_on_stamp_matches_detects_stale_and_current_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dir.path().join(RT_STAMP_FILE);
+        assert!(!stamp_matches(&stamp, "abc123"), "missing stamp must not match");
+        std::fs::write(&stamp, "oldkey\n").unwrap();
+        assert!(!stamp_matches(&stamp, "abc123"), "stale stamp must not match");
+        std::fs::write(&stamp, "abc123\n").unwrap();
+        assert!(stamp_matches(&stamp, "abc123"), "matching stamp must pass");
+    }
+
+    #[test]
+    fn rt_off_v2_library_store_defer_never_blocks_on_save_write_lock() {
+        use std::ffi::OsStr;
+        assert!(!defer_store_for(None));
+        assert!(!defer_store_for(Some(OsStr::new("0"))));
+        assert!(defer_store_for(Some(OsStr::new("1"))));
+
+        let lock = RwLock::new(());
+        let pending: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let mut stored = Vec::new();
+
+        // Unlocked: stores immediately without touching pending queue.
+        assert!(try_store_or_defer(&lock, &pending, 4, 10, |v| stored.push(v)));
+        assert_eq!(stored, vec![10]);
+        assert!(pending.lock().unwrap().is_empty());
+
+        // Write-locked (simulating 1-4 s host-pipelines.bin serialisation):
+        // returns immediately and queues up to cap without blocking!
+        let _write = lock.write().unwrap();
+        assert!(!try_store_or_defer(&lock, &pending, 2, 20, |v| stored.push(v)));
+        assert!(!try_store_or_defer(&lock, &pending, 2, 30, |v| stored.push(v)));
+        assert!(!try_store_or_defer(&lock, &pending, 2, 40, |v| stored.push(v)));
+        assert_eq!(stored, vec![10]);
+        assert_eq!(*pending.lock().unwrap(), vec![20, 30]);
+        drop(_write);
+
+        // After write lock drops, deferred stores drain cleanly.
+        let drained = std::mem::take(&mut *pending.lock().unwrap());
+        for item in drained {
+            assert!(try_store_or_defer(&lock, &pending, 2, item, |v| stored.push(v)));
+        }
+        assert_eq!(stored, vec![10, 20, 30]);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ram_tex_deep_library_save_deferral_prevents_world_entry_storm() {
+        use std::time::Duration;
+        // Unset cache_diet: exact baseline behavior (first automatic save runs).
+        assert!(!should_defer_save(false, false, true, None, 5));
+        assert!(should_defer_save(false, false, true, Some(Duration::from_secs(10)), 5));
+        assert!(!should_defer_save(false, false, true, Some(Duration::from_secs(601)), 5));
+
+        // cache_diet=true: defer first automatic save at world entry when pressured or small batch.
+        assert!(should_defer_save(false, true, true, None, 5));
+        assert!(should_defer_save(false, true, true, None, 200));
+        assert!(should_defer_save(false, true, false, None, 10));
+        assert!(!should_defer_save(false, true, false, None, 64));
+        // Tiny early-pipelines.txt save (added == 0) is not deferred.
+        assert!(!should_defer_save(false, true, true, None, 0));
+        // Forced exit save (now == true) NEVER defers.
+        assert!(!should_defer_save(true, true, true, None, 5));
+        assert!(!should_defer_save(true, true, true, Some(Duration::from_secs(1)), 5));
+    }
+
+    #[test]
+    fn hwrt_perf_pipeline_library_defers_rt_stores_and_sweeps_rt_tmp() {
+        use std::ffi::OsStr;
+        // Unset hw_rt_perf: exact baseline behavior (OFF when env unset).
+        assert!(!defer_store_for_with_rt(None, false));
+        assert!(!defer_store_for_with_rt(Some(OsStr::new("0")), false));
+        assert!(defer_store_for_with_rt(Some(OsStr::new("1")), false));
+        // Under VICTORY_HW_RT_PERF=1: defers host-pipelines-rt.bin stores unless explicitly disabled with =0.
+        assert!(defer_store_for_with_rt(None, true));
+        assert!(!defer_store_for_with_rt(Some(OsStr::new("0")), true));
+        assert!(defer_store_for_with_rt(Some(OsStr::new("1")), true));
+
+        // Abandoned host-pipelines-rt.bin.<pid>.tmp cleanup enabled under VICTORY_HW_RT_PERF=1.
+        assert_eq!(stale_staging_pid_for("host-pipelines-rt.bin.1234.tmp", 99, |_| false, false), None);
+        assert_eq!(stale_staging_pid_for("host-pipelines-rt.bin.1234.tmp", 99, |_| false, true), Some(1234));
+        assert_eq!(stale_staging_pid_for("host-pipelines-rt.bin.1234.tmp", 99, |_| true, true), None);
+        assert_eq!(stale_staging_pid_for("host-pipelines.bin.1234.tmp", 99, |_| false, true), Some(1234));
+    }
+
+    #[test]
+    fn darner_vram_stale_library_skipped_unless_keep_old() {
+        let dir = tempfile::tempdir().unwrap();
+        // No library: nothing to leave out.
+        assert!(!made_by_another_build(dir.path(), false));
+        assert!(matches!(load_blob(dir.path(), false), Blob::None));
+        // A library from a build before the translator file (both primary and pending).
+        for file in [LIBRARY_FILE, NEXT_FILE] {
+            let sub = tempfile::tempdir().unwrap();
+            std::fs::write(sub.path().join(file), b"old library").unwrap();
+            assert!(made_by_another_build(sub.path(), false));
+            assert!(matches!(load_blob(sub.path(), false), Blob::None));
+            // `keep_old` (`VICTORY_LIBRARY_KEEP_OLD=1`) still reads it.
+            assert!(!made_by_another_build(sub.path(), true));
+            assert_eq!(load_blob(sub.path(), true).bytes(), b"old library");
+        }
+        // Another translator marker: skipped unless keep_old.
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old").unwrap();
+        std::fs::write(dir.path().join(TRANSLATOR_FILE), b"another 1").unwrap();
+        assert!(made_by_another_build(dir.path(), false));
+        assert!(matches!(load_blob(dir.path(), false), Blob::None));
+        assert_eq!(load_blob(dir.path(), true).bytes(), b"old");
+        // A replacement writes ours beside it, so the next open loads it.
+        let tmp = dir.path().join("test.tmp");
+        std::fs::write(&tmp, b"new").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(TRANSLATOR_FILE)).unwrap(),
+            crate::shader_key::translator_id()
+        );
+        assert!(!made_by_another_build(dir.path(), false));
+        assert_eq!(load_blob(dir.path(), false).bytes(), b"new");
+    }
+
+    #[test]
+    fn darner_vram_replace_library_supersedes_pending_next() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old").unwrap();
+        std::fs::write(dir.path().join(NEXT_FILE), b"pending").unwrap();
+        let tmp = dir.path().join("fresh.tmp");
+        std::fs::write(&tmp, b"newest").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(NEXT_FILE)).unwrap(), b"newest");
+        assert_eq!(load_blob(dir.path(), false).bytes(), b"newest");
     }
 }

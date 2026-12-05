@@ -307,9 +307,13 @@ pub(crate) enum PreOutcome {
     /// Placed texture has zero mapped bytes.
     Away {
         recheck_changed: Option<(u64, u64, u8, u64)>,
+        address: u64,
     },
     /// Ready for ordered Phase 2/3 admission, staging, and publish.
     Ready(Box<PreReady>),
+    /// Ready payload stored inline inside [`WaveScratch::ready`] at index `.0`
+    /// (`VICTORY_DESC_SLOT_FAST=1`, zero `Box` heap allocation per slot).
+    ReadyInline(u32),
 }
 
 /// Per-slot result of parallel Phase 1.
@@ -323,6 +327,11 @@ impl PreSlot {
         let PreOutcome::Ready(ready) = &self.outcome else {
             return false;
         };
+        Self::ready_likely_upload(ready)
+    }
+
+    #[inline]
+    fn ready_likely_upload(ready: &PreReady) -> bool {
         if matches!(ready.pre_same, Some((_, true))) {
             return false;
         }
@@ -333,6 +342,129 @@ impl PreSlot {
             return false;
         }
         ready.held.is_some()
+    }
+}
+
+/// Reusable per-wave Phase 1 storage (`VICTORY_DESC_SLOT_FAST=1`), avoiding
+/// per-wave `SyncSlots` / `Vec` allocations and per-slot `Box<PreReady>` allocations.
+pub(crate) struct WaveScratch {
+    slots: Vec<UnsafeCell<Option<PreSlot>>>,
+    ready: Vec<UnsafeCell<Option<PreReady>>>,
+    len: usize,
+}
+
+impl Default for WaveScratch {
+    fn default() -> Self {
+        Self {
+            slots: Vec::with_capacity(CHUNK),
+            ready: Vec::with_capacity(CHUNK),
+            len: 0,
+        }
+    }
+}
+
+impl WaveScratch {
+    fn reset(&mut self, count: usize) {
+        for cell in self.slots.iter_mut().take(self.len) {
+            *cell.get_mut() = None;
+        }
+        for cell in self.ready.iter_mut().take(self.len) {
+            *cell.get_mut() = None;
+        }
+        if self.slots.len() < count {
+            self.slots.resize_with(count, || UnsafeCell::new(None));
+        }
+        if self.ready.len() < count {
+            self.ready.resize_with(count, || UnsafeCell::new(None));
+        }
+        self.len = count;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for cell in self.slots.iter_mut().take(self.len) {
+            *cell.get_mut() = None;
+        }
+        for cell in self.ready.iter_mut().take(self.len) {
+            *cell.get_mut() = None;
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn likely_upload(&self, i: usize) -> bool {
+        // SAFETY: `&self` has exclusive read access after `prepare_wave_fast` finishes.
+        let Some(slot) = (unsafe { &*self.slots[i].get() }).as_ref() else {
+            return false;
+        };
+        match &slot.outcome {
+            PreOutcome::Ready(ready) => PreSlot::ready_likely_upload(ready),
+            PreOutcome::ReadyInline(idx) => {
+                // SAFETY: `idx < self.len`, populated during `prepare_wave_fast`.
+                (unsafe { &*self.ready[*idx as usize].get() })
+                    .as_ref()
+                    .is_some_and(PreSlot::ready_likely_upload)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ready_ref(&self, i: usize) -> Option<&PreReady> {
+        // SAFETY: `&self` has exclusive read access after `prepare_wave_fast` finishes.
+        let slot = (unsafe { &*self.slots[i].get() }).as_ref()?;
+        match &slot.outcome {
+            PreOutcome::Ready(ready) => Some(ready),
+            PreOutcome::ReadyInline(idx) => {
+                // SAFETY: `idx < self.len`.
+                (unsafe { &*self.ready[*idx as usize].get() }).as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_slot(&mut self, i: usize) -> (PreSlot, Option<PreReady>) {
+        let slot = self.slots[i]
+            .get_mut()
+            .take()
+            .unwrap_or(PreSlot { outcome: PreOutcome::Skip });
+        if let PreOutcome::ReadyInline(idx) = slot.outcome {
+            let ready = self.ready[idx as usize].get_mut().take();
+            (PreSlot { outcome: PreOutcome::ReadyInline(idx) }, ready)
+        } else {
+            (slot, None)
+        }
+    }
+}
+
+struct SyncWaveRefs<'a> {
+    slots: &'a [UnsafeCell<Option<PreSlot>>],
+    ready: &'a [UnsafeCell<Option<PreReady>>],
+}
+
+// SAFETY: Each index `i` is uniquely claimed via `AtomicUsize::fetch_add`, so
+// no two workers access the same `slots[i]` or `ready[i]` concurrently.
+unsafe impl Sync for SyncWaveRefs<'_> {}
+
+impl SyncWaveRefs<'_> {
+    unsafe fn write_inline(&self, i: usize, outcome: PreOutcome, ready: Option<PreReady>) {
+        if let Some(r) = ready {
+            // SAFETY: exclusive ownership of index `i` guaranteed by caller.
+            unsafe {
+                *self.ready[i].get() = Some(r);
+                *self.slots[i].get() = Some(PreSlot { outcome: PreOutcome::ReadyInline(i as u32) });
+            }
+        } else {
+            // SAFETY: exclusive ownership of index `i` guaranteed by caller.
+            unsafe {
+                *self.slots[i].get() = Some(PreSlot { outcome });
+            }
+        }
     }
 }
 
@@ -408,7 +540,7 @@ pub(crate) fn prepare_wave(
                 break;
             }
             let (index, write) = due[i];
-            let slot = prepare_one(
+            let (outcome, ready) = prepare_one_raw(
                 index,
                 write,
                 known[i],
@@ -418,10 +550,15 @@ pub(crate) fn prepare_wave(
                 sized,
                 recheck_on,
                 mt,
+                false,
                 held_only,
                 show_after,
                 &mut local,
             );
+            let slot = match ready {
+                Some(r) => PreSlot { outcome: PreOutcome::Ready(Box::new(r)) },
+                None => PreSlot { outcome },
+            };
             // SAFETY: `i` was uniquely claimed by `next.fetch_add(1)`.
             unsafe { slots.write(i, slot) };
         }
@@ -443,8 +580,87 @@ pub(crate) fn prepare_wave(
     (slots.into_vec(), WaveTimings::scale_to_wall(raw, wall_ns))
 }
 
+/// Zero-alloc Phase 1 wave preparation (`VICTORY_DESC_SLOT_FAST=1`): populates
+/// `scratch` in place (zero `Box<PreReady>` and zero `SyncSlots` allocations)
+/// and forwards lock-free read-only prechecks even when `VICTORY_TEXPAR_MT` is off.
 #[allow(clippy::too_many_arguments)]
-fn prepare_one(
+pub(crate) fn prepare_wave_fast(
+    scratch: &mut WaveScratch,
+    due: &[(u32, u64)],
+    known: &[Option<(u64, u64, u64, u8, u64)>],
+    handles: &[Option<u64>],
+    host: &crate::descriptor::host::HostHeap,
+    queue_batch: bool,
+    sized: bool,
+    recheck_on: bool,
+    mt: bool,
+    threads: usize,
+) -> WaveTimings {
+    let count = due.len();
+    debug_assert_eq!(count, known.len());
+    debug_assert_eq!(count, handles.len());
+    scratch.reset(count);
+    if count == 0 {
+        return WaveTimings::default();
+    }
+    let wall_start = std::time::Instant::now();
+    let refs = SyncWaveRefs {
+        slots: &scratch.slots[..count],
+        ready: &scratch.ready[..count],
+    };
+    let next = AtomicUsize::new(0);
+    let raw_ns: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+    let workers = threads.min(count).max(1);
+    let held_only = crate::resource::held_only();
+    let show_after = crate::descriptor::host::show_after();
+
+    crate::land::each_texpar(threads, workers, &|_| {
+        let _in_pass = WorkerInPass::enter();
+        let mut local = [0u64; 5];
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count {
+                break;
+            }
+            let (index, write) = due[i];
+            let (outcome, ready) = prepare_one_raw(
+                index,
+                write,
+                known[i],
+                handles[i],
+                host,
+                queue_batch,
+                sized,
+                recheck_on,
+                mt,
+                true,
+                held_only,
+                show_after,
+                &mut local,
+            );
+            // SAFETY: `i` was uniquely claimed by `next.fetch_add(1)`.
+            unsafe { refs.write_inline(i, outcome, ready) };
+        }
+        for (dst, src) in raw_ns.iter().zip(local) {
+            if src != 0 {
+                dst.fetch_add(src, Ordering::Relaxed);
+            }
+        }
+    });
+
+    let wall_ns = wall_start.elapsed().as_nanos() as u64;
+    let raw = [
+        raw_ns[0].load(Ordering::Relaxed),
+        raw_ns[1].load(Ordering::Relaxed),
+        raw_ns[2].load(Ordering::Relaxed),
+        raw_ns[3].load(Ordering::Relaxed),
+        raw_ns[4].load(Ordering::Relaxed),
+    ];
+    WaveTimings::scale_to_wall(raw, wall_ns)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_one_raw(
     index: u32,
     write: u64,
     knew: Option<(u64, u64, u64, u8, u64)>,
@@ -454,17 +670,18 @@ fn prepare_one(
     sized: bool,
     recheck_on: bool,
     mt: bool,
+    fast_precheck: bool,
     held_only: bool,
     show_after: bool,
     local: &mut [u64; 5],
-) -> PreSlot {
+) -> (PreOutcome, Option<PreReady>) {
     let mark = if queue_batch { host.texture_slot_write(index) } else { None };
     if mark == Some(0) {
-        return PreSlot { outcome: PreOutcome::Skip };
+        return (PreOutcome::Skip, None);
     }
     let checked = match mark {
         Some(cur) if cur == write => knew,
-        _ => return PreSlot { outcome: PreOutcome::NeedSerial },
+        _ => return (PreOutcome::NeedSerial, None),
     };
     let mut recheck_changed = None;
     if let Some((at, len, print, looks, uploaded)) = checked {
@@ -472,9 +689,10 @@ fn prepare_one(
         let looked = crate::texture::fingerprint(at, len);
         local[0] += t.elapsed().as_nanos() as u64;
         if looked == print {
-            return PreSlot {
-                outcome: PreOutcome::Unchanged { at, len, print, looks, uploaded },
-            };
+            return (
+                PreOutcome::Unchanged { at, len, print, looks, uploaded },
+                None,
+            );
         }
         recheck_changed = Some((at, len, looks, uploaded));
     }
@@ -496,6 +714,7 @@ fn prepare_one(
     let mut pre_tabled = None;
     let mut pre_host_wrote = None;
     let mut pre_aliased = None;
+    let precheck_meta = mt || fast_precheck;
 
     if let Some((View::Placed(false, resource_desc, desc), _)) = &held
         && (!sized || resource_desc[0] != 1)
@@ -507,13 +726,13 @@ fn prepare_one(
         let mapped = crate::texture::mapped_bytes(address as *const u8, placed_len as usize);
         local[2] += t_map.elapsed().as_nanos() as u64;
         if mapped == 0 {
-            return PreSlot { outcome: PreOutcome::Away { recheck_changed } };
+            return (PreOutcome::Away { recheck_changed, address }, None);
         }
         placed = Some(PrePlaced { address, placed_len, mapped });
         let partly = mapped < placed_len;
         if let Some(res) = crate::resource::texture_at_existing(address, resource_desc) {
             let staged = crate::texture::is_staged(res);
-            if mt {
+            if precheck_meta {
                 existing_res = Some(res as usize);
                 pre_tabled = Some(staged);
                 if let Some(copy) = crate::resource::made_copy(res)
@@ -527,10 +746,23 @@ fn prepare_one(
                 }
             }
             if !staged {
+                let need_prt = !partly && recheck_on;
                 let t_same = std::time::Instant::now();
-                pre_same = crate::texture::unchanged_precheck(res, first);
+                if crate::texture::tex_simd_fast() {
+                    if let Some((serial, same, cached_print)) = crate::texture::unchanged_precheck_with_print(
+                        res,
+                        first,
+                        need_prt,
+                        recheck_changed.is_some(),
+                    ) {
+                        pre_same = Some((serial, same));
+                        pre_print = cached_print;
+                    }
+                } else {
+                    pre_same = crate::texture::unchanged_precheck(res, first);
+                }
                 local[3] += t_same.elapsed().as_nanos() as u64;
-                if !partly && recheck_on {
+                if need_prt && pre_print.is_none() {
                     let t_prt = std::time::Instant::now();
                     pre_print = crate::texture::title_span(res, first)
                         .map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)));
@@ -568,7 +800,7 @@ fn prepare_one(
         if is_title_tex {
             let res = *object as This;
             let staged = crate::texture::is_staged(res);
-            if mt {
+            if precheck_meta {
                 existing_res = Some(res as usize);
                 pre_tabled = Some(staged);
                 if let Some(copy) = crate::resource::made_copy(res)
@@ -583,9 +815,21 @@ fn prepare_one(
             }
             if !staged {
                 let t_same = std::time::Instant::now();
-                pre_same = crate::texture::unchanged_precheck(res, 0);
+                if crate::texture::tex_simd_fast() {
+                    if let Some((serial, same, cached_print)) = crate::texture::unchanged_precheck_with_print(
+                        res,
+                        0,
+                        recheck_on,
+                        recheck_changed.is_some(),
+                    ) {
+                        pre_same = Some((serial, same));
+                        pre_print = cached_print;
+                    }
+                } else {
+                    pre_same = crate::texture::unchanged_precheck(res, 0);
+                }
                 local[3] += t_same.elapsed().as_nanos() as u64;
-                if recheck_on {
+                if recheck_on && pre_print.is_none() {
                     let t_prt = std::time::Instant::now();
                     pre_print = crate::texture::title_span(res, 0)
                         .map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)));
@@ -595,24 +839,32 @@ fn prepare_one(
         }
     }
 
-    // Extended `VICTORY_TEXPAR_MT` read-only view/publish prechecks:
-    // `texture_slot_shows_other` and `texture_slot_made_from` take only per-slot
-    // locks and `VIEWS.read()`, safe to run concurrently for disjoint slots.
-    if mt && !matches!(
-        shader,
-        Some(PreShader::SizedMissing | PreShader::SizedHostFilled | PreShader::UnsizedHostFilled)
-    ) {
+    // Read-only view/publish prechecks: under `VICTORY_TEXPAR_MT`, uses full
+    // `texture_slot_made_from`; under `VICTORY_DESC_SLOT_FAST=1`, uses strictly
+    // lock-free `texture_slot_shows_other` (lock-free `SHAPES_FAST`) and
+    // `texture_slot_made_from_lockfree` (never takes `Made` lock from workers).
+    if precheck_meta
+        && !matches!(
+            shader,
+            Some(PreShader::SizedMissing | PreShader::SizedHostFilled | PreShader::UnsizedHostFilled)
+        )
+    {
         let t_pub = std::time::Instant::now();
         let so = held_only && handle.is_some_and(|h| host.texture_slot_shows_other(index, h));
         pre_shows_other = Some(so);
         if !so && show_after {
-            pre_made_from = Some(handle.is_some_and(|h| host.texture_slot_made_from(index, h)));
+            pre_made_from = if mt {
+                Some(handle.is_some_and(|h| host.texture_slot_made_from(index, h)))
+            } else {
+                handle.and_then(|h| host.texture_slot_made_from_lockfree(index, h))
+            };
         }
         local[1] += t_pub.elapsed().as_nanos() as u64;
     }
 
-    PreSlot {
-        outcome: PreOutcome::Ready(Box::new(PreReady {
+    (
+        PreOutcome::Skip,
+        Some(PreReady {
             recheck_changed,
             held,
             held_key,
@@ -627,8 +879,8 @@ fn prepare_one(
             pre_tabled,
             pre_host_wrote,
             pre_aliased,
-        })),
-    }
+        }),
+    )
 }
 
 /// Runs `host.mirror(index, handle, true)` in parallel across `threads` workers

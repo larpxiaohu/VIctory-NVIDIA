@@ -113,9 +113,48 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
+const DEFAULT_BINDINGS: &str = include_str!("../../../../bindings.ini");
+
+fn resolve_bindings_path(
+    explicit: Option<&std::ffi::OsStr>,
+    mnk: Option<&str>,
+    victory_home: Option<&std::ffi::OsStr>,
+    local_appdata: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    if let Some(file) = explicit.filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(file));
+    }
+    if mnk.map(str::trim) != Some("1") {
+        return None;
+    }
+    let home = victory_home
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            local_appdata
+                .filter(|v| !v.is_empty())
+                .map(|d| std::path::PathBuf::from(d).join("victory"))
+        })?;
+    let file = home.join("bindings.ini");
+    if !file.is_file() {
+        let _ = std::fs::create_dir_all(&home);
+        let _ = std::fs::write(&file, DEFAULT_BINDINGS);
+    }
+    Some(file)
+}
+
 fn load() -> Option<Bindings> {
-    let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
-    match std::fs::read_to_string(file)
+    let explicit = std::env::var_os("VICTORY_MNK_BINDINGS");
+    let mnk = std::env::var("VICTORY_MNK").ok();
+    let victory_home = std::env::var_os("VICTORY_HOME");
+    let local_appdata = std::env::var_os("LOCALAPPDATA");
+    let file = resolve_bindings_path(
+        explicit.as_deref(),
+        mnk.as_deref(),
+        victory_home.as_deref(),
+        local_appdata.as_deref(),
+    )?;
+    match std::fs::read_to_string(&file)
         .map_err(|e| e.to_string())
         .and_then(|s| parse(&s))
     {
@@ -150,6 +189,56 @@ pub(crate) fn enabled() -> bool {
     !victory_gpu::mapper::enabled() && !victory_gpu::foxhound::enabled() && config().is_some()
 }
 
+/// Relative hardware mouse counts from `WM_INPUT` (`lifecycle::raw_mouse_inner`).
+/// Unclamped by screen edges or borderless fullscreen (`VICTORY_FULLSCREEN=1`) boundaries.
+static RAW_MOVED: [std::sync::atomic::AtomicI32; 2] =
+    [const { std::sync::atomic::AtomicI32::new(0) }; 2];
+static RAW_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn mouse_moved(dx: i32, dy: i32) {
+    RAW_SEEN.store(true, Relaxed);
+    RAW_MOVED[0].fetch_add(dx, Relaxed);
+    RAW_MOVED[1].fetch_add(dy, Relaxed);
+}
+
+pub(crate) fn raw_seen() -> bool {
+    RAW_SEEN.load(Relaxed)
+}
+
+/// Selects the unclamped raw hardware delta (`WM_INPUT`) once raw input has arrived,
+/// avoiding any screen-edge clamping in borderless fullscreen (`VICTORY_FULLSCREEN=1`),
+/// and falls back to cursor recenter displacement when raw input is unavailable.
+fn choose_delta(
+    raw_seen: bool,
+    raw: [i32; 2],
+    centered: bool,
+    recenter: Option<[i32; 2]>,
+) -> [i32; 2] {
+    if raw_seen {
+        raw
+    } else if centered {
+        recenter.unwrap_or_default()
+    } else {
+        [0, 0]
+    }
+}
+
+/// True when `cursor` is within `margin` pixels of any edge of `area` (or outside it),
+/// so the hidden cursor should be recentered before touching borderless screen edges.
+fn near_edge(area: &RECT, cursor: POINT, margin: i32) -> bool {
+    let w = area.right - area.left;
+    let h = area.bottom - area.top;
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let mx = margin.min(w / 4);
+    let my = margin.min(h / 4);
+    cursor.x <= area.left + mx
+        || cursor.x >= area.right - mx
+        || cursor.y <= area.top + my
+        || cursor.y >= area.bottom - my
+}
+
 #[derive(Default)]
 struct Mouse {
     window: usize,
@@ -165,24 +254,39 @@ fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
 }
 
 // Sample cursor displacement on the input polling thread, independently of frame delivery.
-fn recenter(hwnd: HWND) -> Option<[i32; 2]> {
+// When raw `WM_INPUT` deltas are active (`only_near_edge`), only recenters once the hidden
+// cursor approaches a window edge so it never hits borderless edges or auto-hide taskbars.
+fn recenter(hwnd: HWND, only_near_edge: bool) -> Option<[i32; 2]> {
     let mut rect = RECT::default();
+    let mut origin = POINT::default();
     let mut cursor = POINT::default();
     unsafe {
         if wm::GetClientRect(hwnd, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
             return None;
         }
-        let mut center = POINT {
-            x: rect.right / 2,
-            y: rect.bottom / 2,
-        };
-        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut center) == 0
+        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin) == 0
             || wm::GetCursorPos(&mut cursor) == 0
             || wm::GetForegroundWindow() != hwnd
         {
             return None;
         }
+        let area = RECT {
+            left: origin.x + rect.left,
+            top: origin.y + rect.top,
+            right: origin.x + rect.right,
+            bottom: origin.y + rect.bottom,
+        };
+        let center = POINT {
+            x: area.left + (area.right - area.left) / 2,
+            y: area.top + (area.bottom - area.top) / 2,
+        };
         let delta = [cursor.x - center.x, cursor.y - center.y];
+        if only_near_edge {
+            if near_edge(&area, cursor, 64) {
+                let _ = wm::SetCursorPos(center.x, center.y);
+            }
+            return Some(delta);
+        }
         if delta != [0, 0] && wm::SetCursorPos(center.x, center.y) == 0 {
             return None;
         }
@@ -229,6 +333,7 @@ pub(super) fn sample() -> Option<PadState> {
     let mut m = mouse();
     // F1 open: the mouse is left free and no key reaches the game.
     if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
+        let _ = RAW_MOVED.each_ref().map(|v| v.swap(0, Relaxed));
         *m = Mouse::default();
         return Some(PadState::default());
     }
@@ -236,10 +341,12 @@ pub(super) fn sample() -> Option<PadState> {
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if hwnd.is_null() || pid != std::process::id() {
+        let _ = RAW_MOVED.each_ref().map(|v| v.swap(0, Relaxed));
         *m = Mouse::default();
         return Some(PadState::default());
     }
     if m.window != hwnd as usize {
+        let _ = RAW_MOVED.each_ref().map(|v| v.swap(0, Relaxed));
         *m = Mouse {
             window: hwnd as usize,
             ..Default::default()
@@ -250,12 +357,10 @@ pub(super) fn sample() -> Option<PadState> {
         .last
         .map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if elapsed >= Duration::from_millis(8) {
-        let displacement = recenter(hwnd);
-        let delta = if m.centered {
-            displacement.unwrap_or_default()
-        } else {
-            [0, 0]
-        };
+        let raw_on = raw_seen();
+        let raw = RAW_MOVED.each_ref().map(|v| v.swap(0, Relaxed));
+        let displacement = recenter(hwnd, raw_on);
+        let delta = choose_delta(raw_on, raw, m.centered, displacement);
         m.centered = displacement.is_some();
         m.update_look(delta, now, elapsed, b.sensitivity);
         m.last = Some(now);
@@ -332,5 +437,60 @@ mod tests {
         assert_eq!(read.unwrap().axes[1], [1]);
         // Only a leading mark is taken away.
         assert!(parse("RT = Mouse1\n\u{FEFF}Y = F\n").is_err());
+    }
+
+    #[test]
+    fn mnk_one_without_bindings_env_falls_back_to_home_bindings_ini() {
+        use std::ffi::OsStr;
+        let dir = std::env::temp_dir().join(format!("victory-mnk-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Disabled when VICTORY_MNK is unset or not "1" and VICTORY_MNK_BINDINGS is unset.
+        assert_eq!(resolve_bindings_path(None, None, Some(dir.as_os_str()), None), None);
+        assert_eq!(resolve_bindings_path(None, Some("foxhound"), Some(dir.as_os_str()), None), None);
+
+        // VICTORY_MNK=1 without VICTORY_MNK_BINDINGS resolves to VICTORY_HOME/bindings.ini and seeds it.
+        let p = resolve_bindings_path(None, Some("1"), Some(dir.as_os_str()), None).expect("fallback path");
+        assert_eq!(p, dir.join("bindings.ini"));
+        assert!(p.is_file());
+        let parsed = parse(&std::fs::read_to_string(&p).unwrap()).expect("seeded bindings parse");
+        assert_eq!(parsed.axes[1], [1]);
+
+        // Falls back to LOCALAPPDATA/victory/bindings.ini when VICTORY_HOME is unset.
+        let local = dir.join("local");
+        let p2 = resolve_bindings_path(None, Some("1"), None, Some(local.as_os_str())).expect("localappdata fallback");
+        assert_eq!(p2, local.join("victory").join("bindings.ini"));
+        assert!(p2.is_file());
+
+        // Explicit VICTORY_MNK_BINDINGS always wins.
+        let explicit = OsStr::new(r"C:\custom\my-bindings.ini");
+        assert_eq!(
+            resolve_bindings_path(Some(explicit), Some("1"), Some(dir.as_os_str()), None),
+            Some(std::path::PathBuf::from(explicit))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_mouse_delta_bypasses_screen_edge_clamp_and_falls_back_cleanly() {
+        // When raw WM_INPUT is active, full unclamped hardware motion is kept even if the
+        // logical OS cursor hit an edge (recenter == Some([0, 0])) or SetCursorPos failed (None).
+        assert_eq!(choose_delta(true, [42, -15], false, None), [42, -15]);
+        assert_eq!(choose_delta(true, [-300, 120], true, Some([0, 0])), [-300, 120]);
+        // Without raw WM_INPUT, falls back to recenter delta only once centered.
+        assert_eq!(choose_delta(false, [0, 0], false, Some([50, 10])), [0, 0]);
+        assert_eq!(choose_delta(false, [0, 0], true, Some([50, -10])), [50, -10]);
+        assert_eq!(choose_delta(false, [0, 0], true, None), [0, 0]);
+
+        // Borderless 1440p monitor and negative-origin secondary monitor edge detection.
+        let main = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        assert!(!near_edge(&main, POINT { x: 1280, y: 720 }, 64));
+        assert!(near_edge(&main, POINT { x: 2559, y: 720 }, 64));
+        assert!(near_edge(&main, POINT { x: 1280, y: 1439 }, 64));
+        assert!(near_edge(&main, POINT { x: 10, y: 720 }, 64));
+        let left_mon = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert!(!near_edge(&left_mon, POINT { x: -960, y: 540 }, 64));
+        assert!(near_edge(&left_mon, POINT { x: -10, y: 540 }, 64));
+        assert!(near_edge(&left_mon, POINT { x: -1910, y: 540 }, 64));
     }
 }

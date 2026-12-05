@@ -407,6 +407,50 @@ pub(crate) fn shown_elsewhere_all(start: usize, end: usize) -> Option<Vec<(usize
     shown_elsewhere_with(start, end, true)
 }
 
+/// Appends `(at, at + K64)` for every alias address of every 64 KiB page in
+/// `ranges` into `out` under a single `VIEWS.read()` lock, with zero per-page
+/// heap allocations. Returns `false` if any page is shown in more than
+/// `crate::watch::MANY_VIEWS` views (aliases truncated).
+pub(crate) fn collect_shown_elsewhere_all(ranges: &[(usize, usize)], out: &mut Vec<(usize, usize)>) -> bool {
+    if ranges.is_empty() {
+        return true;
+    }
+    let v = views();
+    if v.pages_twice == 0 {
+        return true;
+    }
+    for &(start, end) in ranges {
+        if start >= end {
+            continue;
+        }
+        let first = v
+            .views
+            .range(..=start)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > start)
+            .map(|(base, _)| *base);
+        for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+            let from = start.max(base) & !(K64 - 1);
+            for page in (from..end.min(base + bytes)).step_by(K64) {
+                let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                    continue;
+                };
+                if shown.len() > crate::watch::MANY_VIEWS {
+                    return false;
+                }
+                if shown.len() >= 2 {
+                    for &at in shown {
+                        if at != page {
+                            out.push((at, at.saturating_add(K64)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn shown_elsewhere_with(start: usize, end: usize, many_is_none: bool) -> Option<Vec<(usize, Vec<usize>)>> {
     let v = views();
     let mut out = Vec::new();

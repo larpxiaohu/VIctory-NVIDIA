@@ -138,13 +138,63 @@ pub fn run(
         println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
     }
     let available = victory_hle::streamline::init(&asked);
+    // AMD PC FidelityFX upscaler (FSR 4 / FSR 3.1 on RDNA 2/3/3.5/4) and
+    // FSR 4 / FSR 3 frame generation, independent of NVIDIA DLSS (Darner PR #53
+    // `295621e`/`5345be7`, GPL-3.0-or-later). Never runs when DLSS is active or
+    // `VICTORY_PC_FSR` is unset.
+    let pc_fsr = execute
+        && !available.dlss
+        && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
+        && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
+    let pc_fg4 = pc_fsr
+        && asked.fsr_framegen
+        && victory_hle::streamline::enable_host_fsr4(&asked.fidelityfx_dir);
+    {
+        let profile = if cfg!(feature = "diagnostics") {
+            "diag"
+        } else if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let console_name = match console {
+            Console::SeriesX => "series-x",
+            Console::SeriesS => "series-s",
+        };
+        let vfg_on = std::env::var("VICTORY_VFG_X")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .is_some_and(|x| x >= 2);
+        victory_hle::log_startup(
+            env!("CARGO_PKG_VERSION"),
+            env!("VICTORY_GIT_REV"),
+            profile,
+            console_name,
+            asked.dlss,
+            available.dlss,
+            asked.mode.name(),
+            available.framegen,
+            available.fsr_framegen || pc_fg4,
+            vfg_on,
+        );
+    }
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
-    // Generation does: the title renders through its FidelityFX path too.)
-    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || fsr_path).then_some(asked.mode);
+    // (FSR 3 / FSR 4 frame generation and the PC FidelityFX upscaler read the
+    // upscaling's inputs as DLSS does: the title renders through its FidelityFX
+    // path too.)
+    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || pc_fsr || fsr_path).then_some(asked.mode);
+    if pc_fsr {
+        println!(
+            "upscaling      PC FidelityFX (FSR 3.1 / FSR 4); frame generation {}",
+            if pc_fg4 { "requested (FSR 4 / FSR 3)" } else { "off" }
+        );
+        if let Some(mode) = upscaler {
+            victory_hle::streamline::host_upscale_mode(mode);
+        }
+    }
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
@@ -354,6 +404,27 @@ pub fn run(
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
+        let icons_setting = std::env::var("VICTORY_DS5_ICONS").ok();
+        if ds5_icons_selected(
+            icons_setting.as_deref(),
+            victory_hle::modules::gameinput::playstation_connected,
+        ) {
+            install_ds5_icons(&image, build);
+        }
+        if let Ok(mode) = std::env::var("VICTORY_DS5_TRIGGERS")
+            && matches!(mode.as_str(), "1" | "2" | "3")
+        {
+            let desc = match mode.as_str() {
+                "2" => "fixed strong resistance test",
+                "3" => "title PlayStation preset demo (brake + rifle)",
+                _ => "title effects and trigger rumble",
+            };
+            println!(
+                "triggers       DualSense adaptive triggers on ({desc}, VICTORY_DS5_TRIGGERS={mode})"
+            );
+        }
+    }
+    if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
@@ -415,9 +486,11 @@ pub fn run(
     }));
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let joined = main.join();
+    // Ensure PlayStation pad motors and DualSense adaptive triggers are
+    // released even when the title exits by returning from main.
+    victory_hle::modules::gameinput::stop_rumble();
+    let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
 }
@@ -879,4 +952,71 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
         .collect()
+}
+
+/// How `VICTORY_DS5_ICONS` selects PlayStation button icons (off when unset):
+/// - `"1"` / `"on"` / `"playstation"`: always draw PlayStation button icons.
+/// - `"auto"`: draw PlayStation button icons only when a PlayStation HID pad is connected at start.
+/// - unset / `"0"` / `"off"` / anything else: keep the title's Xbox button icons.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn ds5_icons_selected(setting: Option<&str>, pad_connected: impl FnOnce() -> bool) -> bool {
+    match setting.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("playstation") =>
+        {
+            true
+        }
+        Some(v) if v.eq_ignore_ascii_case("auto") => pad_connected(),
+        _ => false,
+    }
+}
+
+/// Installs the procedural PlayStation button prompt hook (`VICTORY_DS5_ICONS`).
+#[cfg(windows)]
+fn install_ds5_icons(
+    image: &victory_loader::LoadedImage,
+    build: Option<&victory_game::KnownBuild>,
+) {
+    let Some(build) = build else {
+        println!("prompts        gamepad pictures: PlayStation symbols require a known build");
+        return;
+    };
+    // SAFETY: the original executable's hash matched this build. The mapped
+    // image is bound and no title thread is running yet.
+    let offsets = victory_hle::prompts::HookOffsets {
+        movie_address_builder: victory_hle::prompts::PointerOffset(
+            build.key_prompts.movie_address_builder,
+        ),
+        string_assign: victory_hle::prompts::CodeOffset(build.key_prompts.string_assign),
+    };
+    match unsafe {
+        victory_hle::prompts::hook::install(
+            image,
+            offsets,
+            victory_hle::prompts::Style::PlayStation,
+        )
+    } {
+        Ok(()) => println!("prompts        PlayStation symbols: hook placed (VICTORY_DS5_ICONS)"),
+        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
+}
+
+#[cfg(test)]
+mod ds5_tests {
+    use super::ds5_icons_selected;
+
+    #[test]
+    fn ds5_icons_switch_is_off_when_unset_and_respects_on_and_auto() {
+        assert!(!ds5_icons_selected(None, || panic!("should not probe HID when unset")));
+        assert!(!ds5_icons_selected(Some(""), || panic!("should not probe HID when empty")));
+        assert!(!ds5_icons_selected(Some("0"), || panic!("should not probe HID when 0")));
+        assert!(!ds5_icons_selected(Some("off"), || panic!("should not probe HID when off")));
+        assert!(ds5_icons_selected(Some("1"), || panic!("should not probe HID when 1")));
+        assert!(ds5_icons_selected(Some("on"), || panic!("should not probe HID when on")));
+        assert!(ds5_icons_selected(Some("playstation"), || panic!("should not probe HID")));
+        assert!(ds5_icons_selected(Some("auto"), || true));
+        assert!(!ds5_icons_selected(Some("auto"), || false));
+    }
 }

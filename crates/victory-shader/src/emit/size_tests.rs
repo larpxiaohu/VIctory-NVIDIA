@@ -74,6 +74,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
         marks: Default::default(),
+        ray_queries: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -368,5 +369,219 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
     let views = [raw(&title), other(), other(), other(), raw(&twin), other(), View::RawUav(2)];
     for (label, got) in run(&shader, &views) {
         assert_eq!(got[..2], [0, 6], "{label}");
+    }
+}
+
+/// A word put together from bit fields and stored to all four channels (a
+/// packed texel, as the TAA resolve packs R9G9B9E5 into R32_UINT) reaches a
+/// uint texture bit for bit under `VICTORY_PACKED_TEXEL_STORE=1`, also when
+/// its bits read as a float NaN: through a float store such words came out 0
+/// on NVIDIA (upstream `033c372` by `Saul5662`).
+#[test]
+fn a_packed_word_is_stored_bit_for_bit() {
+    let words = [
+        0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+        0xFA00_0000,
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E0C_02FF, // v_mov_b32 v6, 0x7f800000
+        0x7F80_0000,
+        0x3806_0C81, // v_or_b32 v3, 1, v6
+        0x7E08_0303, // v_mov_b32 v4, v3
+        0x7E0A_0303, // v_mov_b32 v5, v3
+        0x7E0C_0303, // v_mov_b32 v6, v3
+        0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
+        0x0002_0300,
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let shader = super::with_packed_texel_store(true, || {
+        build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates")
+    });
+    let texel = [[0.0; 4]; 1];
+    let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[0], 0x7F80_0001, "{label}");
+    }
+}
+
+/// `VICTORY_PACKED_TEXEL_STORE` is off when unset or `0`, on only when `1`.
+/// When off, the packed-word shader keeps the original `textureStore.f32`
+/// emission; when on, it switches to `textureStore.i32`, while plain
+/// non-bit-assembled moves remain `textureStore.f32`.
+#[test]
+fn packed_texel_store_switch_and_matching_rules() {
+    use std::ffi::OsStr;
+    assert!(!super::packed_texel_store_for(None));
+    assert!(!super::packed_texel_store_for(Some(OsStr::new(""))));
+    assert!(!super::packed_texel_store_for(Some(OsStr::new("0"))));
+    assert!(super::packed_texel_store_for(Some(OsStr::new("1"))));
+
+    let packed = [
+        0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+        0xFA00_0000,
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E0C_02FF, // v_mov_b32 v6, 0x7f800000
+        0x7F80_0000,
+        0x3806_0C81, // v_or_b32 v3, 1, v6
+        0x7E08_0303, // v_mov_b32 v4, v3
+        0x7E0A_0303, // v_mov_b32 v5, v3
+        0x7E0C_0303, // v_mov_b32 v6, v3
+        0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
+        0x0002_0300,
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let full = [TABLE, &packed, STORE].concat();
+    let off = super::with_packed_texel_store(false, || build(&full, (8, 0)).expect("translates off"));
+    let on = super::with_packed_texel_store(true, || build(&full, (8, 0)).expect("translates on"));
+    assert_ne!(off.dxil, on.dxil, "packed bit-assembled store must change DXIL when enabled");
+
+    // Plain constant move (not bit-assembled) stays identical even with switch on.
+    let plain = [
+        0xF40C_0201u32,
+        0xFA00_0000,
+        0x7E00_0280,
+        0x7E02_0280,
+        0x7E06_02FF, // v_mov_b32 v3, 0x3f800000
+        0x3F80_0000,
+        0x7E08_0303, // v_mov_b32 v4, v3
+        0x7E0A_0303, // v_mov_b32 v5, v3
+        0x7E0C_0303, // v_mov_b32 v6, v3
+        0xF020_1F08,
+        0x0002_0300,
+        0xBE84_0380,
+        0xBE85_0380,
+    ];
+    let plain_full = [TABLE, &plain, STORE].concat();
+    let plain_off = super::with_packed_texel_store(false, || build(&plain_full, (8, 0)).expect("translates plain off"));
+    let plain_on = super::with_packed_texel_store(true, || build(&plain_full, (8, 0)).expect("translates plain on"));
+    assert_eq!(plain_off.dxil, plain_on.dxil, "non-assembled word must stay identical f32");
+}
+
+/// `VICTORY_NAN_SCRUB_STRICT=1` lowers `textureStore.f32` with bitwise NaN/Inf
+/// scrubbing plus `[-64512.0, 64512.0]` UAV clamping (`clamp_uav_hdr`), and
+/// produces distinct, `dxil.dll`-valid DXIL while keeping the unset path
+/// unchanged.
+#[test]
+fn rt_flicker_nan_scrub_strict_texture_store_dxil() {
+    let words = [
+        0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+        0xFA00_0000,
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E06_02FF, // v_mov_b32 v3, 70000.0 (> 64512.0 R11G11B10 B max)
+        0x4788_B800,
+        0x7E08_02FF, // v_mov_b32 v4, qNaN
+        0x7FC0_0000,
+        0x7E0A_02FF, // v_mov_b32 v5, +Inf
+        0x7F80_0000,
+        0x7E0C_02FF, // v_mov_b32 v6, 1.0
+        0x3F80_0000,
+        0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
+        0x0002_0300,
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let full = [TABLE, &words, STORE].concat();
+    let off = super::with_nan_scrub_strict(false, || build(&full, (8, 0)).expect("off translates"));
+    let on = super::with_nan_scrub_strict(true, || build(&full, (8, 0)).expect("on translates"));
+    assert_ne!(off.dxil, on.dxil, "strict mode must emit bitwise scrub + 64512 UAV clamp");
+}
+
+/// `VICTORY_NAN_SCRUB_STRICT=1` scrubs and clamps 4-channel typed float
+/// `bufferStore.f32` UAV stores (guarded by `integer_view` so integer views
+/// stay untouched) and produces `dxil.dll`-valid DXIL.
+#[test]
+fn rt_flicker_nan_scrub_strict_buffer_store_f32_dxil() {
+    let words = [
+        0xF408_0201u32, // s_load_dwordx4 s[8:11], s[2:3], 0 (typed UAV descriptor)
+        0xFA00_0000,
+        0x7E00_0280, // v_mov_b32 v0, 0 (index)
+        0x7E06_02FF, // v_mov_b32 v3, 70000.0
+        0x4788_B800,
+        0x7E08_02FF, // v_mov_b32 v4, qNaN
+        0x7FC0_0000,
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7E0C_02FF, // v_mov_b32 v6, 1.0
+        0x3F80_0000,
+        0xE01C_2000, // buffer_store_format_xyzw v[3:6], v0, s[8:11], 0 idxen
+        0x8002_0300,
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let full = [TABLE, &words, STORE].concat();
+    let off = super::with_nan_scrub_strict(false, || build(&full, (4, 0)).expect("off translates"));
+    let on = super::with_nan_scrub_strict(true, || build(&full, (4, 0)).expect("on translates"));
+    assert_ne!(off.dxil, on.dxil, "strict mode must scrub typed float bufferStore.f32");
+}
+
+/// `VICTORY_NAN_SCRUB_STRICT=1` must guard `textureStore.f32` `clamp_uav_hdr`
+/// behind `integer_view` (`SLOT_TABLE_STRIDES` `VIEW_INTEGER`) so `R32_UINT`
+/// UAVs holding packed `R9G9B9E5` GI/reflection data are never clamped to
+/// `0x477C_0000` (dark blue) or `0xC77C_0000` (bright pure blue), while
+/// scalar-packed `s_or_b32` -> `v_mov_b32 v, s` (as in `CS_TemporalResolve1_Alpha`)
+/// routes through `textureStore.i32` under `VICTORY_PACKED_TEXEL_STORE=1`.
+#[test]
+fn rt_off_strict_texture_store_guards_uint_uav_and_scalar_packed_word() {
+    // 1. Strict `textureStore.f32` on a table UAV must request `SLOT_TABLE_STRIDES`
+    // so `VIEW_INTEGER` skips `clamp_uav_hdr` on R32_UINT packed R9G9B9E5 textures.
+    let store_words = [
+        0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+        0xFA00_0000,
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E06_02FF, // v_mov_b32 v3, 0x50123456 (R9G9B9E5 E=10, > 64512.0 as f32)
+        0x5012_3456,
+        0x7E08_02FF, // v_mov_b32 v4, 0xD0123456 (R9G9B9E5 E=26, < -64512.0 as f32)
+        0xD012_3456,
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7E0C_0280, // v_mov_b32 v6, 0
+        0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
+        0x0002_0300,
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let full = [TABLE, &store_words, STORE].concat();
+    let off = super::with_nan_scrub_strict(false, || build(&full, (8, 0)).expect("off translates"));
+    let on = super::with_nan_scrub_strict(true, || build(&full, (8, 0)).expect("on translates"));
+    assert!(
+        !off.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
+        "default path must not request SLOT_TABLE_STRIDES"
+    );
+    assert!(
+        on.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
+        "strict textureStore.f32 must query SLOT_TABLE_STRIDES VIEW_INTEGER before clamping"
+    );
+
+    // 2. Scalar-packed `s_or_b32` -> `v_mov_b32 v3..v6, s6` -> `image_store`
+    // (matches `CS_TemporalResolve1_Alpha`) must emit `textureStore.i32` under
+    // `VICTORY_PACKED_TEXEL_STORE=1` and preserve NaN-patterned bits bit-for-bit.
+    let scalar_packed = [
+        0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+        0xFA00_0000,
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xBE86_03FF, // s_mov_b32 s6, 0x7f800000
+        0x7F80_0000,
+        0x8806_8106, // s_or_b32 s6, s6, 1 -> 0x7f800001
+        0x7E06_0206, // v_mov_b32 v3, s6
+        0x7E08_0206, // v_mov_b32 v4, s6
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0x7E0C_0206, // v_mov_b32 v6, s6
+        0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
+        0x0002_0300,
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let sp_full = [TABLE, &scalar_packed, STORE].concat();
+    let sp_off = super::with_packed_texel_store(false, || build(&sp_full, (8, 0)).expect("scalar off"));
+    let sp_on = super::with_packed_texel_store(true, || build(&sp_full, (8, 0)).expect("scalar on"));
+    assert_ne!(sp_off.dxil, sp_on.dxil, "scalar-packed store must switch to textureStore.i32");
+    let texel = [[0.0; 4]; 1];
+    let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+    for (label, got) in run(&sp_on, &views) {
+        assert_eq!(got[0], 0x7F80_0001, "{label}");
     }
 }

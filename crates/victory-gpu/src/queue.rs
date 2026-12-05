@@ -10,7 +10,10 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 mod behind;
 #[cfg(windows)]
-pub(crate) use behind::{NEXT_BUSY, NEXT_EMPTY, NEXT_FORCED, NEXT_NOT_A_RUN, NEXT_NOT_OURS, going, next_run, ready_runs_prefix};
+pub(crate) use behind::{
+    NEXT_BUSY, NEXT_EMPTY, NEXT_FORCED, NEXT_NOT_A_RUN, NEXT_NOT_OURS, NextRun, ReadyRun, ShowTicket, going,
+    going_parts, next_run, next_run_fast, next_run_peek, ready_runs_prefix, ready_runs_prefix_fast, show_queued,
+};
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -469,6 +472,12 @@ pub(crate) fn line_on() -> bool {
 #[cfg(windows)]
 pub(crate) fn line_moved() {
     behind::wake();
+}
+
+/// A specific thin-list recording finished translating ([`crate::list::thin`]).
+#[cfg(windows)]
+pub(crate) fn line_moved_recording(recording: usize) {
+    behind::wake_for_recording(recording);
 }
 
 /// This thread does work the line waits for: it does not wait for the line.
@@ -997,6 +1006,8 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = this;
+    #[cfg(windows)]
+    crate::host::affinity::prefer_p_cores_once("title-render");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
@@ -1266,17 +1277,17 @@ fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
 /// and how many.
 #[repr(C)]
 pub(crate) struct PageRange {
-    kind: u32,
-    start: u32,
-    count: u32,
+    pub(crate) kind: u32,
+    pub(crate) start: u32,
+    pub(crate) count: u32,
 }
 
 /// The ranges mapped from a destination address on.
 #[repr(C)]
 pub(crate) struct PageBatch {
-    destination: u64,
-    count: u32,
-    ranges: *const PageRange,
+    pub(crate) destination: u64,
+    pub(crate) count: u32,
+    pub(crate) ranges: *const PageRange,
 }
 
 /// Bytes per mapped page.
@@ -1318,6 +1329,119 @@ const PAGE: u64 = 64 << 10;
 fn remap_sync() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_SYNC").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+thread_local! {
+    static REMAP_GATHERED_SCRATCH: std::cell::RefCell<Vec<(u64, u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+struct GatheredScratch {
+    buf: Vec<(u64, u64, u64)>,
+    recycle: bool,
+}
+
+#[cfg(windows)]
+impl GatheredScratch {
+    fn new(recycle: bool) -> Self {
+        let buf = if recycle {
+            let mut v = REMAP_GATHERED_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+            v.clear();
+            v
+        } else {
+            Vec::new()
+        };
+        Self { buf, recycle }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GatheredScratch {
+    fn drop(&mut self) {
+        if self.recycle {
+            let mut v = std::mem::take(&mut self.buf);
+            v.clear();
+            if v.capacity() > 4096 {
+                v.shrink_to(4096);
+            }
+            REMAP_GATHERED_SCRATCH.with(|cell| {
+                *cell.borrow_mut() = v;
+            });
+        }
+    }
+}
+
+/// Collects the exact modified destination ranges of `batches` (excluding
+/// `kind == 3` "left as they are", zero-page ranges, and invalid pool ranges)
+/// into `dests`, returning how many batches had at least one modified range.
+#[cfg(windows)]
+pub(crate) fn collect_remap_dests(
+    batches: &[PageBatch],
+    pool_pages: u32,
+    dests: &mut Vec<(usize, usize)>,
+) -> u64 {
+    let mut non_empty = 0u64;
+    for b in batches {
+        if b.ranges.is_null() {
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        let before = dests.len();
+        let mut at = b.destination;
+        for r in ranges {
+            let len = u64::from(r.count) * PAGE;
+            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+            if len > 0 {
+                let modifies = match r.kind {
+                    0 => inside(r.count),
+                    1 => inside(1),
+                    2 => true,
+                    _ => false,
+                };
+                if modifies {
+                    dests.push((at as usize, at.saturating_add(len) as usize));
+                }
+            }
+            at = at.saturating_add(len);
+        }
+        if dests.len() > before {
+            non_empty += 1;
+        }
+    }
+    non_empty
+}
+
+/// Collects the mapped pool source ranges of `batches` into `sources`.
+#[cfg(windows)]
+pub(crate) fn collect_remap_sources(
+    batches: &[PageBatch],
+    pool: u64,
+    pool_pages: u32,
+    sources: &mut Vec<(usize, usize)>,
+) {
+    for b in batches {
+        if b.ranges.is_null() {
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        for r in ranges {
+            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+            let at = (pool + u64::from(r.start) * PAGE) as usize;
+            match r.kind {
+                0 if r.count > 0 && inside(r.count) => {
+                    sources.push((at, at.saturating_add((u64::from(r.count) * PAGE) as usize)));
+                }
+                1 if r.count > 0 && inside(1) => {
+                    sources.push((at, at.saturating_add(PAGE as usize)));
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
@@ -1365,31 +1489,54 @@ extern "system" fn copy_page_mappings(
     // now, not in those mapped next (flights sent ahead land after their
     // submission returned). No lock of ours is held here.
     #[cfg(windows)]
-    for b in batches.into_iter().flatten() {
-        if b.ranges.is_null() {
-            continue;
+    let remap_fast = crate::host::remap_wait::remap_fast();
+    #[cfg(windows)]
+    if remap_fast {
+        if let Some(batches) = batches {
+            let non_null = batches.iter().filter(|b| !b.ranges.is_null() && b.count > 0).count() as u64;
+            if non_null > 0 {
+                crate::host::land_before_remap_batch(
+                    this as usize,
+                    non_null,
+                    |dests| {
+                        let _ = collect_remap_dests(batches, pool_pages, dests);
+                    },
+                    |sources| collect_remap_sources(batches, pool, pool_pages, sources),
+                );
+            }
         }
-        // SAFETY: each batch holds `count` ranges.
-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
-        // The pool pages mapped there (as the mapping below reads them),
-        // asked for only when the switch looks at them.
-        let sources = || -> Vec<(usize, usize)> {
-            let inside = |r: &PageRange, pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let at = |r: &PageRange| (pool + u64::from(r.start) * PAGE) as usize;
-            ranges
-                .iter()
-                .filter_map(|r| match r.kind {
-                    0 if inside(r, r.count) => Some((at(r), at(r) + (u64::from(r.count) * PAGE) as usize)),
-                    1 if inside(r, 1) => Some((at(r), at(r) + PAGE as usize)),
-                    _ => None,
-                })
-                .collect()
-        };
-        crate::host::land_before_remap(b.destination, len, this as usize, sources);
+    } else {
+        for b in batches.into_iter().flatten() {
+            if b.ranges.is_null() {
+                continue;
+            }
+            // SAFETY: each batch holds `count` ranges.
+            let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+            let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
+            // The pool pages mapped there (as the mapping below reads them),
+            // asked for only when the switch looks at them.
+            let sources = || -> Vec<(usize, usize)> {
+                let inside = |r: &PageRange, pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+                let at = |r: &PageRange| (pool + u64::from(r.start) * PAGE) as usize;
+                ranges
+                    .iter()
+                    .filter_map(|r| match r.kind {
+                        0 if inside(r, r.count) => Some((at(r), at(r) + (u64::from(r.count) * PAGE) as usize)),
+                        1 if inside(r, 1) => Some((at(r), at(r) + PAGE as usize)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            crate::host::land_before_remap(b.destination, len, this as usize, sources);
+        }
     }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
+    #[cfg(windows)]
+    let mut gathered_guard = GatheredScratch::new(remap_fast && many.is_some());
+    #[cfg(windows)]
+    let gathered = &mut gathered_guard.buf;
+    #[cfg(not(windows))]
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
     let mut map = |to: u64, from: u64, len: u64| match many {
         Some(_) => {
@@ -1420,7 +1567,7 @@ extern "system" fn copy_page_mappings(
         }
     }
     if let Some(many) = many {
-        ok &= many(&gathered);
+        ok &= many(gathered.as_slice());
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();

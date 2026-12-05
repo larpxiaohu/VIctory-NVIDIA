@@ -29,7 +29,7 @@ use super::{
 pub const COLUMNS: usize = 60;
 pub const ROWS: usize = 20;
 pub const LINES: usize = ROWS + 9;
-const REPO: &str = "VICTORY-NVIDIA";
+const FOOTER: &str = "UP/DN MOVE   L/R CHANGE   ENTER APPLY   F4/ESC CLOSE";
 const CONFIRM_RESET: &str = "ENTER AGAIN: BACK UP INI AND RESET TO DEFAULTS";
 const CONFIRM_REMOVE: &str = "ENTER AGAIN: REMOVE THIS BINDING AND SAVE";
 
@@ -1458,13 +1458,13 @@ impl MapperMenu {
             Screen::Bindings { profile, at } => self.render_bindings(*profile, *at),
             Screen::EditBinding(draft) => self.render_edit_binding(draft),
             Screen::Mouse { at } => {
-                self.render_settings_screen("MAPPER MOUSE SETTINGS", MOUSE_SETTINGS, *at)
+                self.render_settings_screen("MOUSE SETTINGS", MOUSE_SETTINGS, *at)
             }
             Screen::Stick { at } => {
-                self.render_settings_screen("MAPPER STICK AND TAP SETTINGS", STICK_SETTINGS, *at)
+                self.render_settings_screen("STICK AND TAP SETTINGS", STICK_SETTINGS, *at)
             }
             Screen::Triggers { at } => {
-                self.render_settings_screen("MAPPER TRIGGER SETTINGS", TRIGGER_SETTINGS, *at)
+                self.render_settings_screen("TRIGGER SETTINGS", TRIGGER_SETTINGS, *at)
             }
             Screen::Hotkeys { at } => self.render_hotkeys(*at),
             Screen::LiveTest(state) => self.render_live_test(state),
@@ -1553,7 +1553,7 @@ impl MapperMenu {
         };
         let status = format!("PROFILE: {profile}   CAPTURE: {capture}   F11 CAPTURE / F12 PANIC");
         self.frame_box(
-            "MAPPER CONTROLS                   F4 OR ESC CLOSES",
+            "XIAOHU  //  MAPPER CONTROLS               F4/ESC CLOSE",
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER OPENS",
             &status,
             &rows,
@@ -1603,7 +1603,7 @@ impl MapperMenu {
             ));
         }
         rows.push(format!("{} BACK TO MAPPER MENU", cursor(at == 3 + bindings.len())));
-        let title = format!("MAPPER BINDINGS: {pname:<14}      ESC GOES BACK");
+        let title = format!("XIAOHU  //  BINDINGS: {pname:<14}        ESC BACK");
         let help = format!("{} BINDINGS  LEFT/RIGHT PROFILE/MAG  ENTER EDITS", bindings.len());
         let about = [
             "PICK PROFILE ON ROW 1 (BASE..UI AND RAW STANDALONE).",
@@ -1662,7 +1662,7 @@ impl MapperMenu {
             rows.push(format!("{} CANCEL", cursor(d.at == 12)));
         }
         let preview = sanitize(&format!("RULE: {}", format_binding(&d.to_binding())));
-        let title = format!("EDIT BINDING: {pname:<16}      ESC GOES BACK");
+        let title = format!("XIAOHU  //  EDIT BINDING: {pname:<12}      ESC BACK");
         let about = [
             "ENTER ON SOURCE/MOD CAPTURES PHYSICAL KEY OR MOUSE BTN.",
             "LEFT/RIGHT CYCLES OUTPUTS, TRIGGER MODES AND PARAMS.",
@@ -1704,7 +1704,7 @@ impl MapperMenu {
         }
         rows.push(format!("{} BACK TO MAPPER MENU", cursor(at == specs.len())));
         let about = specs.get(at).map_or(["", "", ""], |s| s.about);
-        let full_title = format!("{title:<37} ESC GOES BACK");
+        let full_title = format!("XIAOHU  //  {title:<32}  ESC BACK");
         self.frame_box(
             &full_title,
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  SAVED AT ONCE",
@@ -1744,7 +1744,7 @@ impl MapperMenu {
             "ARE PROTECTED AND CANNOT BE STOLEN BY HOTKEYS.",
         ];
         self.frame_box(
-            "MAPPER HOTKEYS AND SYSTEM            ESC GOES BACK",
+            "XIAOHU  //  MAPPER HOTKEYS                  ESC BACK",
             "UP/DOWN PICK  ENTER CAPTURES NEW KEY",
             "",
             &rows,
@@ -1840,7 +1840,7 @@ impl MapperMenu {
             "PRESS ESC TO LEAVE THE LIVE TESTER.",
         ];
         self.frame_box(
-            "MAPPER LIVE PAD TEST                 ESC GOES BACK",
+            "XIAOHU  //  LIVE PAD TEST                   ESC BACK",
             "INPUT HERE DOES NOT REACH THE GAME",
             "",
             &rows,
@@ -1880,7 +1880,7 @@ impl MapperMenu {
             sanitize(&self.note)
         };
         out.push(note);
-        out.push(REPO.to_owned());
+        out.push(FOOTER.to_owned());
         out
     }
 }

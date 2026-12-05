@@ -137,7 +137,7 @@ pub(super) fn plan(
         end: at,
     };
     // The copies in the order they come first; their ranges sorted once.
-    let fast = super::fast_alloc();
+    let fast = super::fast_alloc() || super::submit_v2_copies();
     let mut sorted: Vec<usize> = (0..ranges.len()).filter(|&i| ranges[i].twin && ranges[i].pieces > 0).collect();
     if fast {
         let mut rank: super::ByCopy<usize> =
@@ -224,6 +224,179 @@ pub(super) fn plan(
         }
     }
     out
+}
+
+/// Fast [`plan`] under `VICTORY_COMPARE_FETCH_FAST=1`: reuses thread-local
+/// scratch buffers (zero per-submission heap scratch allocations, `ByCopy`
+/// hashing instead of SipHash) and takes an O(`group.len()`) uniform-group
+/// fast path whenever `copy_unsure_empty(copy)` is true and every range in a
+/// touching group agrees on `(!picked, !may_honour || picked || !marked)`.
+/// Produces output bit-identical to [`plan`].
+pub(super) fn plan_fast(
+    ranges: &[PlanRange],
+    at: u32,
+    room: u32,
+    flown: bool,
+    honoured: impl Fn(usize) -> bool,
+    copy_unsure_empty: impl Fn(usize) -> bool,
+    unsure: impl Fn(usize, u32) -> bool,
+) -> Planned {
+    struct PlanScratch {
+        sorted: Vec<usize>,
+        rank: super::ByCopy<usize>,
+        declared: Vec<bool>,
+        whole: Vec<bool>,
+    }
+    impl Default for PlanScratch {
+        fn default() -> Self {
+            Self {
+                sorted: Vec::new(),
+                rank: std::collections::HashMap::with_capacity_and_hasher(64, Default::default()),
+                declared: Vec::new(),
+                whole: Vec::new(),
+            }
+        }
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<PlanScratch> = std::cell::RefCell::new(PlanScratch::default());
+    }
+    let mut out = Planned {
+        runs: Vec::with_capacity(ranges.len()),
+        ranges: vec![(at, false); ranges.len()],
+        end: at,
+    };
+    if ranges.is_empty() {
+        return out;
+    }
+    SCRATCH.with_borrow_mut(|s| {
+        s.sorted.clear();
+        s.rank.clear();
+        for (i, r) in ranges.iter().enumerate() {
+            let next = s.rank.len();
+            s.rank.entry(r.copy).or_insert(next);
+            if r.twin && r.pieces > 0 {
+                s.sorted.push(i);
+            }
+        }
+        let rank = &s.rank;
+        s.sorted.sort_unstable_by_key(|&i| (rank[&ranges[i].copy], ranges[i].first, ranges[i].pieces, i));
+        for mine in s.sorted.chunk_by(|&a, &b| ranges[a].copy == ranges[b].copy) {
+            let copy = ranges[mine[0]].copy;
+            let may_honour = honoured(copy);
+            let no_unsure = copy_unsure_empty(copy);
+            let mut i = 0;
+            while i < mine.len() {
+                let first = ranges[mine[i]].first;
+                let mut end = first + ranges[mine[i]].pieces;
+                let mut j = i + 1;
+                while j < mine.len() && ranges[mine[j]].first <= end {
+                    end = end.max(ranges[mine[j]].first + ranges[mine[j]].pieces);
+                    j += 1;
+                }
+                let group = &mine[i..j];
+                i = j;
+                let pieces = end - first;
+                if u64::from(out.end) + u64::from(pieces) > u64::from(room) {
+                    continue;
+                }
+                let base = out.end;
+                out.end += pieces;
+                if no_unsure {
+                    let r0 = &ranges[group[0]];
+                    let d0 = !r0.picked;
+                    let w0 = !may_honour || r0.picked || !r0.marked;
+                    let uniform = group.len() == 1
+                        || group[1..].iter().all(|&g| {
+                            let r = &ranges[g];
+                            (!r.picked) == d0 && (!may_honour || r.picked || !r.marked) == w0
+                        });
+                    if uniform {
+                        for &g in group {
+                            out.ranges[g] = (base + (ranges[g].first - first), true);
+                        }
+                        out.runs.push(PlanRun {
+                            copy,
+                            first,
+                            pieces,
+                            at: base,
+                            mode: if flown && d0 { 2 } else { 1 },
+                            kind: if w0 { KIND_FULL } else { KIND_HONOURED },
+                        });
+                        continue;
+                    }
+                }
+                s.declared.clear();
+                s.declared.resize(pieces as usize, false);
+                s.whole.clear();
+                s.whole.resize(pieces as usize, !may_honour);
+                for &g in group {
+                    let r = &ranges[g];
+                    out.ranges[g] = (base + (r.first - first), true);
+                    let p_lo = (r.first - first) as usize;
+                    let p_hi = p_lo + r.pieces as usize;
+                    if !r.picked {
+                        s.declared[p_lo..p_hi].fill(true);
+                    }
+                    if r.picked || !r.marked {
+                        s.whole[p_lo..p_hi].fill(true);
+                    }
+                }
+                let piece_of = |p: u32| {
+                    let mode = if flown && s.declared[p as usize] { 2 } else { 1 };
+                    let kind = if s.whole[p as usize] || (!no_unsure && unsure(copy, first + p)) {
+                        KIND_FULL
+                    } else {
+                        KIND_HONOURED
+                    };
+                    (mode, kind)
+                };
+                let mut p = 0;
+                while p < pieces {
+                    let (mode, kind) = piece_of(p);
+                    let mut q = p + 1;
+                    while q < pieces && piece_of(q) == (mode, kind) {
+                        q += 1;
+                    }
+                    out.runs.push(PlanRun {
+                        copy,
+                        first: first + p,
+                        pieces: q - p,
+                        at: base + p,
+                        mode,
+                        kind,
+                    });
+                    p = q;
+                }
+            }
+        }
+        if s.declared.capacity() > 65_536 {
+            s.declared = Vec::new();
+            s.whole = Vec::new();
+        }
+    });
+    out
+}
+
+/// Joins `ranges` into `out` in place, avoiding allocation for `<= 1` range.
+fn joined_spans_into(ranges: &[super::DeclRange], out: &mut Vec<super::DeclRange>) {
+    out.clear();
+    out.extend_from_slice(ranges);
+    if out.len() <= 1 {
+        return;
+    }
+    out.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..out.len() {
+        let cur = out[r];
+        if cur.from <= out[w].to {
+            out[w].to = out[w].to.max(cur.to);
+            out[w].marked &= cur.marked;
+        } else {
+            w += 1;
+            out[w] = cur;
+        }
+    }
+    out.truncate(w + 1);
 }
 
 /// A copy's declared ranges as they are fetched: each byte once, as the
@@ -336,8 +509,16 @@ pub(super) fn card_plan(
         }
     }
     let unsure: Vec<Vec<(u32, u32)>> = copies.iter().map(|c| c.unsure.lock().unwrap_or_else(|e| e.into_inner()).runs.clone()).collect();
+    let any_unsure = unsure.iter().any(|u| !u.is_empty());
     let planned = if piece_join() {
-        plan(&asked, at, room, flown, |c| honour && copies[c].mark_base().is_some(), |c, p| has(&unsure[c], p))
+        plan(
+            &asked,
+            at,
+            room,
+            flown,
+            |c| honour && copies[c].mark_base().is_some(),
+            |c, p| any_unsure && !unsure[c].is_empty() && has(&unsure[c], p),
+        )
     } else {
         plan_apart(&asked, at, room, flown)
     };
@@ -366,6 +547,168 @@ pub(super) fn card_plan(
     }
     // (A copy without stored hashes has none to be stale: it is hashed
     // whole when it gets them.)
+    for r in fetch.iter().filter(|r| !r.picked && !r.compared && !rehashed(r) && r.shadow.card_has_before()) {
+        let added = r.shadow.unsure.lock().unwrap_or_else(|e| e.into_inner()).add(r.span.first, r.span.pieces);
+        UNSURE_ADDED.fetch_add(added, Relaxed);
+    }
+    (fetch, runs, planned.end)
+}
+
+/// Fast [`card_plan`] under `VICTORY_COMPARE_FETCH_FAST=1`: reuses thread-local
+/// scratch buffers, avoids `shadow.unsure.lock()` + `Vec` cloning when global
+/// [`crate::shadow::ANY_UNSURE`] is 0, and delegates to [`plan_fast`].
+pub(super) fn card_plan_fast(
+    declared: &[super::Declared],
+    looked: &[crate::picked::Range],
+    at: u32,
+    room: u32,
+    flown: bool,
+    honour: bool,
+    rehashed: impl Fn(&super::CardRange) -> bool,
+) -> (Vec<super::CardRange>, Vec<CompareRun>, u32) {
+    struct CardPlanScratch {
+        places: super::ByCopy<usize>,
+        asked: Vec<PlanRange>,
+        spans: Vec<super::DeclRange>,
+    }
+    impl Default for CardPlanScratch {
+        fn default() -> Self {
+            Self {
+                places: std::collections::HashMap::with_capacity_and_hasher(64, Default::default()),
+                asked: Vec::with_capacity(64),
+                spans: Vec::with_capacity(32),
+            }
+        }
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<CardPlanScratch> = std::cell::RefCell::new(CardPlanScratch::default());
+    }
+    let mut copies: Vec<Arc<Shadow>> = Vec::with_capacity(declared.len());
+    let mut fetch: Vec<super::CardRange> = Vec::with_capacity(declared.len() + looked.len());
+    let planned = SCRATCH.with_borrow_mut(|s| {
+        s.places.clear();
+        s.asked.clear();
+        let mut copy_of = |shadow: &Arc<Shadow>| {
+            *s.places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                copies.push(shadow.clone());
+                copies.len() - 1
+            })
+        };
+        for (shadow, ranges) in declared {
+            let twin = shadow.card_has_before();
+            let copy = copy_of(shadow);
+            if ranges.len() == 1 {
+                let r = ranges[0];
+                if let Some(span) = shadow.card_span(r.from, r.to) {
+                    s.asked.push(PlanRange {
+                        copy,
+                        first: span.first,
+                        pieces: span.pieces,
+                        picked: false,
+                        marked: r.marked,
+                        twin,
+                    });
+                    fetch.push(super::CardRange {
+                        shadow: shadow.clone(),
+                        declared: (r.from, r.to),
+                        span,
+                        at: 0,
+                        compared: false,
+                        picked: false,
+                    });
+                }
+            } else if !ranges.is_empty() {
+                joined_spans_into(ranges, &mut s.spans);
+                for &r in &s.spans {
+                    let Some(span) = shadow.card_span(r.from, r.to) else {
+                        continue;
+                    };
+                    s.asked.push(PlanRange {
+                        copy,
+                        first: span.first,
+                        pieces: span.pieces,
+                        picked: false,
+                        marked: r.marked,
+                        twin,
+                    });
+                    fetch.push(super::CardRange {
+                        shadow: shadow.clone(),
+                        declared: (r.from, r.to),
+                        span,
+                        at: 0,
+                        compared: false,
+                        picked: false,
+                    });
+                }
+            }
+        }
+        for (shadow, from, len) in looked {
+            if let Some(span) = shadow.card_span(*from, from + len)
+                && shadow.card_has_before()
+            {
+                s.asked.push(PlanRange {
+                    copy: copy_of(shadow),
+                    first: span.first,
+                    pieces: span.pieces,
+                    picked: true,
+                    marked: false,
+                    twin: true,
+                });
+                fetch.push(super::CardRange {
+                    shadow: shadow.clone(),
+                    declared: (*from, from + len),
+                    span,
+                    at: 0,
+                    compared: false,
+                    picked: true,
+                });
+            }
+        }
+        if piece_join() {
+            let any_unsure = crate::shadow::ANY_UNSURE.load(std::sync::atomic::Ordering::Acquire) != 0;
+            if !any_unsure {
+                plan_fast(&s.asked, at, room, flown, |c| honour && copies[c].mark_base().is_some(), |_| true, |_, _| false)
+            } else {
+                let unsure: Vec<Vec<(u32, u32)>> =
+                    copies.iter().map(|c| c.unsure.lock().unwrap_or_else(|e| e.into_inner()).runs.clone()).collect();
+                plan_fast(
+                    &s.asked,
+                    at,
+                    room,
+                    flown,
+                    |c| honour && copies[c].mark_base().is_some(),
+                    |c| unsure[c].is_empty(),
+                    |c, p| has(&unsure[c], p),
+                )
+            }
+        } else {
+            plan_apart(&s.asked, at, room, flown)
+        }
+    });
+    for (r, &(at, compared)) in fetch.iter_mut().zip(&planned.ranges) {
+        (r.at, r.compared) = (at, compared);
+    }
+    fetch.retain(|r| !r.picked || r.compared);
+    let runs: Vec<CompareRun> = planned
+        .runs
+        .iter()
+        .map(|r| CompareRun {
+            shadow: copies[r.copy].clone(),
+            first: r.first,
+            pieces: r.pieces,
+            at: r.at,
+            mode: r.mode,
+            kind: r.kind,
+        })
+        .collect();
+    if crate::shadow::ANY_UNSURE.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        for run in runs.iter().filter(|r| r.mode == 2) {
+            sure_again(&run.shadow, std::iter::once((run.first, run.pieces)));
+        }
+        for r in fetch.iter().filter(|r| rehashed(r)) {
+            sure_again(&r.shadow, std::iter::once((r.span.first, r.span.pieces)));
+        }
+    }
     for r in fetch.iter().filter(|r| !r.picked && !r.compared && !rehashed(r) && r.shadow.card_has_before()) {
         let added = r.shadow.unsure.lock().unwrap_or_else(|e| e.into_inner()).add(r.span.first, r.span.pieces);
         UNSURE_ADDED.fetch_add(added, Relaxed);
@@ -502,6 +845,9 @@ pub(super) fn check_list_last(lists: &[Option<ID3D12CommandList>], check: Option
 /// Pieces `runs` (first, count) of `shadow` have their bytes' hash stored
 /// (hashed anew, or compared and stored): no longer unsure.
 pub(super) fn sure_again(shadow: &Shadow, runs: impl Iterator<Item = (u32, u32)>) {
+    if super::compare_fetch_fast() && crate::shadow::ANY_UNSURE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let mut unsure = shadow.unsure.lock().unwrap_or_else(|e| e.into_inner());
     if unsure.runs.is_empty() {
         return;
@@ -554,7 +900,11 @@ impl crate::shadow::Unsure {
         }
         self.runs = kept;
         let after: u64 = self.runs.iter().map(|r| u64::from(r.1)).sum();
-        after - before
+        let added = after - before;
+        if added > 0 {
+            crate::shadow::ANY_UNSURE.fetch_add(added, std::sync::atomic::Ordering::Release);
+        }
+        added
     }
 
     /// Pieces `first..first + count` are sure again; how many were unsure.
@@ -580,6 +930,9 @@ impl crate::shadow::Unsure {
             }
         }
         self.runs = kept;
+        if removed > 0 {
+            crate::shadow::ANY_UNSURE.fetch_sub(removed, std::sync::atomic::Ordering::Release);
+        }
         removed
     }
 }

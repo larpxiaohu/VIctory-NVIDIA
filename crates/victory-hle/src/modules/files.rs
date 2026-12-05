@@ -16,11 +16,13 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
+use crate::fast::StripedRwLock;
 use crate::{HleExport, HleModule, hle_export};
 
 /// The host's own function: what the import would have been bound to.
@@ -41,6 +43,18 @@ pub(crate) use host;
 /// separator, no NUL).
 static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
 
+/// Lock-free mounted drive letter bitmask (`1 << (letter - b'A')`) + 16-stripe read-mostly
+/// 26-slot root table for `VICTORY_HLE_FAST=1` (always mirrored on mount).
+static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
+static FAST_DRIVES: LazyLock<StripedRwLock<[Option<Arc<[u16]>>; 26]>> =
+    LazyLock::new(|| StripedRwLock::new(std::array::from_fn(|_| None)));
+
+fn mirror_fast_drive(letter_upper: u8, wide: &[u16]) {
+    let idx = usize::from(letter_upper - b'A');
+    FAST_DRIVES.write()[idx] = Some(Arc::from(wide));
+    MOUNTED_MASK.fetch_or(1u32 << idx, Ordering::Release);
+}
+
 fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
     DRIVES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -59,6 +73,7 @@ pub fn mount(root: &Path) -> Option<char> {
         host >> (l - b'A') & 1 == 0 && !drives.iter().any(|(m, _)| *m == u16::from(l))
     })?;
     tracing::info!(drive = %char::from(letter), root = %root.display(), "virtual drive");
+    mirror_fast_drive(letter, &wide);
     drives.push((letter.into(), wide));
     Some(letter.into())
 }
@@ -77,9 +92,11 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::info!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive");
+    let wide = root_wide(root);
     let mut drives = drives();
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
-    drives.push((letter as u16, root_wide(root)));
+    mirror_fast_drive(letter as u8, &wide);
+    drives.push((letter as u16, wide));
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -142,30 +159,15 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
-/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
-/// a virtual drive.
-pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
-    let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
-        Some(rest) => (&VERBATIM[..], rest),
-        None => (&[][..], path),
-    };
-    let &[letter, colon, ..] = rest else {
-        return None;
-    };
-    if colon != u16::from(b':') {
-        return None;
-    }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
-    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
+/// Builds the NUL-terminated translated host path from `prefix`, `root`, and `tail`.
+fn format_translated(prefix: &[u16], root: &[u16], tail: &[u16]) -> Vec<u16> {
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
-        return Some(out);
+        return out;
     }
-    let mut out = prefix.to_vec();
+    let mut out = Vec::with_capacity(prefix.len() + root.len() + tail.len() + 2);
+    out.extend_from_slice(prefix);
     out.extend_from_slice(root);
     // `X:` and `X:name` are relative to the root.
     if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
@@ -180,7 +182,37 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         }
     }));
     out.push(0);
-    Some(out)
+    out
+}
+
+/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
+/// a virtual drive.
+pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
+        Some(rest) => (&VERBATIM[..], rest),
+        None => (&[][..], path),
+    };
+    let &[letter, colon, ..] = rest else {
+        return None;
+    };
+    if colon != u16::from(b':') {
+        return None;
+    }
+    let letter_u8 = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?.to_ascii_uppercase();
+    let tail = &rest[2..];
+    if crate::fast::enabled() {
+        let idx = usize::from(letter_u8 - b'A');
+        if MOUNTED_MASK.load(Ordering::Acquire) & (1u32 << idx) == 0 {
+            return None;
+        }
+        let guard = FAST_DRIVES.read();
+        let root = guard[idx].as_deref()?;
+        return Some(format_translated(prefix, root, tail));
+    }
+    let letter = u16::from(letter_u8);
+    let drives = drives();
+    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+    Some(format_translated(prefix, root, tail))
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -193,8 +225,51 @@ impl Wide {
     }
 }
 
+/// Lock-free prefix check for a NUL-terminated wide path: returns `false` when it
+/// definitely cannot match any mounted virtual drive (avoiding full UTF-16 scan).
+#[inline]
+unsafe fn maybe_virtual_wide(path: *const u16) -> bool {
+    let mask = MOUNTED_MASK.load(Ordering::Acquire);
+    if mask == 0 {
+        return false;
+    }
+    // SAFETY: caller ensures `path` is non-null NUL-terminated UTF-16.
+    let c0 = unsafe { *path };
+    if c0 == 0 {
+        return false;
+    }
+    let c1 = unsafe { *path.add(1) };
+    let letter = if c1 == u16::from(b':') {
+        c0
+    } else if c0 == VERBATIM[0]
+        && c1 == VERBATIM[1]
+        && unsafe { *path.add(2) } == VERBATIM[2]
+        && unsafe { *path.add(3) } == VERBATIM[3]
+    {
+        let c4 = unsafe { *path.add(4) };
+        if c4 == 0 || unsafe { *path.add(5) } != u16::from(b':') {
+            return false;
+        }
+        c4
+    } else {
+        return false;
+    };
+    let Some(alpha) = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic) else {
+        return false;
+    };
+    let idx = usize::from(alpha.to_ascii_uppercase() - b'A');
+    mask & (1u32 << idx) != 0
+}
+
 fn wide(path: *const u16) -> Wide {
     if path.is_null() {
+        return Wide(path, None);
+    }
+    if crate::fast::enabled()
+        && !tracing::enabled!(tracing::Level::DEBUG)
+        // SAFETY: `path` is non-null NUL-terminated UTF-16.
+        && !unsafe { maybe_virtual_wide(path) }
+    {
         return Wide(path, None);
     }
     // SAFETY: the title passes a NUL-terminated path.
@@ -336,11 +411,34 @@ mod title_io {
     /// A `ReadFile` of the title's, timed. A line every 2 s or more, when
     /// at least 1,000 calls came since the last (the loading bursts).
     pub(super) fn read(len: u32, ns: u64) {
-        READS[0].fetch_add(1, Relaxed);
-        READS[1].fetch_add(u64::from(len), Relaxed);
-        READS[2].fetch_add(ns, Relaxed);
-        if len <= 4096 {
-            READS[3].fetch_add(1, Relaxed);
+        if crate::fast::enabled() {
+            thread_local! {
+                static LOCAL: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+            }
+            let mut acc = LOCAL.get();
+            acc[0] += 1;
+            acc[1] += u64::from(len);
+            acc[2] += ns;
+            if len <= 4096 {
+                acc[3] += 1;
+            }
+            if acc[0] < 64 && acc[1] < (4 << 20) {
+                LOCAL.set(acc);
+                return;
+            }
+            LOCAL.set([0; 4]);
+            for i in 0..4 {
+                if acc[i] != 0 {
+                    READS[i].fetch_add(acc[i], Relaxed);
+                }
+            }
+        } else {
+            READS[0].fetch_add(1, Relaxed);
+            READS[1].fetch_add(u64::from(len), Relaxed);
+            READS[2].fetch_add(ns, Relaxed);
+            if len <= 4096 {
+                READS[3].fetch_add(1, Relaxed);
+            }
         }
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let now = START
@@ -1249,4 +1347,56 @@ mod tests {
             .collect();
         assert_eq!(names, ["present.txt"]);
     }
+
+    #[test]
+    fn fast_drive_translation_and_wide_prefix_match_legacy() {
+        let _mode_lock = crate::fast::test_mode_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let letter = mount(dir.path()).unwrap();
+        let sample_paths = [
+            format!("{letter}:\\data\\tex.bin"),
+            format!("{letter}:/sub/file.dat"),
+            format!("\\\\?\\{letter}:\\raw/path.txt"),
+            format!("{letter}:relative.bin"),
+            "C:\\Windows\\System32\\kernel32.dll".to_string(),
+            "relative\\path\\no_drive.txt".to_string(),
+            "".to_string(),
+        ];
+        for s in &sample_paths {
+            let mut w_nul: Vec<u16> = s.encode_utf16().collect();
+            let leg = {
+                let _g = crate::fast::FastOverrideGuard::set(false);
+                translate(&w_nul)
+            };
+            let fast = {
+                let _g = crate::fast::FastOverrideGuard::set(true);
+                translate(&w_nul)
+            };
+            assert_eq!(fast, leg, "translate mismatch for {s:?}");
+            w_nul.push(0);
+            // SAFETY: NUL-terminated UTF-16 slice.
+            let maybe = unsafe { maybe_virtual_wide(w_nul.as_ptr()) };
+            if leg.is_some() {
+                assert!(maybe, "maybe_virtual_wide falsely rejected mounted path {s:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_files_pair() -> (f64, f64) {
+    let non_virtual: Vec<u16> = "C:\\Windows\\System32\\ntdll.dll\0".encode_utf16().collect();
+    let run = |fast: bool| -> f64 {
+        let _g = crate::fast::FastOverrideGuard::set(fast);
+        const N: usize = 200_000;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..N {
+            let w = wide(non_virtual.as_ptr());
+            acc = acc.wrapping_add(w.ptr() as usize);
+        }
+        std::hint::black_box(acc);
+        t0.elapsed().as_secs_f64() * 1e9 / N as f64
+    };
+    (run(false), run(true))
 }

@@ -56,12 +56,24 @@
 //! batch writes on the thread that lands flights with no lock, then takes
 //! LINE to put it in. The switch is read with no lock.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use super::{Late, Line, card_steps, join_ranges, line, relay, relay_wait, touches};
+use super::{
+    Late, Line, card_steps, join_ranges, join_ranges_in_place, line, line_busy, relay, relay_wait,
+    touches,
+};
+
+/// Whether the fast page-remap settle path is enabled (`VICTORY_REMAP_FAST=1`;
+/// strictly OFF when unset so default behavior is bit-identical to
+/// `rel/v2.2-tester`).
+#[inline]
+pub(crate) fn remap_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_FAST").is_some_and(|v| v == "1"))
+}
 
 /// The bytes looked at for a fence value: from the fence object's address.
 /// (`crate::fence::set` writes our own record of the value, not title memory
@@ -84,7 +96,7 @@ pub(crate) enum Mode {
 
 /// The switch, read at each remap.
 pub(crate) fn mode() -> Mode {
-    if crate::asked_for!("VICTORY_REMAP_WAIT_TOUCHING") {
+    if crate::asked_for!("VICTORY_REMAP_WAIT_TOUCHING") || super::relay_hitch_fix() {
         return Mode::Touching;
     }
     static COUNT: OnceLock<bool> = OnceLock::new();
@@ -228,6 +240,202 @@ fn item_writes(items: &[Late]) -> Vec<(usize, usize)> {
     joined
 }
 
+/// Pure lock-free computation of what `items` may write in title memory,
+/// exposed for [`super::relay_worker`] under `VICTORY_RELAY_HITCH_FIX=1` so
+/// `Line::hand_written` is populated atomically under `LINE` before releasing
+/// the lock (eliminating `Why::HandUnknown` races).
+pub(super) fn compute_item_writes(items: &[Late]) -> Vec<(usize, usize)> {
+    item_writes(items)
+}
+
+/// Zero-allocation version of [`item_writes`] into a recycled buffer `out`
+/// (`VICTORY_REMAP_FAST=1`), called atomically inside `LINE` in `relay_worker`
+/// so `Why::HandUnknown` never fires.
+pub(super) fn fill_item_writes(items: &[Late], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    each_item_write(items, 0, |_, a, b| out.push((a, b)));
+    join_ranges_in_place(out);
+}
+
+/// Whether `[from, to)` touches one of sorted disjoint `ranges`, with an O(1)
+/// bounding-box guard for fast non-overlap rejection.
+#[inline]
+pub(crate) fn touches_fast(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    if ranges.is_empty() || from >= to {
+        return false;
+    }
+    if to <= ranges[0].0 || from >= ranges[ranges.len() - 1].1 {
+        return false;
+    }
+    touches(ranges, from, to)
+}
+
+/// Whether any interval in sorted disjoint `a` overlaps any interval in sorted
+/// disjoint `b`, using an O(1) bounding-box guard and an adaptive binary-search
+/// or O(N + M) two-pointer scan with zero allocations.
+pub(crate) fn any_touches(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a[0].0 >= b[b.len() - 1].1 || b[0].0 >= a[a.len() - 1].1 {
+        return false;
+    }
+    if b.len() <= 4 && a.len() > 16 {
+        return b.iter().any(|&(from, to)| touches(a, from, to));
+    }
+    if a.len() <= 4 && b.len() > 16 {
+        return a.iter().any(|&(from, to)| touches(b, from, to));
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (af, at) = a[i];
+        let (bf, bt) = b[j];
+        if af < bt && bf < at {
+            return true;
+        }
+        if at <= bt {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+/// Visits every title-memory write range of a single `Late` item. When
+/// `include_written` is `false` (already proven disjoint from `Line::written`),
+/// skips `flight.back` and `flight.texture_back_ranges`.
+#[inline]
+fn each_single_item_write(item: &Late, include_written: bool, mut f: impl FnMut(usize, usize)) {
+    match item {
+        Late::Run(flight) => {
+            if include_written {
+                for (_, ranges) in &flight.back {
+                    for r in ranges {
+                        f(r.from, r.to);
+                    }
+                }
+                for &(a, b) in &flight.texture_back_ranges {
+                    f(a, b);
+                }
+            }
+            for &(a, b) in &flight.deferred_back_ranges {
+                f(a, b);
+            }
+            for taken in &flight.own {
+                card_steps::each_copied(taken, |a, b| f(a, b));
+            }
+        }
+        Late::Write(w) => f(w.at, w.at + w.bytes),
+        Late::Signal(at, _) => f(*at, at.saturating_add(FENCE_BYTES)),
+    }
+}
+
+/// Result of [`evaluate_line_fast`] for a coalesced set of sorted disjoint
+/// destination and source/alias ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FastEval {
+    /// One past the item number of the latest item that must land (0: none).
+    pub upto: u64,
+    /// One past the last item in `line` at the check.
+    pub end: u64,
+    /// Why the remap waits (or does not).
+    pub why: Why,
+    /// Defensive fallback: `written` or `hand` hit yet `upto <= landed_items`.
+    pub widened: bool,
+}
+
+/// Zero-allocation exact evaluation of `line` against coalesced sorted disjoint
+/// `dests` and `more` (`VICTORY_REMAP_FAST=1`). Scans `line.line` in reverse
+/// for early exit on the latest overlapping item and skips `flight.back` +
+/// `texture_back_ranges` whenever `line.written` is already disjoint.
+pub(crate) fn evaluate_line_fast(
+    line: &Line,
+    dests: &[(usize, usize)],
+    more: &[(usize, usize)],
+    many: bool,
+) -> FastEval {
+    let eff_more: &[(usize, usize)] = if many { &[] } else { more };
+    let end = line.taken + line.line.len() as u64;
+    let written_dest = any_touches(&line.written, dests);
+    let written_more = any_touches(&line.written, eff_more);
+    let include_written = written_dest || written_more;
+
+    let mut upto = 0u64;
+    let mut line_writes_dest = false;
+    let mut line_writes_more = false;
+
+    for (i, item) in line.line.iter().enumerate().rev() {
+        let n = line.taken + i as u64;
+        let mut hit_dest = false;
+        let mut hit_more = false;
+        each_single_item_write(item, include_written, |a, b| {
+            if !hit_dest && touches_fast(dests, a, b) {
+                hit_dest = true;
+            } else if !hit_more && !eff_more.is_empty() && touches_fast(eff_more, a, b) {
+                hit_more = true;
+            }
+        });
+        if hit_dest {
+            upto = upto.max(n + 1);
+            line_writes_dest = true;
+            break;
+        }
+        if hit_more {
+            upto = upto.max(n + 1);
+            line_writes_more = true;
+            if written_dest {
+                break;
+            }
+        }
+    }
+
+    let hand = if line.settling {
+        line.hand_written.as_deref()
+    } else {
+        None
+    };
+    let hand_dest = hand.is_some_and(|h| any_touches(h, dests));
+    let hand_more = !eff_more.is_empty() && hand.is_some_and(|h| any_touches(h, eff_more));
+    if upto == 0 && line.settling && (hand.is_none() || hand_dest || hand_more) {
+        upto = line.taken;
+    }
+
+    let touching_any = written_dest
+        || written_more
+        || line_writes_dest
+        || line_writes_more
+        || (line.settling && (hand.is_none() || hand_dest || hand_more));
+    let mut widened = false;
+    if touching_any && upto <= line.landed_items {
+        widened = true;
+        upto = end;
+    }
+
+    let why = if written_dest {
+        Why::Line
+    } else if line_writes_dest {
+        Why::LineWrites
+    } else if line.settling && hand_dest {
+        Why::Hand
+    } else if written_more || line_writes_more || (line.settling && hand_more) {
+        Why::Alias
+    } else if !line.settling {
+        Why::Free
+    } else if hand.is_none() {
+        Why::HandUnknown
+    } else {
+        Why::SettlingOnly
+    };
+
+    FastEval {
+        upto,
+        end,
+        why,
+        widened,
+    }
+}
+
 /// Under the new rule, at the check: one past the number of the last item
 /// that must have landed before the remap (0: none). `writes`: the line's
 /// items' writes that touch the pages, numbered ([`each_item_write`] from
@@ -264,7 +472,7 @@ pub(crate) fn must_land_upto(
 /// under `0`. (A remap checked before it is put in waits for the whole
 /// batch.)
 pub(super) fn hand_taken(items: &[Late]) {
-    if mode() == Mode::Old {
+    if super::relay_hitch_fix() || mode() == Mode::Old {
         return;
     }
     let hand = item_writes(items);
@@ -523,6 +731,168 @@ pub(super) fn before_remap(
     }
 }
 
+#[derive(Default)]
+struct RemapScratch {
+    dests: Vec<(usize, usize)>,
+    more: Vec<(usize, usize)>,
+    elsewhere: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static REMAP_SCRATCH: RefCell<RemapScratch> = const {
+        RefCell::new(RemapScratch {
+            dests: Vec::new(),
+            more: Vec::new(),
+            elsewhere: Vec::new(),
+        })
+    };
+}
+
+struct ScratchGuard(RemapScratch);
+
+impl ScratchGuard {
+    fn take() -> Self {
+        let mut s = REMAP_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        s.dests.clear();
+        s.more.clear();
+        s.elsewhere.clear();
+        Self(s)
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        const CAP_LIMIT: usize = 2048;
+        let mut s = std::mem::take(&mut self.0);
+        s.dests.clear();
+        if s.dests.capacity() > CAP_LIMIT {
+            s.dests.shrink_to(CAP_LIMIT);
+        }
+        s.more.clear();
+        if s.more.capacity() > CAP_LIMIT {
+            s.more.shrink_to(CAP_LIMIT);
+        }
+        s.elsewhere.clear();
+        if s.elsewhere.capacity() > CAP_LIMIT {
+            s.elsewhere.shrink_to(CAP_LIMIT);
+        }
+        REMAP_SCRATCH.with(|cell| {
+            *cell.borrow_mut() = s;
+        });
+    }
+}
+
+/// Coalesced fast remap check (`VICTORY_REMAP_FAST=1`): checks all modified
+/// destination sub-ranges and mapped pool sources of a `CopyPageMappingsBatchX`
+/// call in a single `remap_holds`, `VIEWS`, and `LINE` pass with zero per-call
+/// heap allocations, a lock-free idle fast path, and exact touching-only item
+/// sequence waiting.
+pub(super) fn before_remap_batch(
+    queue: usize,
+    batch_count: u64,
+    fill_dests: impl FnOnce(&mut Vec<(usize, usize)>),
+    fill_sources: impl FnOnce(&mut Vec<(usize, usize)>),
+) {
+    REMAP_MODE.set(Some(Mode::Touching));
+    let st = stats(Mode::Touching);
+    st[CHECKED].fetch_add(batch_count, Ordering::Relaxed);
+
+    // Acquire queue ordering state FIRST (AcqRel/Acquire happens-before chain
+    // with `LINE_BUSY`'s Release store inside `LINE`).
+    let (own_runs, own_wait, any) = crate::queue::remap_holds(queue);
+    if any && !own_runs && !own_wait {
+        st[OTHER_ONLY].fetch_add(batch_count, Ordering::Relaxed);
+    }
+
+    // Lock-free idle fast path: no submissions/waits on our own queue in `LANE`,
+    // nothing in `LINE`, and no batch being landed.
+    if !own_runs && !own_wait && !line_busy() {
+        st[WHY_AT + Why::Free as usize].fetch_add(batch_count, Ordering::Relaxed);
+        st[CLASS_AT + Class::Free as usize].fetch_add(batch_count, Ordering::Relaxed);
+        return;
+    }
+
+    let mut scratch = ScratchGuard::take();
+    let many = {
+        let s = &mut scratch.0;
+        fill_dests(&mut s.dests);
+        join_ranges_in_place(&mut s.dests);
+        if s.dests.is_empty() {
+            st[WHY_AT + Why::Free as usize].fetch_add(batch_count, Ordering::Relaxed);
+            st[CLASS_AT + Class::Free as usize].fetch_add(batch_count, Ordering::Relaxed);
+            return;
+        }
+
+        fill_sources(&mut s.more);
+        join_ranges_in_place(&mut s.more);
+        let many = !crate::inplace::collect_shown_elsewhere_all(&s.more, &mut s.elsewhere);
+        if !many && !s.elsewhere.is_empty() {
+            s.more.extend_from_slice(&s.elsewhere);
+            join_ranges_in_place(&mut s.more);
+        }
+        many
+    };
+
+    let (eval, class, rule, pending) = {
+        let line = line();
+        let eval = evaluate_line_fast(&line, &scratch.0.dests, &scratch.0.more, many);
+        st[WHY_AT + eval.why as usize].fetch_add(batch_count, Ordering::Relaxed);
+        if eval.widened {
+            st[WIDENED].fetch_add(1, Ordering::Relaxed);
+        }
+        let class = class_of(own_runs, own_wait, many, relay(), eval.upto > line.landed_items);
+        let rule = rule_for(Mode::Touching, class);
+        st[CLASS_AT + class as usize].fetch_add(batch_count, Ordering::Relaxed);
+        let pending = match rule {
+            Mode::Touching => eval.upto > line.landed_items,
+            _ => line.settling || any_touches(&line.written, &scratch.0.dests),
+        };
+        (eval, class, rule, pending)
+    };
+
+    if !pending {
+        return;
+    }
+
+    super::LATE_STATS[18].fetch_add(1, Ordering::Relaxed);
+    let waiting = Instant::now();
+    if relay() {
+        let waited = relay_wait(super::WHY_REMAP, |line| match rule {
+            Mode::Touching => line.landed_items >= eval.upto,
+            _ => !line.settling && !any_touches(&line.written, &scratch.0.dests),
+        });
+        if !waited {
+            return;
+        }
+        let eff_more: &[(usize, usize)] = if many { &[] } else { &scratch.0.more };
+        let line = line();
+        let mut later = false;
+        for (i, item) in line.line.iter().enumerate().rev() {
+            let n = line.taken + i as u64;
+            if n < eval.end {
+                break;
+            }
+            each_single_item_write(item, true, |a, b| {
+                later |= touches_fast(&scratch.0.dests, a, b)
+                    || (!eff_more.is_empty() && touches_fast(eff_more, a, b));
+            });
+            if later {
+                break;
+            }
+        }
+        if later {
+            st[LATER].fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        super::settle_now(super::WHY_SYNC);
+    }
+
+    let us = waiting.elapsed().as_micros() as u64;
+    st[WAITED].fetch_add(1, Ordering::Relaxed);
+    st[WAITED_US].fetch_add(us, Ordering::Relaxed);
+    st[CLASS_US + class as usize].fetch_add(us, Ordering::Relaxed);
+}
+
 /// The relay's read of title memory (`crate::host::read_into`). Under `1`, a
 /// read that fails while a change of mapping is (or was, since just before
 /// it) under way is made again when the change is done, as
@@ -533,7 +903,7 @@ pub(super) fn before_remap(
 /// for `MAPPING`'s change with whatever the caller holds (a copy's lock), as
 /// the put does; `crate::watch::again_after_change` gives up after a second.
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
-    let mode = mode();
+    let mode = if remap_fast() { Mode::Touching } else { mode() };
     if mode != Mode::Touching {
         return super::read_into(src, dst);
     }
@@ -582,7 +952,13 @@ pub(crate) fn inside() -> bool {
 /// The mapping lock was taken inside CopyPageMappings after waiting since
 /// `since`.
 pub(crate) fn mapping_waited(since: Instant) {
-    let st = stats(REMAP_MODE.get().unwrap_or_else(mode));
+    let st = stats(REMAP_MODE.get().unwrap_or_else(|| {
+        if remap_fast() {
+            Mode::Touching
+        } else {
+            mode()
+        }
+    }));
     st[MAPPING_US].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
     st[MAPPING_TAKEN].fetch_add(1, Ordering::Relaxed);
 }
@@ -592,10 +968,14 @@ pub(crate) fn mapping_waited(since: Instant) {
 /// now under `count` or `1` even with none; each names the mode most remaps
 /// of the second ran under, so the two sides of an in-run A/B split apart.
 pub(super) fn log(frames: f64) {
+    let fast = remap_fast();
     let modes = [
         (Mode::Old, "0"),
         (Mode::Count, "count"),
-        (Mode::Touching, "1"),
+        (
+            Mode::Touching,
+            if fast { "1 (VICTORY_REMAP_FAST=1)" } else { "1" },
+        ),
     ];
     let all: Vec<Vec<f64>> = modes
         .iter()
@@ -606,7 +986,7 @@ pub(super) fn log(frames: f64) {
                 .collect()
         })
         .collect();
-    let now = mode();
+    let now = if fast { Mode::Touching } else { mode() };
     let most = (0..modes.len())
         .filter(|&i| all[i][CHECKED] > 0.0)
         .max_by(|&a, &b| all[a][CHECKED].total_cmp(&all[b][CHECKED]))
@@ -705,6 +1085,7 @@ mod tests {
             in_hand: Vec::new(),
             landing: Vec::new(),
             hand_written: None,
+            hand_scratch: None,
             taken: 0,
             landed_items: 0,
         }
@@ -727,6 +1108,7 @@ mod tests {
             own: None,
             texture_back_ranges: vec![texture],
             deferred_back_ranges: vec![buffer],
+            _hoist_lists: Vec::new(),
         })
     }
 
@@ -1101,5 +1483,645 @@ mod tests {
             assert!(inside());
         }
         assert!(!inside());
+    }
+
+    fn shared_test_shadow() -> std::sync::Arc<crate::shadow::Shadow> {
+        static DATA: [u8; 0x1000] = [0u8; 0x1000];
+        crate::shadow::Shadow::unbacked(
+            0x1000,
+            DATA.as_ptr() as *mut u8,
+            DATA.len() as u64,
+            false,
+        )
+    }
+
+    fn test_flight(
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        fence: u64,
+        back: &[(usize, usize)],
+        texture: &[(usize, usize)],
+        buffer: &[(usize, usize)],
+    ) -> Late {
+        let back_vec = if back.is_empty() {
+            Vec::new()
+        } else {
+            vec![(
+                shadow.clone(),
+                back.iter()
+                    .map(|&(a, b)| super::super::DeclRange::unmarked(a, b))
+                    .collect(),
+            )]
+        };
+        Late::Run(super::super::Flight {
+            number: fence,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: back_vec,
+            own: None,
+            _hoist_lists: Vec::new(),
+            texture_back_ranges: texture.to_vec(),
+            deferred_back_ranges: buffer.to_vec(),
+        })
+    }
+
+    fn populate_line_written(line: &mut Line) {
+        line.written.clear();
+        for item in &line.line {
+            if let Late::Run(f) = item {
+                for (_, ranges) in &f.back {
+                    for r in ranges {
+                        line.written.push((r.from, r.to));
+                    }
+                }
+                line.written.extend_from_slice(&f.texture_back_ranges);
+            }
+        }
+        join_ranges_in_place(&mut line.written);
+    }
+
+    #[test]
+    fn remap_fast_unset_defaults_off() {
+        if std::env::var_os("VICTORY_REMAP_FAST").is_none() {
+            assert!(!remap_fast());
+        }
+    }
+
+    #[test]
+    fn join_ranges_in_place_matches_reference_fuzz() {
+        let mut g = Lcg(0x5eed_1234);
+        let mut buf: Vec<(usize, usize)> = Vec::with_capacity(64);
+        let init_ptr = buf.as_ptr();
+        for _ in 0..20_000 {
+            let n = g.next(16);
+            buf.clear();
+            let mut input = Vec::with_capacity(n);
+            for _ in 0..n {
+                let a = g.next(48) * 0x1000;
+                let len = g.next(6) * 0x1000;
+                // Include empty and inverted ranges too.
+                let pair = if g.next(7) == 0 {
+                    (a + len, a)
+                } else {
+                    (a, a + len)
+                };
+                input.push(pair);
+                buf.push(pair);
+            }
+            let mut reference = Vec::new();
+            join_ranges(&mut reference, input);
+            join_ranges_in_place(&mut buf);
+            assert_eq!(buf, reference);
+            // Zero reallocation when capacity already covers input.
+            assert_eq!(buf.as_ptr(), init_ptr);
+        }
+    }
+
+    #[test]
+    fn any_touches_and_touches_fast_differential_fuzz() {
+        let mut g = Lcg(0xbeef_cafe);
+        for iter in 0..30_000 {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            let na = if iter % 5 == 0 { g.next(40) } else { g.next(6) };
+            let nb = if iter % 7 == 0 { g.next(40) } else { g.next(6) };
+            for _ in 0..na {
+                let f = g.next(128) * 0x1000;
+                a.push((f, f + (1 + g.next(4)) * 0x1000));
+            }
+            for _ in 0..nb {
+                let f = g.next(128) * 0x1000;
+                b.push((f, f + (1 + g.next(4)) * 0x1000));
+            }
+            join_ranges_in_place(&mut a);
+            join_ranges_in_place(&mut b);
+
+            let ref_any = b.iter().any(|&(f, t)| touches(&a, f, t));
+            assert_eq!(any_touches(&a, &b), ref_any, "iter={iter} a={a:?} b={b:?}");
+            assert_eq!(any_touches(&b, &a), ref_any, "symmetric iter={iter}");
+
+            for &(f, t) in &b {
+                assert_eq!(touches_fast(&a, f, t), touches(&a, f, t));
+            }
+            // Boundary half-open checks.
+            if let Some(&(f, t)) = a.first() {
+                assert!(!touches_fast(&a, f.saturating_sub(0x1000), f));
+                assert!(!touches_fast(&a, t, t));
+            }
+        }
+    }
+
+    #[test]
+    fn evaluate_line_fast_differential_fuzz_matches_reference() {
+        let shadow = shared_test_shadow();
+        let mut g = Lcg(0x9999_7777);
+        for iter in 0..20_000 {
+            let n_items = g.next(8);
+            let mut items = Vec::with_capacity(n_items);
+            for k in 0..n_items {
+                match g.next(5) {
+                    0 => {
+                        let at = g.next(64) * 0x1000 + g.next(16) * 4;
+                        items.push(Late::Write(Written::Value(k as u64).record(at, 4)));
+                    }
+                    1 => {
+                        let at = g.next(64) * 0x1000 + g.next(16) * 8;
+                        items.push(Late::Signal(at, k as u64));
+                    }
+                    _ => {
+                        let mut back = Vec::new();
+                        for _ in 0..g.next(3) {
+                            let f = g.next(64) * 0x1000;
+                            back.push((f, f + (1 + g.next(3)) * 0x1000));
+                        }
+                        let mut tex = Vec::new();
+                        if g.next(3) == 0 {
+                            let f = g.next(64) * 0x1000;
+                            tex.push((f, f + 0x1000));
+                        }
+                        let mut buf = Vec::new();
+                        if g.next(3) == 0 {
+                            let f = g.next(64) * 0x1000;
+                            buf.push((f, f + 0x40));
+                        }
+                        items.push(test_flight(&shadow, 10 + k as u64, &back, &tex, &buf));
+                    }
+                }
+            }
+            let mut line = empty_line(items);
+            line.taken = 10;
+            line.landed_items = if g.next(2) == 0 { 10 } else { 7 };
+            line.settling = g.next(2) == 1;
+            let hand_ranges = g.ranges();
+            line.hand_written = match g.next(3) {
+                0 => None,
+                1 => Some(Vec::new()),
+                _ => Some(hand_ranges),
+            };
+            populate_line_written(&mut line);
+
+            // Single dest (compare directly against reference `must_land_upto` + `why`).
+            let from = g.next(70) * 0x1000;
+            let dest = (from, from + (1 + g.next(4)) * 0x1000);
+            let more = g.ranges();
+            let many = g.next(5) == 0;
+            let eff_more: &[(usize, usize)] = if many { &[] } else { &more };
+
+            let mut hits: Vec<(u64, usize, usize)> = Vec::new();
+            each_item_write(&line.line, line.taken, |n, a, b| {
+                if on_pages(a, b, dest, eff_more) {
+                    hits.push((n, a, b));
+                }
+            });
+            let mut waiting = Vec::new();
+            join_ranges(&mut waiting, hits.iter().map(|&(_, a, b)| (a, b)));
+            let seen = seen_in(&line, &waiting);
+            let ref_why = why(&seen, dest, eff_more);
+            let mut ref_upto = must_land_upto(
+                hits,
+                seen.hand,
+                seen.settling,
+                line.taken,
+                dest,
+                eff_more,
+            );
+            let mut ref_widened = false;
+            if remap_must_wait(&seen, dest, eff_more, Mode::Touching)
+                && ref_upto <= line.landed_items
+            {
+                ref_widened = true;
+                ref_upto = line.taken + line.line.len() as u64;
+            }
+
+            let eval = evaluate_line_fast(&line, &[dest], &more, many);
+            assert_eq!(
+                eval.upto, ref_upto,
+                "upto mismatch at iter={iter}: eval={eval:?} ref_upto={ref_upto} ref_why={ref_why:?}"
+            );
+            assert_eq!(
+                eval.why, ref_why,
+                "why mismatch at iter={iter}: eval={eval:?} ref_why={ref_why:?}"
+            );
+            assert_eq!(eval.widened, ref_widened, "widened mismatch at iter={iter}");
+            assert_eq!(eval.end, line.taken + line.line.len() as u64);
+        }
+    }
+
+    #[test]
+    fn multi_flight_exact_fence_selection_and_non_overlap() {
+        let shadow = shared_test_shadow();
+        // Build 10 in-flight items numbered 20..30 plus a settling batch (15..20).
+        let mut items = Vec::new();
+        for i in 0..10usize {
+            let base = 0x1000_0000 + i * 0x10_0000;
+            let buf_back = if i == 4 {
+                vec![(0x4000_0000, 0x4000_0100)]
+            } else {
+                Vec::new()
+            };
+            if i == 7 {
+                items.push(Late::Write(Written::Value(99).record(0x5000_0000, 8)));
+            } else {
+                items.push(test_flight(
+                    &shadow,
+                    20 + i as u64,
+                    &[(base, base + 0x2_0000)],
+                    &[],
+                    &buf_back,
+                ));
+            }
+        }
+        let mut line = empty_line(items);
+        line.taken = 20;
+        line.landed_items = 15;
+        line.settling = true;
+        // Batch currently landing (15..20) writes 0x0800_0000..0x0804_0000.
+        let mut hand_buf = Vec::with_capacity(64);
+        let hand_items = [test_flight(
+            &shadow,
+            19,
+            &[(0x0800_0000, 0x0804_0000)],
+            &[],
+            &[],
+        )];
+        fill_item_writes(&hand_items, &mut hand_buf);
+        let hand_ptr = hand_buf.as_ptr();
+        line.hand_written = Some(hand_buf);
+        populate_line_written(&mut line);
+
+        // 1. Disjoint tiled-texture remap during active landing -> SettlingOnly, upto == 0 (NO WAIT!).
+        let eval_disjoint = evaluate_line_fast(
+            &line,
+            &[(0x9000_0000, 0x9010_0000)],
+            &[(0x8000_0000, 0x8004_0000)],
+            false,
+        );
+        assert_eq!(eval_disjoint.upto, 0);
+        assert_eq!(eval_disjoint.why, Why::SettlingOnly);
+
+        // 2. Remap overlapping ONLY flight #22 (index 2) -> upto == 23 (ignores flights 23..29!).
+        let eval_f22 = evaluate_line_fast(&line, &[(0x1020_0000, 0x1021_0000)], &[], false);
+        assert_eq!(eval_f22.upto, 23);
+        assert_eq!(eval_f22.why, Why::Line);
+
+        // 3. Remap overlapping ONLY the landing batch `hand` (15..20) -> upto == 20 (ignores 20..29!).
+        let eval_hand = evaluate_line_fast(&line, &[(0x0801_0000, 0x0802_0000)], &[], false);
+        assert_eq!(eval_hand.upto, 20);
+        assert_eq!(eval_hand.why, Why::Hand);
+
+        // 4. Remap overlapping flight #24 (deferred readback) AND #27 (Late::Write) -> upto == 28.
+        let eval_lw = evaluate_line_fast(
+            &line,
+            &[(0x4000_0000, 0x4001_0000), (0x5000_0000, 0x5001_0000)],
+            &[],
+            false,
+        );
+        assert_eq!(eval_lw.upto, 28);
+        assert_eq!(eval_lw.why, Why::LineWrites);
+
+        // 5. Remap whose source/alias touches flight #26 -> upto == 27, Why::Alias.
+        let eval_alias = evaluate_line_fast(
+            &line,
+            &[(0x9000_0000, 0x9001_0000)],
+            &[(0x1060_0000, 0x1061_0000)],
+            false,
+        );
+        assert_eq!(eval_alias.upto, 27);
+        assert_eq!(eval_alias.why, Why::Alias);
+
+        // 6. Recycling `hand_written` into `hand_scratch` and re-filling avoids heap reallocation.
+        let mut recycled = line.hand_written.take().unwrap();
+        fill_item_writes(&hand_items, &mut recycled);
+        assert_eq!(recycled.as_ptr(), hand_ptr);
+        assert_eq!(recycled, vec![(0x0800_0000, 0x0804_0000)]);
+    }
+
+    #[test]
+    fn already_landed_and_zero_alloc_landable_fast_path() {
+        let shadow = shared_test_shadow();
+        // Verify zero-alloc `relay_worker` landable scan matches `super::super::landable`.
+        let items = vec![
+            test_flight(&shadow, 10, &[], &[], &[]),
+            Late::Write(Written::Value(1).record(0x1000, 4)),
+            test_flight(&shadow, 12, &[], &[], &[]),
+            Late::Signal(0x2000, 5),
+            test_flight(&shadow, 15, &[], &[], &[]),
+        ];
+        let fences: Vec<Option<u64>> = items
+            .iter()
+            .map(|l| match l {
+                Late::Run(f) => Some(f.fence),
+                _ => None,
+            })
+            .collect();
+        for completed in [0u64, 9, 10, 11, 12, 14, 15, 100, u64::MAX] {
+            let fast_n = items
+                .iter()
+                .position(|l| matches!(l, Late::Run(f) if f.fence > completed))
+                .unwrap_or(items.len());
+            assert_eq!(
+                fast_n,
+                super::super::landable(&fences, completed),
+                "completed={completed}"
+            );
+        }
+
+        // Verify already-landed flights satisfy `upto <= landed_items` with zero wait.
+        let mut line = empty_line(Vec::new());
+        line.taken = 25;
+        line.landed_items = 25;
+        line.settling = false;
+        let eval = evaluate_line_fast(&line, &[(0x1000_0000, 0x1004_0000)], &[], false);
+        assert_eq!(eval.upto, 0);
+        assert_eq!(eval.why, Why::Free);
+        assert!(eval.upto <= line.landed_items);
+    }
+
+    #[test]
+    fn coalesced_batch_remaps_and_skip_ranges() {
+        use crate::queue::{PageBatch, PageRange, collect_remap_dests, collect_remap_sources};
+
+        let pool = 0x2000_0000u64;
+        let pool_pages = 32u32;
+        // Batch 1: map 2 pages from pool[0..2], SKIP 1024 pages (64 MiB hole!), unmap 1 page.
+        let r1 = [
+            PageRange { kind: 0, start: 0, count: 2 },
+            PageRange { kind: 3, start: 0, count: 1024 },
+            PageRange { kind: 2, start: 0, count: 1 },
+        ];
+        // Batch 2: constant pool[5] across 3 pages + out-of-bounds invalid range + zero-count range.
+        let r2 = [
+            PageRange { kind: 1, start: 5, count: 3 },
+            PageRange { kind: 0, start: 30, count: 8 }, // out of bounds (>32), ignored
+            PageRange { kind: 1, start: 1, count: 0 },  // zero count, ignored
+        ];
+        // Batch 3: pure SKIP batch (modifies nothing).
+        let r3 = [PageRange { kind: 3, start: 0, count: 16 }];
+
+        let b1_dest = 0x5000_0000u64;
+        let b2_dest = 0x6000_0000u64;
+        let batches = [
+            PageBatch { destination: b1_dest, count: r1.len() as u32, ranges: r1.as_ptr() },
+            PageBatch { destination: b2_dest, count: r2.len() as u32, ranges: r2.as_ptr() },
+            PageBatch { destination: 0x7000_0000, count: r3.len() as u32, ranges: r3.as_ptr() },
+        ];
+
+        let mut dests = Vec::new();
+        let mut sources = Vec::new();
+        let non_empty = collect_remap_dests(&batches, pool_pages, &mut dests);
+        collect_remap_sources(&batches, pool, pool_pages, &mut sources);
+        join_ranges_in_place(&mut dests);
+        join_ranges_in_place(&mut sources);
+
+        assert_eq!(non_empty, 2);
+        let hole_start = (b1_dest + 2 * PAGE as u64) as usize;
+        let hole_end = (b1_dest + 1026 * PAGE as u64) as usize;
+        assert_eq!(
+            dests,
+            vec![
+                (b1_dest as usize, hole_start),
+                (hole_end, hole_end + PAGE),
+                (b2_dest as usize, b2_dest as usize + 3 * PAGE),
+            ]
+        );
+        assert_eq!(
+            sources,
+            vec![
+                (pool as usize, pool as usize + 2 * PAGE),
+                (pool as usize + 5 * PAGE, pool as usize + 6 * PAGE),
+            ]
+        );
+
+        // A flight writing INSIDE the 64 MiB `kind == 3` SKIP hole must NOT trigger a wait!
+        let shadow = shared_test_shadow();
+        let mut line = empty_line(vec![
+            test_flight(&shadow, 30, &[(hole_start + 0x10_0000, hole_start + 0x12_0000)], &[], &[]),
+            test_flight(&shadow, 31, &[(0x9000_0000, 0x9001_0000)], &[], &[]),
+        ]);
+        line.taken = 30;
+        line.landed_items = 30;
+        populate_line_written(&mut line);
+
+        let eval_hole = evaluate_line_fast(&line, &dests, &sources, false);
+        assert_eq!(eval_hole.upto, 0, "write inside SKIP hole must not wait");
+        assert_eq!(eval_hole.why, Why::Free);
+
+        // Now add a flight touching Batch 2's destination (item 32): coalesced check selects max upto = 33.
+        line.line.push(test_flight(
+            &shadow,
+            32,
+            &[(b2_dest as usize + PAGE, b2_dest as usize + PAGE + 0x100)],
+            &[],
+            &[],
+        ));
+        populate_line_written(&mut line);
+        let eval_hit = evaluate_line_fast(&line, &dests, &sources, false);
+        assert_eq!(eval_hit.upto, 33);
+        assert_eq!(eval_hit.why, Why::Line);
+    }
+
+    #[test]
+    fn collect_shown_elsewhere_all_matches_reference() {
+        let section = 0x7f00_0000_0042usize;
+        let view_a = 0x5100_0000_0000usize;
+        let view_b = 0x5200_0000_0000usize;
+        let view_c = 0x5300_0000_0000usize;
+
+        crate::inplace::title_memory_view(view_a, 2 * PAGE, section, 0);
+        crate::inplace::title_memory_view(view_b, PAGE, section, 0);
+        crate::inplace::title_memory_view(view_c, PAGE, section, PAGE as u64);
+
+        let query = [(view_a, view_a + 2 * PAGE)];
+        let mut fast_out = Vec::new();
+        assert!(crate::inplace::collect_shown_elsewhere_all(&query, &mut fast_out));
+        join_ranges_in_place(&mut fast_out);
+
+        let mut ref_out = Vec::new();
+        for &(a, b) in &query {
+            for (_, others) in crate::inplace::shown_elsewhere_all(a, b).unwrap() {
+                ref_out.extend(others.into_iter().map(|at| (at, at + PAGE)));
+            }
+        }
+        join_ranges_in_place(&mut ref_out);
+
+        crate::inplace::views_gone(view_a, 2 * PAGE);
+        crate::inplace::views_gone(view_b, PAGE);
+        crate::inplace::views_gone(view_c, PAGE);
+
+        assert_eq!(fast_out, ref_out);
+        assert_eq!(
+            fast_out,
+            vec![(view_b, view_b + PAGE), (view_c, view_c + PAGE)]
+        );
+    }
+
+    #[test]
+    fn scratch_guard_reuses_and_bounds_capacity() {
+        // Warm up with small buffer -> zero reallocation across repeated takes.
+        {
+            let mut g = ScratchGuard::take();
+            g.0.dests.reserve(64);
+            g.0.dests.push((0x1000, 0x2000));
+        }
+        let ptr1 = {
+            let mut g = ScratchGuard::take();
+            g.0.dests.push((0x3000, 0x4000));
+            g.0.dests.as_ptr()
+        };
+        let ptr2 = {
+            let mut g = ScratchGuard::take();
+            assert!(g.0.dests.is_empty());
+            g.0.dests.push((0x5000, 0x6000));
+            g.0.dests.as_ptr()
+        };
+        assert_eq!(ptr1, ptr2);
+
+        // Oversized spike shrinks back to <= 2048 on Drop so memory never bloats.
+        {
+            let mut g = ScratchGuard::take();
+            g.0.dests.resize(8192, (0x1000, 0x2000));
+        }
+        {
+            let g = ScratchGuard::take();
+            assert!(g.0.dests.capacity() <= 2048);
+        }
+    }
+
+    /// Release microbenchmark modeling BOAT burst streaming: 68 remaps/frame x
+    /// 1,000 frames with 18 in-flight submissions (32 shader UAV ranges each +
+    /// BoP writes + fence signals) and an active unrelated landing batch.
+    #[test]
+    fn bench_remap_fast_cpu() {
+        let shadow = shared_test_shadow();
+        let mut items = Vec::with_capacity(54);
+        for f in 0..18usize {
+            let mut back = Vec::with_capacity(32);
+            for r in 0..32usize {
+                let addr = 0x1000_0000 + f * 0x40_0000 + r * 0x1_0000;
+                back.push((addr, addr + 0x4000));
+            }
+            items.push(test_flight(&shadow, 100 + f as u64, &back, &[], &[]));
+            items.push(Late::Write(
+                Written::Value(f as u64).record(0x0200_0000 + f * 0x100, 8),
+            ));
+            items.push(Late::Signal(0x0300_0000 + f * 0x100, f as u64));
+        }
+        let mut line = empty_line(items);
+        line.taken = 100;
+        line.landed_items = 90;
+        line.settling = true;
+        let hand_items = [test_flight(
+            &shadow,
+            99,
+            &[(0x0800_0000, 0x0810_0000)],
+            &[],
+            &[],
+        )];
+        let mut hand = Vec::new();
+        fill_item_writes(&hand_items, &mut hand);
+        line.hand_written = Some(hand);
+        populate_line_written(&mut line);
+
+        // 68 remaps per frame (grouped into 17 CopyPageMappingsBatchX calls of 4 batches each)
+        // in the disjoint tiled texture virtual heap (0x4000_0000+).
+        let frames = 500usize;
+        let batches_per_call = 4usize;
+        let calls_per_frame = 17usize;
+        let remaps_per_frame = batches_per_call * calls_per_frame;
+        let dest_calls: Vec<Vec<(usize, usize)>> = (0..calls_per_frame)
+            .map(|c| {
+                (0..batches_per_call)
+                    .map(|b| {
+                        let base = 0x4000_0000 + (c * batches_per_call + b) * 0x20_0000;
+                        (base, base + 0x4_0000)
+                    })
+                    .collect()
+            })
+            .collect();
+        let src_calls: Vec<Vec<(usize, usize)>> = (0..calls_per_frame)
+            .map(|c| {
+                (0..batches_per_call)
+                    .map(|b| {
+                        let base = 0x6000_0000 + (c * batches_per_call + b) * 0x10_0000;
+                        (base, base + 0x2_0000)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // 1. Legacy per-batch Count/Touching evaluation (hits + waiting + join_ranges + must_land_upto + why).
+        let t_old = Instant::now();
+        let mut old_stalls = 0u64;
+        let mut old_checksum = 0u64;
+        for _ in 0..frames {
+            for (dests, srcs) in dest_calls.iter().zip(&src_calls) {
+                for (&dest, &src) in dests.iter().zip(srcs) {
+                    let more = [src];
+                    let mut hits: Vec<(u64, usize, usize)> = Vec::new();
+                    each_item_write(&line.line, line.taken, |n, a, b| {
+                        if on_pages(a, b, dest, &more) {
+                            hits.push((n, a, b));
+                        }
+                    });
+                    let mut waiting = Vec::new();
+                    join_ranges(&mut waiting, hits.iter().map(|&(_, a, b)| (a, b)));
+                    let s = seen_in(&line, &waiting);
+                    let w = why(&s, dest, &more);
+                    let upto = must_land_upto(hits, s.hand, s.settling, line.taken, dest, &more);
+                    if remap_must_wait(&s, dest, &more, Mode::Count) {
+                        old_stalls += 1;
+                    }
+                    old_checksum = old_checksum.wrapping_add(upto + w as u64);
+                }
+            }
+        }
+        let old_us = t_old.elapsed().as_secs_f64() * 1e6;
+
+        // 2. Fast coalesced zero-alloc evaluation (`VICTORY_REMAP_FAST=1`).
+        let t_fast = Instant::now();
+        let mut fast_stalls = 0u64;
+        let mut fast_checksum = 0u64;
+        let mut scratch = ScratchGuard::take();
+        for _ in 0..frames {
+            for (dests, srcs) in dest_calls.iter().zip(&src_calls) {
+                scratch.0.dests.clear();
+                scratch.0.dests.extend_from_slice(dests);
+                join_ranges_in_place(&mut scratch.0.dests);
+                scratch.0.more.clear();
+                scratch.0.more.extend_from_slice(srcs);
+                join_ranges_in_place(&mut scratch.0.more);
+                let eval = evaluate_line_fast(&line, &scratch.0.dests, &scratch.0.more, false);
+                if eval.upto > line.landed_items {
+                    fast_stalls += 1;
+                }
+                fast_checksum = fast_checksum.wrapping_add(eval.upto + eval.why as u64);
+            }
+        }
+        let fast_us = t_fast.elapsed().as_secs_f64() * 1e6;
+
+        let total_remaps = (frames * remaps_per_frame) as u64;
+        assert_eq!(old_stalls, total_remaps);
+        assert_eq!(fast_stalls, 0);
+        assert_eq!(old_checksum, total_remaps * Why::SettlingOnly as u64);
+        assert_eq!(
+            fast_checksum,
+            (frames * calls_per_frame) as u64 * Why::SettlingOnly as u64
+        );
+
+        let old_per_frame_us = old_us / frames as f64;
+        let fast_per_frame_us = fast_us / frames as f64;
+        let speedup = old_us / fast_us.max(1e-9);
+        println!(
+            "bench_remap_fast_cpu ({frames} frames x {remaps_per_frame} remaps/f, 18 flights x 32 UAV ranges + active landing):"
+        );
+        println!(
+            "  false SettlingOnly stalls: legacy={old_stalls}/{total_remaps} (100.0%) -> fast={fast_stalls}/{total_remaps} (0.0%)"
+        );
+        println!(
+            "  check CPU: legacy={old_per_frame_us:.2} us/f ({:.1} ns/remap) -> fast={fast_per_frame_us:.2} us/f ({:.1} ns/remap), speedup={speedup:.2}x",
+            (old_us * 1000.0) / total_remaps as f64,
+            (fast_us * 1000.0) / total_remaps as f64,
+        );
     }
 }

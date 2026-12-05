@@ -128,6 +128,13 @@ pub(crate) fn plan_active() -> bool {
     plan_on() && !plan_latched()
 }
 
+/// Whether read-only tracking is active and intact for `VICTORY_CARD_OWNER=1`
+/// runtime-verified RO skipping (`noting()` is on and no GPU write has tripped
+/// the read-only latch).
+pub(crate) fn owner_ro_intact() -> bool {
+    noting() && !plan_latched()
+}
+
 /// Upstream's check (`VICTORY_GPU_RO_CHECK=1`, off by default): nothing is
 /// clipped, and a warning is written whenever the compare after a
 /// submission, or a merge of what shaders wrote into title memory, finds
@@ -142,9 +149,10 @@ pub(crate) fn check_on() -> bool {
 }
 
 /// Whether compares and merges are looked at for changed bytes in read-only
-/// ranges ([`check`]): the check, or the planner's exclusion while active.
+/// ranges ([`check`]): the check, the planner's exclusion while active, or
+/// `VICTORY_CARD_OWNER=1` while intact.
 pub(crate) fn watching() -> bool {
-    check_on() || plan_active()
+    check_on() || plan_active() || (crate::card_owner::on() && !plan_latched())
 }
 
 /// Whether the title's protection calls are recorded at all.
@@ -154,14 +162,15 @@ pub fn noting() -> bool {
         return true;
     }
     // (Also kept, for its log alone, with VICTORY_LAND_CLASH on: it tells
-    // what lies in these ranges.)
-    count_on() || skip_on() || check_on() || plan_asked() || crate::land_clash::on()
+    // what lies in these ranges, and with VICTORY_CARD_OWNER=1 for runtime-verified RO.)
+    count_on() || skip_on() || check_on() || plan_asked() || crate::land_clash::on() || crate::card_owner::on()
 }
 
 /// Reads the switches now, so that no later call (on the title's thread,
 /// inside one of its memory calls) reads the environment.
 pub fn warm() {
     let _ = (count_on(), skip_on(), check_on(), plan_asked(), plan_on(), crate::land_clash::on(), crate::land_clash::title_wins());
+    crate::card_owner::warm();
 }
 
 /// Tests: the switches for the calling thread alone, while the guard lives
@@ -320,6 +329,10 @@ static PLAN_OFF_AT: AtomicU64 = AtomicU64::new(0);
 /// Whether `[start, start + len)` overlaps a read-only range, from the
 /// mirror (no lock); from the table only when it holds more than
 /// [`MIRRORED`] ranges.
+pub(crate) fn overlaps_fast(start: u64, len: u64) -> bool {
+    overlaps_unlocked(start, len)
+}
+
 fn overlaps_unlocked(start: u64, len: u64) -> bool {
     let end = start.saturating_add(len);
     if len == 0 || outside_bounds(start, end) {
@@ -466,6 +479,7 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     let next = remove(&all, start, end);
     if next != *all {
         CHANGES.fetch_add(1, Ordering::Relaxed);
+        crate::card_owner::bump_ro_epoch();
     }
     *all = next;
     set_bounds(&all);
@@ -498,6 +512,7 @@ pub(crate) fn freed(at: usize, len: usize) {
     all.retain(|&(a, _)| a != start);
     if all.len() != before {
         CHANGES.fetch_add(1, Ordering::Relaxed);
+        crate::card_owner::bump_ro_epoch();
         set_bounds(&all);
     }
 }
@@ -621,7 +636,8 @@ pub(crate) fn check(start: u64, len: u64, path: &'static str, shadow: (u64, u64)
     if !watching() || !overlaps_unlocked(start, len) {
         return;
     }
-    if plan_active() && plan_latch() {
+    if (plan_active() || crate::card_owner::on()) && plan_latch() {
+        crate::card_owner::bump_ro_epoch();
         PLAN_OFF_AT.store(crate::frames_begun(), Ordering::Relaxed);
         tracing::warn!(
             address = format_args!("{start:#x}"),

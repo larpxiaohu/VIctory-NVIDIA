@@ -143,6 +143,82 @@ fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) 
     }
 }
 
+/// Resolves `(use_thread, batched)` from `VICTORY_LOG_THREAD` and `VICTORY_HLE_FAST`.
+/// - Both unset: `(false, false)` (bit-identical synchronous logging).
+/// - `VICTORY_LOG_THREAD=0`: always synchronous even when `VICTORY_HLE_FAST=1`.
+/// - `VICTORY_LOG_THREAD=1`: async thread (batched if `VICTORY_HLE_FAST=1`).
+/// - `VICTORY_LOG_THREAD` unset + `VICTORY_HLE_FAST=1`: async thread with `BufWriter` batching.
+fn log_thread_mode(
+    log_thread: Option<&std::ffi::OsStr>,
+    hle_fast: Option<&std::ffi::OsStr>,
+) -> (bool, bool) {
+    let fast = hle_fast.and_then(|v| v.to_str()).is_some_and(|v| v.trim() == "1");
+    let explicit_off = log_thread.and_then(|v| v.to_str()).is_some_and(|v| v.trim() == "0");
+    let explicit_on = log_thread.and_then(|v| v.to_str()).is_some_and(|v| v.trim() == "1");
+    if explicit_off {
+        (false, false)
+    } else if explicit_on {
+        (true, fast)
+    } else if fast {
+        (true, true)
+    } else {
+        (false, false)
+    }
+}
+
+/// Batched writing thread (`VICTORY_HLE_FAST=1`): drains queued bursts (up to 256 lines)
+/// into buffered console/file writers and issues a single flush per burst, advancing
+/// [`WRITTEN`] strictly after flushing so [`flush`] remains crash-safe.
+fn write_lines_batched(lines: Receiver<(To, Vec<u8>)>, file: Option<std::fs::File>) {
+    let mut console = std::io::BufWriter::with_capacity(16 * 1024, std::io::stderr());
+    let mut file = file.map(|f| std::io::BufWriter::with_capacity(16 * 1024, f));
+    while let Ok(first) = lines.recv() {
+        let mut count = 0u64;
+        let mut dirty_console = false;
+        let mut dirty_file = false;
+        let mut current = first;
+        loop {
+            match current.0 {
+                To::Console => {
+                    let _ = console.write_all(&current.1);
+                    dirty_console = true;
+                }
+                To::File => {
+                    if let Some(f) = file.as_mut() {
+                        let _ = f.write_all(&current.1);
+                        dirty_file = true;
+                    }
+                }
+            }
+            count += 1;
+            if count >= 256 {
+                break;
+            }
+            match lines.try_recv() {
+                Ok(next) => current = next,
+                Err(_) => break,
+            }
+        }
+        let dropped = DROPPED.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            let note = format!("[log] {dropped} lines dropped: the writing thread fell behind\n");
+            let _ = console.write_all(note.as_bytes());
+            dirty_console = true;
+            if let Some(f) = file.as_mut() {
+                let _ = f.write_all(note.as_bytes());
+                dirty_file = true;
+            }
+        }
+        if dirty_console {
+            let _ = console.flush();
+        }
+        if dirty_file && let Some(f) = file.as_mut() {
+            let _ = f.flush();
+        }
+        WRITTEN.fetch_add(count, Ordering::AcqRel);
+    }
+}
+
 pub fn init(default_level: &str) {
     let filter = std::env::var("VICTORY_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
@@ -168,14 +244,23 @@ pub fn init(default_level: &str) {
         }
     };
     let file = std::env::var_os("VICTORY_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
-    let sync = !std::env::var_os("VICTORY_LOG_THREAD").is_some_and(|v| v == "1");
-    if !sync {
+    let (use_thread, batched) = log_thread_mode(
+        std::env::var_os("VICTORY_LOG_THREAD").as_deref(),
+        std::env::var_os("VICTORY_HLE_FAST").as_deref(),
+    );
+    if use_thread {
         let (queue, lines) = std::sync::mpsc::sync_channel::<(To, Vec<u8>)>(QUEUE);
         let has_file = file.is_some();
         let writer_file = file;
         let started = std::thread::Builder::new()
             .name("victory-log".to_owned())
-            .spawn(move || write_lines(lines, writer_file))
+            .spawn(move || {
+                if batched {
+                    write_lines_batched(lines, writer_file);
+                } else {
+                    write_lines(lines, writer_file);
+                }
+            })
             .is_ok();
         if started {
             let file_layer = has_file.then(|| {
@@ -215,4 +300,64 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
         .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
         .with(file)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn log_thread_mode_respects_flags_and_off_by_default() {
+        // Strictly OFF when both unset -> bit-identical to rel/v2.2-tester.
+        assert_eq!(log_thread_mode(None, None), (false, false));
+        assert_eq!(log_thread_mode(None, Some(OsStr::new("0"))), (false, false));
+        // Explicit VICTORY_LOG_THREAD=0 overrides VICTORY_HLE_FAST=1.
+        assert_eq!(
+            log_thread_mode(Some(OsStr::new("0")), Some(OsStr::new("1"))),
+            (false, false)
+        );
+        // VICTORY_LOG_THREAD=1 alone uses legacy unbatched thread.
+        assert_eq!(log_thread_mode(Some(OsStr::new("1")), None), (true, false));
+        // VICTORY_HLE_FAST=1 enables batched async log thread.
+        assert_eq!(log_thread_mode(None, Some(OsStr::new("1"))), (true, true));
+        assert_eq!(
+            log_thread_mode(Some(OsStr::new("1")), Some(OsStr::new("1"))),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn batched_writer_flushes_all_lines_before_advancing_written() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-core-log-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("batched.log");
+        let _ = std::fs::remove_file(&path);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let before = WRITTEN.load(Ordering::Acquire);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(To, Vec<u8>)>(512);
+        let worker = std::thread::spawn(move || write_lines_batched(rx, Some(file)));
+        const LINES: u64 = 300;
+        let mut expected = String::new();
+        for i in 0..LINES {
+            let line = format!("line-{i:04}\n");
+            expected.push_str(&line);
+            tx.send((To::File, line.into_bytes())).unwrap();
+        }
+        drop(tx);
+        worker.join().unwrap();
+        assert_eq!(WRITTEN.load(Ordering::Acquire) - before, LINES);
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(got, expected);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

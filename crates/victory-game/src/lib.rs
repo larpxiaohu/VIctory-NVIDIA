@@ -17,6 +17,19 @@ pub struct KnownBuild {
     pub patches: &'static [CodePatch],
     /// Changes made in every mode, the FidelityFX path's too.
     pub always: &'static [CodePatch],
+    /// Checked offsets for the button prompt hook (`VICTORY_DS5_ICONS`).
+    pub key_prompts: PromptHookOffsets,
+}
+
+/// Checked offsets for the button prompt hook (`VICTORY_DS5_ICONS`), kept as
+/// plain RVAs here so `victory-game` adds zero crate dependencies.
+#[derive(Debug, Clone, Copy)]
+pub struct PromptHookOffsets {
+    /// The pointer through which the UI runtime calls the function that
+    /// builds a movie's address.
+    pub movie_address_builder: u32,
+    /// The function that sets a UI runtime string from a C string.
+    pub string_assign: u32,
 }
 
 /// A change to title code: at `rva`, the bytes `expect` (a short signature
@@ -92,6 +105,10 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: &[0xeb, 0x2b, 0x90, 0x90, 0x90],
         },
     ],
+    key_prompts: PromptHookOffsets {
+        movie_address_builder: 0x62f_3388,
+        string_assign: 0xeb_ba60,
+    },
 }];
 
 /// Whether a patch in [`KnownBuild::always`] is the hang watchdog's.

@@ -1,4 +1,4 @@
-# The launcher window: VIctory-Launcher.cmd starts this. A WPF window (Windows PowerShell 5.1 and PowerShell 7, nothing
+# Xiaohu Launcher: Xiaohu-Launcher.cmd starts this. A WPF window (Windows PowerShell 5.1 and PowerShell 7, nothing
 # to install, no compiled code) for what PLAY_FRAMEGEN.cmd, PLAY_16GB.cmd and REPORT.cmd do in a console. ASCII only.
 #
 #   PLAY      starts PLAY_FRAMEGEN.cmd <mode> (or PLAY_16GB.cmd) in its own console window: that .cmd's handling of the
@@ -32,7 +32,7 @@ $ErrorActionPreference = 'Stop'
 $scripts = $PSScriptRoot
 $repo = Split-Path $scripts -Parent
 
-# WPF needs a single-threaded apartment (VIctory-Launcher.cmd passes -STA; started otherwise, start again with it).
+# WPF needs a single-threaded apartment (Xiaohu-Launcher.cmd passes -STA; started otherwise, start again with it).
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.ApartmentState]::STA) {
     $self = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     $again = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', $PSCommandPath)
@@ -52,7 +52,7 @@ function Show-Fatal([string]$Text) {
     } catch { }
     Write-Host $Text
     if (-not $SelfTest) {
-        try { [void][System.Windows.MessageBox]::Show($Text, 'VIctory-NVIDIA launcher') } catch { }
+        try { [void][System.Windows.MessageBox]::Show($Text, 'Xiaohu Launcher') } catch { }
     }
 }
 
@@ -75,9 +75,10 @@ $IniName = 'launcher.ini'
 # Names the F1 menu writes (crates\victory-gpu\src\host\menu.rs ITEMS, read from there when it is here), to tell its
 # lines from switches put in by hand. Only a label: every line is kept either way.
 $F1Vars = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-foreach ($v in @('VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_SPECULAR', 'VICTORY_DLSS_PRESET', 'VICTORY_EARLY_DEPTH',
-        'VICTORY_FPS_LINE', 'VICTORY_FULLSCREEN', 'VICTORY_IME_ENGLISH', 'VICTORY_KBM_AUTO_MODE', 'VICTORY_KBM_MODES', 'VICTORY_LEAVE_OUT',
-        'VICTORY_MNK', 'VICTORY_MOUSE_CAPTURE', 'VICTORY_PANEL', 'VICTORY_REFLEX_FPS', 'VICTORY_VFG_QUALITY', 'VICTORY_WATER_LIGHT', 'VICTORY_MFG_UNLOCKER')) { [void]$F1Vars.Add($v) }
+foreach ($v in @('VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_SPECULAR', 'VICTORY_DLSS_PRESET', 'VICTORY_DS5_ICONS',
+        'VICTORY_DS5_TRIGGERS', 'VICTORY_EARLY_DEPTH', 'VICTORY_FPS_LINE', 'VICTORY_FULLSCREEN', 'VICTORY_HW_RT', 'VICTORY_IME_ENGLISH',
+        'VICTORY_KBM_AUTO_MODE', 'VICTORY_KBM_MODES', 'VICTORY_LEAVE_OUT', 'VICTORY_MNK', 'VICTORY_MOUSE_CAPTURE', 'VICTORY_PANEL',
+        'VICTORY_REFLEX_FPS', 'VICTORY_VFG_QUALITY', 'VICTORY_WATER_LIGHT', 'VICTORY_MFG_UNLOCKER')) { [void]$F1Vars.Add($v) }
 try {
     $menuRs = Join-Path $repo 'crates\victory-gpu\src\host\menu.rs'
     if (Test-Path -LiteralPath $menuRs) {
@@ -260,7 +261,7 @@ function Read-LauncherIni([string]$Dir) {
     return $h
 }
 function Write-LauncherIni([string]$Dir, [hashtable]$H) {
-    $lines = @("# VIctory-Launcher.cmd's own choices. The game does not read this file; victory-settings.txt is the game's.")
+    $lines = @("# Xiaohu-Launcher.cmd's own choices. The game does not read this file; victory-settings.txt is the game's.")
     foreach ($k in ($H.Keys | Sort-Object)) { $lines += "$k=$($H[$k])" }
     [IO.File]::WriteAllText((Join-Path $Dir $IniName), (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
 }
@@ -271,7 +272,7 @@ function Write-LauncherIni([string]$Dir, [hashtable]$H) {
 $Modes = @(
     @{ Id = '1'; Num = '1'; Title = 'Series X 1440p + DLSS Quality + frame gen'; Sub = 'The sharpest picture with frame generation. Slower.'; Tag = 'SHARPER, SLOWER'; Kind = '' }
     @{ Id = '2'; Num = '2'; Title = 'Series X 1440p + DLSS Quality'; Sub = 'As 1, without frame generation.'; Tag = ''; Kind = '' }
-    @{ Id = '3'; Num = '3'; Title = 'Series S + DLSS Quality + frame gen'; Sub = 'Faster, a little softer. The one to start with.'; Tag = 'RECOMMENDED: FASTER'; Kind = 'rec' }
+    @{ Id = '3'; Num = '3'; Title = 'Series S + DLSS/FSR Quality + frame gen (Recommended)'; Sub = 'Best all-around smoothness and FPS across all PCs.'; Tag = 'RECOMMENDED'; Kind = 'rec' }
     @{ Id = '4'; Num = '4'; Title = 'Series X 1440p + DLSS Performance + frame gen'; Sub = 'Series X with the faster DLSS mode.'; Tag = ''; Kind = '' }
     @{ Id = '5'; Num = '5'; Title = 'EXTREME Series S'; Sub = 'DLSS Performance + frame gen + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
     @{ Id = '6'; Num = '6'; Title = 'EXTREME Series X 1440p'; Sub = 'DLSS Performance + frame gen + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
@@ -280,11 +281,11 @@ $Modes = @(
 )
 $ModeIds = @($Modes | ForEach-Object { $_.Id })
 
-# What PLAY runs: the .cmd and its cmd.exe arguments (the .cmd's own console window, its own restart handling).
-function Get-PlayCommand([string]$Mode, [switch]$Check) {
-    $file = if ($Mode -eq '16') { 'PLAY_16GB.cmd' } else { 'PLAY_FRAMEGEN.cmd' }
+# What PLAY (or Check setup / Preload Shaders) runs: the .cmd and its cmd.exe arguments (the .cmd's own console window).
+function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload) {
+    $file = if ($Mode -eq '16' -and -not $Preload) { 'PLAY_16GB.cmd' } else { 'PLAY_FRAMEGEN.cmd' }
     $path = Join-Path $repo $file
-    $arg = if ($Check) { 'check' } elseif ($Mode -eq '16') { '' } else { $Mode }
+    $arg = if ($Preload) { if ($Mode -eq '16') { 'preload' } else { "preload $Mode" } } elseif ($Check) { 'check' } elseif ($Mode -eq '16') { '' } else { $Mode }
     $inner = if ($arg) { "`"$path`" $arg" } else { "`"$path`"" }
     return @{ File = $file; Path = $path; Arguments = "/c `"$inner`"" }
 }
@@ -309,18 +310,27 @@ $ReadPc = {
     catch { $o.Errors += "launch-checks.ps1: $($_.Exception.Message)" }
     if ($o.Checks) { $o.Card8BelowMB = $card8BelowMB }
     # The card the game takes: VICTORY_ADAPTER in victory-settings.txt, else this window's (play-gta6-framegen.ps1).
-    $adapter = $env:VICTORY_ADAPTER; $cacheNamed = $env:VICTORY_CACHE_DIR
+    $adapter = $env:VICTORY_ADAPTER; $cacheNamed = $env:VICTORY_CACHE_DIR; $slNamed = $env:VICTORY_STREAMLINE_DIR
     try {
         if (Test-Path -LiteralPath $SettingsFile) {
             foreach ($line in Get-Content -LiteralPath $SettingsFile -ErrorAction SilentlyContinue) {
                 if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
                 if ($line -match '^\s*VICTORY_CACHE_DIR\s*=(.+)$') { $cacheNamed = $Matches[1].Trim() }
+                if ($line -match '^\s*VICTORY_STREAMLINE_DIR\s*=(.*)$') { $v = $Matches[1].Trim(); $slNamed = if ($v) { $v } else { $env:VICTORY_STREAMLINE_DIR } }
             }
         }
     } catch { }
     if ($o.Checks) {
-        try { $o.GpuName = [string](Get-CardOwnMB $adapter -NameOnly) } catch { }
-        try { $o.CardMB = [int64](Get-CardOwnMB $adapter) } catch { }
+        try {
+            $sel = if (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue) { Get-SelectedCard $adapter } else { $null }
+            if ($sel) {
+                $o.GpuName = [string]$sel.Name
+                $o.CardMB = [int64]$sel.DedicatedMB
+            } else {
+                $o.GpuName = [string](Get-CardOwnMB $adapter -NameOnly)
+                $o.CardMB = [int64](Get-CardOwnMB $adapter)
+            }
+        } catch { }
     }
     if (-not $o.GpuName) {
         try { $o.GpuName = [string](Get-CimInstance Win32_VideoController -OperationTimeoutSec 3 -ErrorAction Stop | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name } catch { }
@@ -394,7 +404,7 @@ $ReadPc = {
         }
     } catch { }
 
-    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path $Repo 'nvidia-sdk\Streamline\bin\x64' }
+    $sl = if ($slNamed) { $slNamed } else { Join-Path $Repo 'nvidia-sdk\Streamline\bin\x64' }
     $o.Dlss = Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')
     if ($o.Checks) { try { $o.Vfg = [bool](Test-VfgFiles (Get-VfgDir $Repo)) } catch { } }
     if ($o.Checks -and $o.NoDlss) { try { $o.Fsr = [bool](Test-FsrFiles (Get-FsrDir $Repo)) } catch { } }
@@ -437,7 +447,24 @@ $ReadPc = {
             }
         }
     } catch { }
+    $o.ShaderStatus = $null
+    if ($o.Checks -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
+        try { $o.ShaderStatus = Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile -CacheNamed $cacheNamed } catch { }
+    }
     return $o
+}
+
+# Fast (<50 ms) shader cache status check via scripts\launch-checks.ps1 and `victory.exe shader-key`.
+$ReadShaders = {
+    param([string]$Scripts, [string]$Repo, [string]$SettingsFile)
+    $ErrorActionPreference = 'Continue'
+    try {
+        . (Join-Path $Scripts 'launch-checks.ps1')
+        if (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue) {
+            return Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile
+        }
+    } catch { }
+    return $null
 }
 
 # scripts\report.ps1 run as REPORT.cmd runs it (VICTORY_REPORT_DETAILS=1 unless set; pwsh where there is one); its
@@ -523,14 +550,14 @@ $SysRows = @(
     @{ Id = 'Cpu'; Label = 'PROCESSOR (AVX2)' }
     @{ Id = 'Game'; Label = 'GAME FOLDER' }
     @{ Id = 'Dlss'; Label = 'DLSS FILES' }
-    @{ Id = 'Built'; Label = 'THE LAYER (victory.exe)' }
+    @{ Id = 'Built'; Label = 'XIAOHU ENGINE (victory.exe)' }
 )
 function New-SysRowXaml($r) {
     $extra = ''
     if ($r.Id -eq 'Game') {
         $extra = '<WrapPanel Margin="0,8,0,0"><Button x:Name="GameBrowse" Content="Browse..." Padding="12,5" ToolTip="Pick game_scarlett_master.exe in your game folder; saved in game_dir.txt"/><Button x:Name="GameOpen" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="10,5" Margin="6,0,0,0" IsEnabled="False"/></WrapPanel>'
     } elseif ($r.Id -eq 'Dlss') {
-        $extra = '<WrapPanel x:Name="VfgActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="VfgGet" Content="Get NVIDIA VFG" Padding="12,5" ToolTip="Run Get-NVIDIA-VFG.cmd to fetch official NVIDIA VFG files (about 210 MB, once) - recommended frame generation on RTX 20/30"/></WrapPanel>'
+        $extra = '<WrapPanel x:Name="VfgActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="VfgGet" Content="Get NVIDIA VFG" Padding="12,5" ToolTip="Run Get-NVIDIA-VFG.cmd to fetch optional NVIDIA VFG files (about 210 MB, once; Ada/Blackwell only)"/></WrapPanel>'
     }
     @"
 <Grid Margin="0,0,0,14">
@@ -556,35 +583,36 @@ $presetXaml = ($Presets | ForEach-Object { "<Button x:Name=`"$($_.Id)`" Content=
 $Xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="VIctory-NVIDIA Launcher" Width="1200" Height="800" MinWidth="720" MinHeight="460"
-        WindowStartupLocation="CenterScreen" Background="#0E1014" Foreground="#E9ECF2"
+        Title="Xiaohu Launcher" Width="1200" Height="800" MinWidth="720" MinHeight="460"
+        WindowStartupLocation="CenterScreen" Background="#0B0E14" Foreground="#E9ECF2"
         FontFamily="Segoe UI" FontSize="14" UseLayoutRounding="True" SnapsToDevicePixels="True" ResizeMode="CanResize">
   <WindowChrome.WindowChrome>
     <WindowChrome CaptionHeight="46" ResizeBorderThickness="6" CornerRadius="0" GlassFrameThickness="0,0,0,1" UseAeroCaptionButtons="False"/>
   </WindowChrome.WindowChrome>
-  <Border x:Name="RootBorder" Background="#0E1014" BorderBrush="#262B38" BorderThickness="1"
+  <Border x:Name="RootBorder" Background="#0B0E14" BorderBrush="#232A38" BorderThickness="1"
           TextElement.Foreground="#E9ECF2" TextElement.FontFamily="Segoe UI" TextElement.FontSize="14">
     <Border.Resources>
       <!-- Text -->
-      <Style x:Key="H1" TargetType="TextBlock"><Setter Property="FontSize" Value="22"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#F2F4F8"/></Style>
-      <Style x:Key="H2" TargetType="TextBlock"><Setter Property="FontSize" Value="16"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#F2F4F8"/></Style>
+      <Style x:Key="H1" TargetType="TextBlock"><Setter Property="FontSize" Value="22"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#F5F7FA"/></Style>
+      <Style x:Key="H2" TargetType="TextBlock"><Setter Property="FontSize" Value="16"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#F5F7FA"/></Style>
       <Style x:Key="Muted" TargetType="TextBlock"><Setter Property="Foreground" Value="#98A2B3"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
-      <Style x:Key="Caps" TargetType="TextBlock"><Setter Property="FontSize" Value="11.5"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Foreground" Value="#7D8597"/></Style>
+      <Style x:Key="Caps" TargetType="TextBlock"><Setter Property="FontSize" Value="11.5"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Foreground" Value="#7D8799"/></Style>
       <Style x:Key="PillText" TargetType="TextBlock"><Setter Property="FontSize" Value="11"/><Setter Property="FontWeight" Value="Bold"/></Style>
       <!-- Surfaces -->
-      <Style x:Key="Card" TargetType="Border"><Setter Property="Background" Value="#161922"/><Setter Property="BorderBrush" Value="#242937"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="14"/><Setter Property="Padding" Value="18"/></Style>
-      <Style x:Key="AccentCard" TargetType="Border" BasedOn="{StaticResource Card}"><Setter Property="Background" Value="#1A1830"/><Setter Property="BorderBrush" Value="#3A3370"/></Style>
+      <Style x:Key="Card" TargetType="Border"><Setter Property="Background" Value="#131720"/><Setter Property="BorderBrush" Value="#222938"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="14"/><Setter Property="Padding" Value="18"/></Style>
+      <Style x:Key="AccentCard" TargetType="Border" BasedOn="{StaticResource Card}"><Setter Property="Background" Value="#1B160D"/><Setter Property="BorderBrush" Value="#5C4114"/></Style>
       <Style x:Key="WarnCard" TargetType="Border" BasedOn="{StaticResource Card}"><Setter Property="Background" Value="#241E14"/><Setter Property="BorderBrush" Value="#5A4520"/><Setter Property="Padding" Value="14,10"/></Style>
-      <Style x:Key="Pill" TargetType="Border"><Setter Property="CornerRadius" Value="6"/><Setter Property="Padding" Value="7,2"/><Setter Property="Background" Value="#252A38"/><Setter Property="TextElement.Foreground" Value="#B9C0CE"/></Style>
-      <Style x:Key="PillAccent" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#2E2866"/><Setter Property="TextElement.Foreground" Value="#D6D0FF"/></Style>
-      <Style x:Key="PillHot" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#3A2420"/><Setter Property="TextElement.Foreground" Value="#FFB59A"/></Style>
-      <Style x:Key="PillOk" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#16352A"/><Setter Property="TextElement.Foreground" Value="#86E8B8"/></Style>
+      <Style x:Key="Pill" TargetType="Border"><Setter Property="CornerRadius" Value="6"/><Setter Property="Padding" Value="7,2"/><Setter Property="Background" Value="#222836"/><Setter Property="TextElement.Foreground" Value="#B9C0CE"/></Style>
+      <Style x:Key="PillAccent" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#33250C"/><Setter Property="TextElement.Foreground" Value="#FCD34D"/></Style>
+      <Style x:Key="PillHot" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#3B1E18"/><Setter Property="TextElement.Foreground" Value="#FDA481"/></Style>
+      <Style x:Key="PillOk" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#123326"/><Setter Property="TextElement.Foreground" Value="#6EE7B7"/></Style>
+      <Style x:Key="PillWarn" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#3A2B12"/><Setter Property="TextElement.Foreground" Value="#F5C96B"/></Style>
       <!-- Scroll bars and viewers -->
       <Style x:Key="ScrollThumb" TargetType="Thumb">
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Thumb">
-          <Border x:Name="T" CornerRadius="4" Background="#363C4E" Margin="2"/>
-          <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="T" Property="Background" Value="#4C5470"/></Trigger>
-            <Trigger Property="IsDragging" Value="True"><Setter TargetName="T" Property="Background" Value="#7B6CF6"/></Trigger></ControlTemplate.Triggers>
+          <Border x:Name="T" CornerRadius="4" Background="#32394A" Margin="2"/>
+          <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="T" Property="Background" Value="#49536B"/></Trigger>
+            <Trigger Property="IsDragging" Value="True"><Setter TargetName="T" Property="Background" Value="#F59E0B"/></Trigger></ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style TargetType="ScrollBar">
@@ -612,7 +640,7 @@ $Xaml = @'
       </Style>
       <!-- Buttons -->
       <Style x:Key="Btn" TargetType="Button">
-        <Setter Property="Background" Value="#232838"/><Setter Property="BorderBrush" Value="#30364A"/><Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Background" Value="#1E2432"/><Setter Property="BorderBrush" Value="#2E3648"/><Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="Padding" Value="14,7"/><Setter Property="Cursor" Value="Hand"/>
         <Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="HorizontalContentAlignment" Value="Center"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
@@ -622,21 +650,21 @@ $Xaml = @'
             </Border>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#9D92FF"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#FBBF24"/></Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
         <Style.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#2C3246"/><Setter Property="BorderBrush" Value="#424A66"/></Trigger>
-          <Trigger Property="IsPressed" Value="True"><Setter Property="Background" Value="#1C2030"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#272F42"/><Setter Property="BorderBrush" Value="#46516B"/></Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter Property="Background" Value="#181D29"/></Trigger>
         </Style.Triggers>
       </Style>
       <Style TargetType="Button" BasedOn="{StaticResource Btn}"/>
       <Style x:Key="AccentBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
-        <Setter Property="Background" Value="#7B6CF6"/><Setter Property="BorderBrush" Value="#7B6CF6"/><Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Background" Value="#F59E0B"/><Setter Property="BorderBrush" Value="#F59E0B"/><Setter Property="Foreground" Value="#0B0E14"/><Setter Property="FontWeight" Value="SemiBold"/>
         <Style.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#8E81FF"/><Setter Property="BorderBrush" Value="#8E81FF"/></Trigger>
-          <Trigger Property="IsPressed" Value="True"><Setter Property="Background" Value="#6A5AE8"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#FBBF24"/><Setter Property="BorderBrush" Value="#FBBF24"/></Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter Property="Background" Value="#D97706"/><Setter Property="BorderBrush" Value="#D97706"/></Trigger>
         </Style.Triggers>
       </Style>
       <Style x:Key="DangerBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
@@ -644,13 +672,13 @@ $Xaml = @'
         <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#2C1A20"/><Setter Property="BorderBrush" Value="#A04A58"/></Trigger></Style.Triggers>
       </Style>
       <Style x:Key="GhostBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
-        <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="Foreground" Value="#B7AEFF"/>
-        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#1E1B38"/><Setter Property="BorderBrush" Value="#1E1B38"/></Trigger></Style.Triggers>
+        <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="Foreground" Value="#FBBF24"/>
+        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#261F12"/><Setter Property="BorderBrush" Value="#261F12"/></Trigger></Style.Triggers>
       </Style>
       <Style x:Key="TileBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
-        <Setter Property="Background" Value="#161922"/><Setter Property="BorderBrush" Value="#242937"/><Setter Property="Padding" Value="16,14"/>
+        <Setter Property="Background" Value="#131720"/><Setter Property="BorderBrush" Value="#222938"/><Setter Property="Padding" Value="16,14"/>
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Width" Value="250"/><Setter Property="Margin" Value="0,0,12,12"/>
-        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#1D2130"/><Setter Property="BorderBrush" Value="#5B50B8"/></Trigger></Style.Triggers>
+        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#1A1F2C"/><Setter Property="BorderBrush" Value="#D97706"/></Trigger></Style.Triggers>
       </Style>
       <Style x:Key="ChromeBtn" TargetType="Button">
         <Setter Property="Width" Value="46"/><Setter Property="Height" Value="46"/><Setter Property="Foreground" Value="#B9C0CE"/><Setter Property="Background" Value="Transparent"/>
@@ -659,7 +687,7 @@ $Xaml = @'
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
           <Border Background="{TemplateBinding Background}"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
         </ControlTemplate></Setter.Value></Setter>
-        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#1F2330"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger></Style.Triggers>
+        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#1B202C"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger></Style.Triggers>
       </Style>
       <Style x:Key="ChromeCloseBtn" TargetType="Button" BasedOn="{StaticResource ChromeBtn}">
         <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#C42B1C"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger></Style.Triggers>
@@ -673,8 +701,8 @@ $Xaml = @'
               <ContentPresenter Grid.Column="1" VerticalAlignment="Center" RecognizesAccessKey="True"/></Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#171A23"/><Setter Property="Foreground" Value="#E9ECF2"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#9D92FF"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#151923"/><Setter Property="Foreground" Value="#E9ECF2"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FBBF24"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
@@ -684,14 +712,14 @@ $Xaml = @'
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
           <Border x:Name="Bd" CornerRadius="10" Background="Transparent" Padding="12,10" BorderThickness="1.5" BorderBrush="Transparent">
             <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="30"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <Border x:Name="Bar" Width="3" CornerRadius="2" Background="#7B6CF6" HorizontalAlignment="Left" Margin="-13,1,0,1" Visibility="Hidden"/>
+              <Border x:Name="Bar" Width="3" CornerRadius="2" Background="#F59E0B" HorizontalAlignment="Left" Margin="-13,1,0,1" Visibility="Hidden"/>
               <TextBlock Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="Segoe MDL2 Assets" FontSize="16" VerticalAlignment="Center"/>
               <ContentPresenter Grid.Column="1" VerticalAlignment="Center" RecognizesAccessKey="True"/></Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#171A23"/><Setter Property="Foreground" Value="#E9ECF2"/></Trigger>
-            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1D1A36"/><Setter Property="Foreground" Value="#FFFFFF"/><Setter TargetName="Bar" Property="Visibility" Value="Visible"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#9D92FF"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#151923"/><Setter Property="Foreground" Value="#E9ECF2"/></Trigger>
+            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1E1910"/><Setter Property="Foreground" Value="#FFFFFF"/><Setter TargetName="Bar" Property="Visibility" Value="Visible"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FBBF24"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
@@ -700,49 +728,49 @@ $Xaml = @'
         <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
           <Border x:Name="Ring" CornerRadius="16" BorderThickness="2" BorderBrush="Transparent">
-            <Border x:Name="Bd" CornerRadius="14" Background="#161922" BorderBrush="#242937" BorderThickness="1.5" Padding="16,14">
+            <Border x:Name="Bd" CornerRadius="14" Background="#131720" BorderBrush="#222938" BorderThickness="1.5" Padding="16,14">
               <ContentPresenter/>
             </Border>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1C202C"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3A4258"/></Trigger>
-            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1E1B3A"/><Setter TargetName="Bd" Property="BorderBrush" Value="#7B6CF6"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#9D92FF"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#191F2C"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3C465E"/></Trigger>
+            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1D1810"/><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#FBBF24"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="PlayBtn" TargetType="Button">
-        <Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="Cursor" Value="Hand"/><Setter Property="MinWidth" Value="210"/><Setter Property="Height" Value="66"/>
+        <Setter Property="Foreground" Value="#0B0E14"/><Setter Property="Cursor" Value="Hand"/><Setter Property="MinWidth" Value="210"/><Setter Property="Height" Value="66"/>
         <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
           <Border x:Name="Ring" CornerRadius="18" BorderThickness="2" BorderBrush="Transparent" Padding="2">
             <Border x:Name="Bd" CornerRadius="15" Padding="30,0">
-              <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#8E81FF" Offset="0"/><GradientStop Color="#6A5AE8" Offset="1"/></LinearGradientBrush></Border.Background>
-              <Border.Effect><DropShadowEffect Color="#7B6CF6" BlurRadius="26" ShadowDepth="0" Opacity="0.55"/></Border.Effect>
+              <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#FBBF24" Offset="0"/><GradientStop Color="#F59E0B" Offset="0.55"/><GradientStop Color="#D97706" Offset="1"/></LinearGradientBrush></Border.Background>
+              <Border.Effect><DropShadowEffect Color="#F59E0B" BlurRadius="24" ShadowDepth="0" Opacity="0.45"/></Border.Effect>
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#9286FF"/>
-              <Setter TargetName="Bd" Property="Effect"><Setter.Value><DropShadowEffect Color="#8E81FF" BlurRadius="34" ShadowDepth="0" Opacity="0.9"/></Setter.Value></Setter></Trigger>
-            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#6A5AE8"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#D6D0FF"/></Trigger>
-            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Background" Value="#2B2F3D"/><Setter TargetName="Bd" Property="Effect" Value="{x:Null}"/><Setter Property="Foreground" Value="#7D8597"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#FCD34D"/>
+              <Setter TargetName="Bd" Property="Effect"><Setter.Value><DropShadowEffect Color="#FBBF24" BlurRadius="32" ShadowDepth="0" Opacity="0.75"/></Setter.Value></Setter></Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#D97706"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#FDE68A"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Background" Value="#252B38"/><Setter TargetName="Bd" Property="Effect" Value="{x:Null}"/><Setter Property="Foreground" Value="#7D8799"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <!-- Inputs and lists -->
       <Style TargetType="TextBox">
-        <Setter Property="Background" Value="#10131A"/><Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="BorderBrush" Value="#2A3040"/><Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CaretBrush" Value="#E9ECF2"/><Setter Property="SelectionBrush" Value="#7B6CF6"/><Setter Property="Padding" Value="8,6"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Background" Value="#0E121A"/><Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="BorderBrush" Value="#273042"/><Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CaretBrush" Value="#FBBF24"/><Setter Property="SelectionBrush" Value="#D97706"/><Setter Property="Padding" Value="8,6"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
           <Border x:Name="Bd" CornerRadius="8" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
             <ScrollViewer x:Name="PART_ContentHost" Padding="{TemplateBinding Padding}" Focusable="False"/>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#3C4460"/></Trigger>
-            <Trigger Property="IsReadOnly" Value="True"><Setter TargetName="Bd" Property="Background" Value="#12151D"/></Trigger>
-            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#9D92FF"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#3C465E"/></Trigger>
+            <Trigger Property="IsReadOnly" Value="True"><Setter TargetName="Bd" Property="Background" Value="#10141D"/></Trigger>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
@@ -751,32 +779,34 @@ $Xaml = @'
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
           <Border x:Name="Bd" CornerRadius="8" Padding="10,7" Margin="0,1,4,1" Background="Transparent" BorderThickness="1.5" BorderBrush="Transparent"><ContentPresenter/></Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1C202C"/></Trigger>
-            <Trigger Property="IsSelected" Value="True"><Setter TargetName="Bd" Property="Background" Value="#24214A"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#9D92FF"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#191F2C"/></Trigger>
+            <Trigger Property="IsSelected" Value="True"><Setter TargetName="Bd" Property="Background" Value="#261F12"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
-      <Style TargetType="ToolTip"><Setter Property="Background" Value="#1F2330"/><Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="BorderBrush" Value="#363C4E"/><Setter Property="Padding" Value="8,5"/></Style>
+      <Style TargetType="ToolTip"><Setter Property="Background" Value="#191F2C"/><Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="BorderBrush" Value="#364056"/><Setter Property="Padding" Value="8,5"/></Style>
     </Border.Resources>
 
     <Grid>
       <Grid.RowDefinitions><RowDefinition Height="46"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 
       <!-- Title bar -->
-      <Grid Grid.Row="0" Background="#0A0C10">
+      <Grid Grid.Row="0" Background="#080A0F">
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Border Grid.ColumnSpan="3" Height="2" VerticalAlignment="Top" Background="#F59E0B"/>
         <StackPanel Orientation="Horizontal" Margin="18,0,0,0" VerticalAlignment="Center">
           <Viewbox Width="24" Height="24">
             <Canvas Width="24" Height="24">
-              <Path Data="M1,3 L7.5,3 L12,15.5 L16.5,3 L23,3 L15,21.5 L9,21.5 Z" Fill="#7B6CF6"/>
-              <Path Data="M9.6,3 L14.4,3 L12,9.6 Z" Fill="#C9C2FF"/>
+              <Path Data="M2,3 L8.2,3 L12,9.2 L15.8,3 L22,3 L15.2,12 L22,21 L15.8,21 L12,14.8 L8.2,21 L2,21 L8.8,12 Z" Fill="#F59E0B"/>
+              <Path Data="M10.2,3 L13.8,3 L12,6.4 Z" Fill="#FDE68A"/>
+              <Path Data="M10.2,21 L13.8,21 L12,17.6 Z" Fill="#D97706"/>
             </Canvas>
           </Viewbox>
-          <TextBlock Text="VIctory" FontWeight="Bold" FontSize="15.5" Margin="10,0,0,0" VerticalAlignment="Center"/>
-          <TextBlock Text="-NVIDIA" FontWeight="SemiBold" FontSize="15.5" Foreground="#98A2B3" VerticalAlignment="Center"/>
-          <Border Background="#1C2030" CornerRadius="9" Padding="9,2" Margin="12,0,0,0" VerticalAlignment="Center">
-            <TextBlock x:Name="VersionText" Text="reading version..." FontSize="12" Foreground="#B9C0CE"/>
+          <TextBlock Text="Xiaohu" FontWeight="Bold" FontSize="15.5" Foreground="#F8FAFC" Margin="10,0,0,0" VerticalAlignment="Center"/>
+          <TextBlock Text=" Launcher" FontWeight="SemiBold" FontSize="15.5" Foreground="#98A2B3" VerticalAlignment="Center"/>
+          <Border Background="#1D1810" BorderBrush="#4A3716" BorderThickness="1" CornerRadius="9" Padding="9,2" Margin="12,0,0,0" VerticalAlignment="Center">
+            <TextBlock x:Name="VersionText" Text="reading version..." FontSize="12" Foreground="#FCD34D"/>
           </Border>
         </StackPanel>
         <StackPanel Grid.Column="2" Orientation="Horizontal">
@@ -789,7 +819,7 @@ $Xaml = @'
       <!-- Body: navigation and pages -->
       <Grid Grid.Row="1">
         <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-        <DockPanel Grid.Column="0" Background="#0A0C10" LastChildFill="False">
+        <DockPanel Grid.Column="0" Background="#080A0F" LastChildFill="False">
           <StackPanel DockPanel.Dock="Top" Margin="12,10,12,0">
             <RadioButton x:Name="NavPlay" Style="{StaticResource Nav}" Tag="&#xE768;" Content="_Play" IsChecked="True" ToolTip="Ctrl+1"/>
             <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Content="_Settings" ToolTip="Ctrl+2"/>
@@ -824,7 +854,7 @@ $Xaml = @'
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                     <StackPanel>
-                      <TextBlock Text="RECOMMENDED FOR THIS PC" Style="{StaticResource Caps}" Foreground="#B7AEFF"/>
+                      <TextBlock Text="RECOMMENDED FOR THIS PC" Style="{StaticResource Caps}" Foreground="#FBBF24"/>
                       <TextBlock x:Name="RecTitle" Text="Reading this PC..." FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
                       <TextBlock x:Name="RecWhy" Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,0"/>
                     </StackPanel>
@@ -845,8 +875,30 @@ $Xaml = @'
               </StackPanel>
 
               <StackPanel x:Name="ModeColumn" Grid.Column="1">
+                <Border x:Name="ShaderCard" Style="{StaticResource Card}" Margin="0,0,0,16" Padding="18,14">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
+                      <WrapPanel VerticalAlignment="Center">
+                        <Ellipse x:Name="ShaderDot" Width="10" Height="10" Fill="#4A5266" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBlock Text="SHADER CACHE" Style="{StaticResource Caps}" VerticalAlignment="Center"/>
+                        <Border x:Name="ShaderPill" Style="{StaticResource Pill}" Margin="10,0,0,0" VerticalAlignment="Center">
+                          <TextBlock x:Name="ShaderPillText" Text="CHECKING" Style="{StaticResource PillText}"/>
+                        </Border>
+                        <Border x:Name="ShaderHashPill" Style="{StaticResource Pill}" Margin="6,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
+                          <TextBlock x:Name="ShaderHashText" Text="" FontFamily="Consolas" FontSize="11" FontWeight="Bold"/>
+                        </Border>
+                      </WrapPanel>
+                      <TextBlock x:Name="ShaderTitle" Text="Checking shader cache..." FontSize="14.5" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                      <TextBlock x:Name="ShaderDetail" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0" Visibility="Collapsed"/>
+                    </StackPanel>
+                    <Button x:Name="PreloadBtn" Grid.Column="1" Content="Preload Shaders" Padding="14,8" VerticalAlignment="Center"
+                            AutomationProperties.Name="Preload Shaders"
+                            ToolTip="Preload and compile shaders for your current build and victory-settings.txt (PLAY_FRAMEGEN.cmd preload)"/>
+                  </Grid>
+                </Border>
                 <TextBlock Text="Choose a mode" Style="{StaticResource H1}"/>
-                <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,14" Text="The modes of PLAY_FRAMEGEN.cmd and PLAY_16GB.cmd. RTX 50 cards get 4x frame generation by themselves. Your choice is remembered."/>
+                <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,14" Text="Mode 3 is recommended for all PCs (best all-around smoothness and FPS). RTX 50 cards get 4x frame generation automatically. Your choice is remembered."/>
                 <UniformGrid x:Name="ModeGrid" Columns="2" Margin="0,0,-12,0" KeyboardNavigation.DirectionalNavigation="Contained">
 @@MODECARDS@@
                 </UniformGrid>
@@ -854,7 +906,7 @@ $Xaml = @'
             </Grid>
            </ScrollViewer>
            <!-- The PLAY bar: always in view, below whatever scrolls. -->
-           <Border Grid.Row="1" Margin="26,0,26,18" CornerRadius="16" Background="#14172A" BorderBrush="#2F2A5E" BorderThickness="1" Padding="20,14">
+           <Border Grid.Row="1" Margin="26,0,26,18" CornerRadius="16" Background="#11151E" BorderBrush="#4A3716" BorderThickness="1" Padding="20,14">
              <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="0" Opacity="0.5"/></Border.Effect>
              <Grid>
                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -888,6 +940,16 @@ $Xaml = @'
                 </Grid>
               </Border>
               <TextBlock x:Name="SetFileState" Style="{StaticResource Muted}" FontSize="13" Margin="4,8,0,0"/>
+              <Border x:Name="SetShaderBox" Style="{StaticResource Card}" Padding="14,10" Margin="0,10,0,0">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Ellipse x:Name="SetShaderDot" Width="10" Height="10" Fill="#4A5266" VerticalAlignment="Center" Margin="2,0,10,0"/>
+                  <TextBlock x:Name="SetShaderText" Grid.Column="1" Text="Checking shader cache status..." TextWrapping="Wrap" FontSize="13" VerticalAlignment="Center" Foreground="#B9C0CE"/>
+                  <Button x:Name="SetPreloadBtn" Grid.Column="2" Content="Preload Shaders" Padding="12,6" Margin="12,0,0,0" VerticalAlignment="Center"
+                          AutomationProperties.Name="Preload Shaders"
+                          ToolTip="Preload shaders for the current victory-settings.txt"/>
+                </Grid>
+              </Border>
               <Border x:Name="StrayBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,10,0,0">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -911,7 +973,7 @@ $Xaml = @'
                           <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                             <StackPanel>
-                              <TextBlock FontFamily="Consolas" FontSize="13.5" TextWrapping="Wrap"><Run Text="{Binding Name, Mode=OneWay}" Foreground="#E9ECF2"/><Run Text=" = " Foreground="#6B7385"/><Run Text="{Binding Shown, Mode=OneWay}" Foreground="#C9C2FF"/></TextBlock>
+                              <TextBlock FontFamily="Consolas" FontSize="13.5" TextWrapping="Wrap"><Run Text="{Binding Name, Mode=OneWay}" Foreground="#E9ECF2"/><Run Text=" = " Foreground="#6B7385"/><Run Text="{Binding Shown, Mode=OneWay}" Foreground="#FCD34D"/></TextBlock>
                               <TextBlock Text="{Binding Note, Mode=OneWay}" FontSize="12" Foreground="#E0B060" TextWrapping="Wrap">
                                 <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><DataTrigger Binding="{Binding Note}" Value=""><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></TextBlock.Style>
                               </TextBlock>
@@ -969,7 +1031,7 @@ $Xaml = @'
                   </Border>
                 </StackPanel>
               </Grid>
-              <TextBlock x:Name="SetStatus" TextWrapping="Wrap" FontSize="13" Foreground="#B7AEFF" Margin="4,12,0,0"/>
+              <TextBlock x:Name="SetStatus" TextWrapping="Wrap" FontSize="13" Foreground="#FBBF24" Margin="4,12,0,0"/>
             </StackPanel>
           </ScrollViewer>
 
@@ -994,16 +1056,16 @@ $Xaml = @'
               <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,16" Text="The guides that came with this folder, and where the game writes its logs."/>
               <WrapPanel>
                 <Button x:Name="TileLogs" Style="{StaticResource TileBtn}">
-                  <StackPanel><TextBlock Text="&#xE838;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#9D92FF"/><TextBlock Text="Logs folder" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="%LOCALAPPDATA%\victory\logs" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
+                  <StackPanel><TextBlock Text="&#xE838;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="Logs folder" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="%LOCALAPPDATA%\victory\logs" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
                 </Button>
                 <Button x:Name="TileGuide" Style="{StaticResource TileBtn}">
-                  <StackPanel><TextBlock Text="&#xE7C3;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#9D92FF"/><TextBlock Text="How to run" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock x:Name="TileGuideSub" Text="HOW-TO-RUN.md" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
+                  <StackPanel><TextBlock Text="&#xE7C3;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="How to run" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock x:Name="TileGuideSub" Text="HOW-TO-RUN.md" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
                 </Button>
                 <Button x:Name="TileKbm" Style="{StaticResource TileBtn}">
-                  <StackPanel><TextBlock Text="&#xE765;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#9D92FF"/><TextBlock Text="Keyboard and mouse" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="kbm.md" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
+                  <StackPanel><TextBlock Text="&#xE765;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="Keyboard and mouse" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="kbm.md" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
                 </Button>
                 <Button x:Name="TileFolder" Style="{StaticResource TileBtn}">
-                  <StackPanel><TextBlock Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#9D92FF"/><TextBlock Text="This folder" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="Where PLAY_FRAMEGEN.cmd is" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
+                  <StackPanel><TextBlock Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="This folder" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="Where Xiaohu-Launcher.cmd is" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
                 </Button>
               </WrapPanel>
               <Border Style="{StaticResource Card}" Margin="0,4,12,14">
@@ -1023,7 +1085,7 @@ $Xaml = @'
               <Border Style="{StaticResource Card}" Margin="0,0,12,0">
                 <StackPanel>
                   <TextBlock Text="The console launchers still work" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="PLAY_FRAMEGEN.cmd (the same modes as a menu), PLAY_16GB.cmd (the 16 GB RAM profile) and REPORT.cmd (the report) do what this window does. This window starts them for you."/>
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="PLAY_FRAMEGEN.cmd (the same modes as a menu), PLAY_16GB.cmd (the 16 GB RAM profile) and REPORT.cmd (the report) do what Xiaohu Launcher does. Xiaohu Launcher starts them for you."/>
                 </StackPanel>
               </Border>
             </StackPanel>
@@ -1032,7 +1094,7 @@ $Xaml = @'
       </Grid>
 
       <!-- Status bar -->
-      <Border Grid.Row="2" Background="#0A0C10" BorderBrush="#1A1E28" BorderThickness="0,1,0,0" Padding="18,7">
+      <Border Grid.Row="2" Background="#080A0F" BorderBrush="#1A202D" BorderThickness="0,1,0,0" Padding="18,7">
         <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBlock x:Name="StatusText" Foreground="#98A2B3" FontSize="12.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Text="Ready."/>
@@ -1068,8 +1130,12 @@ foreach ($m in [regex]::Matches($Xaml, 'x:Name="([A-Za-z0-9_]+)"')) {
 
 $BrushConv = New-Object Windows.Media.BrushConverter
 function New-Brush([string]$Hex) { $b = $BrushConv.ConvertFromString($Hex); $b.Freeze(); $b }
-$Brush = @{ ok = (New-Brush '#3FCF8E'); warn = (New-Brush '#F5B94A'); bad = (New-Brush '#FF6B6B'); none = (New-Brush '#4A5266'); accent = (New-Brush '#7B6CF6')
-    badge = (New-Brush '#262A3A'); white = (New-Brush '#FFFFFF'); text = (New-Brush '#E9ECF2'); run = (New-Brush '#3FCF8E') }
+$Brush = @{ ok = (New-Brush '#3FCF8E'); warn = (New-Brush '#F5B94A'); bad = (New-Brush '#FF6B6B'); none = (New-Brush '#4A5266'); accent = (New-Brush '#F59E0B')
+    badge = (New-Brush '#222836'); dark = (New-Brush '#0B0E14'); white = (New-Brush '#FFFFFF'); text = (New-Brush '#E9ECF2'); run = (New-Brush '#3FCF8E')
+    cardBg = (New-Brush '#131720'); cardBd = (New-Brush '#222938')
+    okBg = (New-Brush '#0F221A'); okBd = (New-Brush '#245842')
+    warnBg = (New-Brush '#241E14'); warnBd = (New-Brush '#5A4520'); warnText = (New-Brush '#F1DDB8')
+    infoBg = (New-Brush '#1B160D'); infoBd = (New-Brush '#5C4114'); muted = (New-Brush '#98A2B3') }
 
 function Set-Status([string]$Text) { if ($ui.StatusText) { $ui.StatusText.Text = $Text } }
 
@@ -1156,6 +1222,7 @@ function Update-ModeVisuals {
     foreach ($m in $Modes) {
         $on = $m.Id -eq $script:Mode
         $ui["Badge$($m.Id)"].Background = if ($on) { $Brush.accent } else { $Brush.badge }
+        $ui["BadgeText$($m.Id)"].Foreground = if ($on) { $Brush.dark } else { $Brush.text }
         $ui["ForPc$($m.Id)"].Visibility = if ($m.Id -eq $script:Recommended) { 'Visible' } else { 'Collapsed' }
     }
     $info = Get-ModeInfo $script:Mode
@@ -1181,10 +1248,96 @@ function Save-Mode {
 # ---- This PC ----------------------------------------------------------------------------------------------------
 
 $script:Readings = $null
+$script:ShaderStatus = $null
+function Show-ShaderStatus($s) {
+    $script:ShaderStatus = $s
+    if (-not $s) {
+        $ui.ShaderCard.Background = $Brush.cardBg; $ui.ShaderCard.BorderBrush = $Brush.cardBd
+        $ui.ShaderDot.Fill = $Brush.none; $ui.SetShaderDot.Fill = $Brush.none
+        $ui.ShaderPill.Style = $ui.RootBorder.FindResource('Pill')
+        $ui.ShaderPillText.Text = 'UNAVAILABLE'
+        $ui.ShaderHashPill.Visibility = 'Collapsed'
+        $ui.ShaderTitle.Text = 'Shaders: status unavailable'
+        $ui.ShaderDetail.Text = 'Build victory.exe first (or press F5) to check shader cache status.'
+        $ui.ShaderDetail.Visibility = 'Visible'
+        $ui.SetShaderBox.Background = $Brush.cardBg; $ui.SetShaderBox.BorderBrush = $Brush.cardBd
+        $ui.SetShaderText.Text = 'Shader status unavailable (victory.exe not built yet).'
+        $ui.SetShaderText.Foreground = $Brush.muted
+        $ui.PreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
+        $ui.SetPreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
+        return
+    }
+    $state = [string]$s.State
+    $short = [string]$s.Short
+    if ($short) {
+        $ui.ShaderHashText.Text = "hash $short"
+        $ui.ShaderHashPill.Visibility = 'Visible'
+    } else {
+        $ui.ShaderHashPill.Visibility = 'Collapsed'
+    }
+    switch ($state) {
+        'UpToDate' {
+            $ui.ShaderCard.Background = $Brush.okBg; $ui.ShaderCard.BorderBrush = $Brush.okBd
+            $ui.ShaderDot.Fill = $Brush.ok; $ui.SetShaderDot.Fill = $Brush.ok
+            $ui.ShaderPill.Style = $ui.RootBorder.FindResource('PillOk')
+            $ui.ShaderPillText.Text = 'UP TO DATE'
+            $ui.SetShaderBox.Background = $Brush.okBg; $ui.SetShaderBox.BorderBrush = $Brush.okBd
+            $ui.SetShaderText.Foreground = $Brush.text
+            $ui.PreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
+            $ui.SetPreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
+        }
+        'Changed' {
+            $ui.ShaderCard.Background = $Brush.warnBg; $ui.ShaderCard.BorderBrush = $Brush.warnBd
+            $ui.ShaderDot.Fill = $Brush.warn; $ui.SetShaderDot.Fill = $Brush.warn
+            $ui.ShaderPill.Style = $ui.RootBorder.FindResource('PillWarn')
+            $ui.ShaderPillText.Text = 'SHADERS CHANGED'
+            $ui.SetShaderBox.Background = $Brush.warnBg; $ui.SetShaderBox.BorderBrush = $Brush.warnBd
+            $ui.SetShaderText.Foreground = $Brush.warnText
+            $ui.PreloadBtn.Style = $ui.RootBorder.FindResource('AccentBtn')
+            $ui.SetPreloadBtn.Style = $ui.RootBorder.FindResource('AccentBtn')
+        }
+        'NotPreloaded' {
+            $ui.ShaderCard.Background = $Brush.infoBg; $ui.ShaderCard.BorderBrush = $Brush.infoBd
+            $ui.ShaderDot.Fill = $Brush.accent; $ui.SetShaderDot.Fill = $Brush.accent
+            $ui.ShaderPill.Style = $ui.RootBorder.FindResource('PillAccent')
+            $ui.ShaderPillText.Text = if ($s.LegacyWarm) { 'WARM CACHE' } else { 'NOT PRELOADED' }
+            $ui.SetShaderBox.Background = $Brush.infoBg; $ui.SetShaderBox.BorderBrush = $Brush.infoBd
+            $ui.SetShaderText.Foreground = $Brush.text
+            $ui.PreloadBtn.Style = $ui.RootBorder.FindResource('AccentBtn')
+            $ui.SetPreloadBtn.Style = $ui.RootBorder.FindResource('AccentBtn')
+        }
+        default {
+            $ui.ShaderCard.Background = $Brush.cardBg; $ui.ShaderCard.BorderBrush = $Brush.cardBd
+            $ui.ShaderDot.Fill = $Brush.none; $ui.SetShaderDot.Fill = $Brush.none
+            $ui.ShaderPill.Style = $ui.RootBorder.FindResource('Pill')
+            $ui.ShaderPillText.Text = 'UNAVAILABLE'
+            $ui.SetShaderBox.Background = $Brush.cardBg; $ui.SetShaderBox.BorderBrush = $Brush.cardBd
+            $ui.SetShaderText.Foreground = $Brush.muted
+            $ui.PreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
+            $ui.SetPreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
+        }
+    }
+    $ui.ShaderTitle.Text = [string]$s.Summary
+    if ($s.Detail) { $ui.ShaderDetail.Text = [string]$s.Detail; $ui.ShaderDetail.Visibility = 'Visible' }
+    else { $ui.ShaderDetail.Text = ''; $ui.ShaderDetail.Visibility = 'Collapsed' }
+    $setLine = if ($state -eq 'UpToDate') { [string]$s.Summary }
+    elseif ($s.Detail) { "$([string]$s.Summary) -- $([string]$s.Detail)" }
+    else { [string]$s.Summary }
+    $ui.SetShaderText.Text = $setLine
+}
+
+function Start-ShaderStatusRefresh {
+    $ui.ShaderPillText.Text = 'CHECKING'
+    $ui.SetShaderText.Text = 'Checking shader cache status...'
+    Start-Background $ReadShaders @($scripts, $repo, (Join-Path $script:SettingsDir $SettingsName)) { param($s, $err) Show-ShaderStatus $s }
+}
+
 function Start-Readings {
     foreach ($r in $SysRows) { Set-Row $r.Id 'none' 'reading...' '' }
     $ui.RecTitle.Text = 'Reading this PC...'; $ui.RecWhy.Text = ''; $ui.RecUse.IsEnabled = $false
     $ui.CheckList.ItemsSource = $null
+    $ui.ShaderPillText.Text = 'CHECKING'; $ui.ShaderTitle.Text = 'Checking shader cache...'; $ui.ShaderDetail.Visibility = 'Collapsed'
+    $ui.SetShaderText.Text = 'Checking shader cache status...'
     Set-Status 'Reading this PC...'
     Start-Background $ReadPc @($scripts, $repo, (Join-Path $script:SettingsDir $SettingsName)) { param($r, $err) Show-Readings $r $err }
 }
@@ -1205,7 +1358,7 @@ function Show-Readings($r, $err) {
     # RAM
     if ($r.RamMB -gt 0) {
         $sub = @()
-        if ($r.RamMB -lt 20480) { $sub += 'under 20 GB: the 16 GB RAM profile is the one for this PC' }
+        if ($r.RamMB -lt 20480) { $sub += 'under 20 GB: automatic 16 GB RAM savings turn on (PLAY_16GB.cmd also available)' }
         elseif ($r.RamMB -lt 30720) { $sub += 'under 32 GB: expect more stutter than with 32 GB' }
         if ($r.CommitMB -gt 0) { $sub += "RAM and page file reach about $(Format-GB $r.CommitMB)$(if ($r.CommitMB -lt 61440) { ' (about 60 GB wanted)' })" }
         Set-Row 'Ram' $(if ($r.RamMB -ge 30720 -and ($r.CommitMB -eq 0 -or $r.CommitMB -ge 61440)) { 'ok' } else { 'warn' }) "$(Format-GB $r.RamMB)" ($sub -join '; ')
@@ -1233,11 +1386,11 @@ function Show-Readings($r, $err) {
         if ($r.TomlGame) { $sub += " victory.toml names $($r.TomlGame), but PLAY_FRAMEGEN.cmd reads game_dir.txt: Browse there to save it." }
         Set-Row 'Game' 'warn' 'Not set' $sub
     }
-    # DLSS (and NVIDIA VFG status on RTX 20/30, where VFG is recommended under Auto)
+    # DLSS (Auto probes DLSS-G first and falls back to native AMD FSR 3 on stock RTX 20/30)
     $ui.VfgActions.Visibility = if ($r.VfgAuto -and -not $r.Vfg) { 'Visible' } else { 'Collapsed' }
     if ($r.NoDlss) { Set-Row 'Dlss' 'none' 'Not used on this card' $(if ($r.Fsr) { "AMD's FSR 3 files are present." } else { "AMD's FSR 3 files are fetched at the first start (about 30 MB)." }) }
     elseif ($r.Dlss -and $r.VfgAuto) {
-        $vfgNote = if ($r.Vfg) { 'NVIDIA VFG files present (recommended frame gen on RTX 20/30 under Auto).' } else { 'NVIDIA VFG recommended for frame gen on RTX 20/30: click Get NVIDIA VFG (Get-NVIDIA-VFG.cmd, ~210 MB, once); else Auto falls back to FSR 3.' }
+        $vfgNote = if ($r.Vfg) { 'Optional NVIDIA VFG files present (Ada/Blackwell only).' } else { 'Optional NVIDIA VFG files not installed.' }
         Set-Row 'Dlss' 'ok' 'Present' "nvidia-sdk\Streamline present. $vfgNote"
     }
     elseif ($r.Dlss) { Set-Row 'Dlss' 'ok' 'Present' 'nvidia-sdk\Streamline (NVIDIA''s files, fetched once)' }
@@ -1250,23 +1403,19 @@ function Show-Readings($r, $err) {
     # Checks not already said above (page file, free space, battery, power plan, the first start).
     $skip = '^(Memory: |16 GB RAM profile: |The card has |Hardware-accelerated GPU scheduling)'
     $ui.CheckList.ItemsSource = @($r.CheckLines | Where-Object { $_ -and $_ -notmatch $skip })
-    # Recommendation: an 8 GB card -> LOW SPEC 7; under about 20 GB of RAM -> the 16 GB RAM profile; else mode 3.
-    $why = @()
+    # Recommendation: always recommend Mode 3 across all PCs for the best all-around smoothness and FPS.
+    $script:Recommended = '3'
+    $title = 'Mode 3: Series S + DLSS/FSR Quality + frame gen (Recommended)'
+    $why = @('Recommended across all PCs for the best all-around smoothness and FPS (Mode 1 is optional for Series X 1440p).')
     if ($r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
-        $script:Recommended = '7'; $title = 'LOW SPEC, mode 7'
-        $why += "The card has $(Format-GB $r.CardMB) of its own memory (under 10 GB): the low-spec mode keeps texture memory down."
-        if ($r.RamMB -gt 0 -and $r.RamMB -lt 20480) { $why += "With $(Format-GB $r.RamMB) of RAM, the 16 GB RAM profile is the other one to try." }
-    } elseif ($r.RamMB -gt 0 -and $r.RamMB -lt 20480) {
-        $script:Recommended = '16'; $title = 'The 16 GB RAM profile'
-        $why += "Windows sees $(Format-GB $r.RamMB) of RAM (under 20 GB): Series S, no frame generation, lower memory caps. Keep a 40 GB page file on an SSD."
-    } else {
-        $script:Recommended = '3'; $title = 'Mode 3: Series S + DLSS Quality + frame gen'
-        $why += 'The recommended start: faster, a little softer. Mode 1 is sharper and slower.'
+        $why += "This card has $(Format-GB $r.CardMB) of VRAM (under 10 GB): the 8 GB profile turns on automatically, and Mode 7 (LOW SPEC) is also available."
+    }
+    if ($r.RamMB -gt 0 -and $r.RamMB -lt 20480) {
+        $why += "Windows sees $(Format-GB $r.RamMB) of RAM (under 20 GB): automatic 16 GB RAM savings turn on, and the 16 GB RAM profile (PLAY_16GB.cmd) is available for a strict memory budget (keep a 40 GB page file on an SSD)."
     }
     if ($r.NoDlss) { $why += 'This card has no DLSS: every mode runs as Series S with the game''s own upscaling.' }
-    if ($r.VfgAuto) {
-        if ($r.Vfg) { $why += 'RTX 20/30 frame generation: NVIDIA VFG (Medium, 2x) is installed and used automatically under Auto.' }
-        else { $why += 'RTX 20/30 frame generation: NVIDIA VFG (Medium, 2x) is recommended over FSR 3. Run Get-NVIDIA-VFG.cmd (~210 MB, once) to enable it under Auto.' }
+    if ($r.VfgAuto -and $r.Vfg) {
+        $why += 'Optional NVIDIA VFG files are installed (selectable in F1 > Frame Gen Type).'
     }
     if ($r.Hags -eq 'off') { $why += 'Turn GPU scheduling on first, or frame generation stays off.' }
     $ui.RecTitle.Text = $title; $ui.RecWhy.Text = ($why -join ' ')
@@ -1274,6 +1423,7 @@ function Show-Readings($r, $err) {
     if (-not $script:ModeFromUser -and -not $script:ModeSaved) { Select-Mode $script:Recommended }
     Update-ModeVisuals
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
+    Show-ShaderStatus $r.ShaderStatus
     $errs = @($r.Errors)
     Set-Status $(if ($errs.Count) { "This PC read, with gaps: $($errs -join '; ')" } else { 'This PC read.' })
 }
@@ -1332,6 +1482,7 @@ function Invoke-SettingsChange([scriptblock]$Change) {
         Write-SettingsFile $path $entries
         Update-SettingsUi
         $ui.SetStatus.Text = "$msg Saved to $path."
+        Start-ShaderStatusRefresh
     } catch { $ui.SetStatus.Text = "Not saved: $($_.Exception.Message)" }
 }
 
@@ -1378,20 +1529,79 @@ $script:GameCmd = $null; $script:GameSeen = $false; $script:IdleSince = $null; $
 $GameTimer = New-Object Windows.Threading.DispatcherTimer
 $GameTimer.Interval = [TimeSpan]::FromSeconds(2)
 
+$script:PreloadCmd = $null; $script:PreloadStampBefore = ''; $script:PreloadRefreshed = $false
+$PreloadTimer = New-Object Windows.Threading.DispatcherTimer
+$PreloadTimer.Interval = [TimeSpan]::FromSeconds(2)
+
+function Set-LaunchButtonsEnabled([bool]$Enabled) {
+    $ui.PlayBtn.IsEnabled = $Enabled
+    $ui.PreloadBtn.IsEnabled = $Enabled
+    $ui.SetPreloadBtn.IsEnabled = $Enabled
+}
+
 function Set-GameState([string]$State, [string]$Text) {
     $ui.GameDot.Fill = $Brush[$State]; $ui.GameState.Text = $Text
 }
 
-function Start-Game {
-    $c = Get-PlayCommand $script:Mode
+function Start-Preload {
+    if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Shader preload is already running (see the console window).'; return }
+    if (Get-Process -Name victory -ErrorAction SilentlyContinue) { Set-Status 'The game or a preload is already running. Close it first.'; return }
+    $c = Get-PlayCommand $script:Mode -Preload
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start VIctory-Launcher.cmd from the extracted folder."; return }
+    $pf = if ($script:ShaderStatus -and $script:ShaderStatus.PreloadedFile) { [string]$script:ShaderStatus.PreloadedFile } else { '' }
+    $script:PreloadStampBefore = if ($pf) { Get-FileStamp $pf } else { '' }
+    $script:PreloadRefreshed = $false
+    try {
+        $script:PreloadCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
+    } catch { Set-Status "Could not start shader preload ($($c.File)): $($_.Exception.Message)"; return }
+    Set-LaunchButtonsEnabled $false
+    Set-GameState 'warn' 'Preloading shaders (see the console window)'
+    Set-Status 'Preloading shaders in a console window. The Shader Cache badge refreshes automatically when done.'
+    $PreloadTimer.Start()
+}
+
+$PreloadTimer.Add_Tick({
+        try {
+            $pf = if ($script:ShaderStatus -and $script:ShaderStatus.PreloadedFile) { [string]$script:ShaderStatus.PreloadedFile } else { '' }
+            if ($pf) {
+                $nowStamp = Get-FileStamp $pf
+                if ($nowStamp -ne $script:PreloadStampBefore) {
+                    $script:PreloadStampBefore = $nowStamp
+                    $script:PreloadRefreshed = $true
+                    Start-ShaderStatusRefresh
+                }
+            }
+            $cmdAlive = $script:PreloadCmd -and -not $script:PreloadCmd.HasExited
+            $vic = @(Get-Process -Name victory -ErrorAction SilentlyContinue)
+            if ($vic.Count) { Set-GameState 'warn' 'Preloading shaders (compiling...)'; return }
+            if ($cmdAlive) {
+                if (-not $script:PreloadRefreshed) {
+                    $script:PreloadRefreshed = $true
+                    Start-ShaderStatusRefresh
+                }
+                Set-GameState 'ok' 'Preload finished (close console window to continue)'
+                return
+            }
+            $PreloadTimer.Stop()
+            $script:PreloadCmd = $null
+            Set-LaunchButtonsEnabled $true
+            Set-GameState 'none' 'Game not running'
+            Start-ShaderStatusRefresh
+            Set-Status 'Shader preload finished. Shader cache status refreshed.'
+        } catch { Set-Status "Watching shader preload: $($_.Exception.Message)" }
+    })
+
+function Start-Game {
+    if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Wait for shader preload to finish before starting the game.'; return }
+    $c = Get-PlayCommand $script:Mode
+    if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     if (Get-Process -Name victory -ErrorAction SilentlyContinue) { Set-Status 'The game is already running. Close it first.'; return }
     Save-Mode
     try {
         $script:GameCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
     } catch { Set-Status "Could not start $($c.File): $($_.Exception.Message)"; return }
     $script:GameSeen = $false; $script:IdleSince = $null
-    $ui.PlayBtn.IsEnabled = $false
+    Set-LaunchButtonsEnabled $false
     Set-GameState 'warn' 'Starting (see the console window)'
     Set-Status "Started $($c.File)$(if ($script:Mode -ne '16') { " $($script:Mode)" }). The launcher comes back when the game has ended."
     $script:Minimized = $true
@@ -1411,8 +1621,9 @@ $GameTimer.Add_Tick({
             $grace = if ($script:GameSeen) { 25 } else { 0 }
             if (((Get-Date) - $script:IdleSince).TotalSeconds -lt $grace) { Set-GameState 'warn' 'Waiting (an F1 restart starts the game again)'; return }
             $GameTimer.Stop()
-            $ui.PlayBtn.IsEnabled = $true
+            Set-LaunchButtonsEnabled $true
             Set-GameState 'none' 'Game not running'
+            Start-ShaderStatusRefresh
             Set-Status $(if ($script:GameSeen) { 'The game has ended. The Report page makes a report of that run.' } else { 'The console window was closed.' })
             if ($script:Minimized) { $script:Minimized = $false; $window.WindowState = 'Normal'; [void]$window.Activate() }
         } catch { Set-Status "Watching the game: $($_.Exception.Message)" }
@@ -1453,10 +1664,13 @@ foreach ($m in $Modes) {
             Select-Mode ([string]$s.Tag) -FromUser
             Save-Mode
             $ui.RecUse.IsEnabled = $script:Recommended -and $script:Mode -ne $script:Recommended
+            Start-ShaderStatusRefresh
         })
 }
-$ui.RecUse.Add_Click({ if ($script:Recommended) { Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false } })
+$ui.RecUse.Add_Click({ if ($script:Recommended) { Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
 $ui.PlayBtn.Add_Click({ Start-Game })
+$ui.PreloadBtn.Add_Click({ Start-Preload })
+$ui.SetPreloadBtn.Add_Click({ Start-Preload })
 $ui.CheckBtn.Add_Click({
         $c = Get-PlayCommand $script:Mode -Check
         if (Test-Path -LiteralPath $c.Path) { Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo | Out-Null; Set-Status "Started $($c.File) check in a console window." }
@@ -1489,7 +1703,7 @@ $ui.SetOpenFolder.Add_Click({
         if (Test-Path -LiteralPath $p) { Start-Process -FilePath 'explorer.exe' -ArgumentList "/select,`"$p`"" | Out-Null }
         else { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($script:SettingsDir)`"" | Out-Null }
     })
-$ui.SetReload.Add_Click({ Update-SettingsUi; $ui.SetStatus.Text = 'Read again.' })
+$ui.SetReload.Add_Click({ Update-SettingsUi; $ui.SetStatus.Text = 'Read again.'; Start-ShaderStatusRefresh })
 $ui.SetList.Add_SelectionChanged({
         $row = $ui.SetList.SelectedItem
         $ui.SetRemove.IsEnabled = $null -ne $row
@@ -1532,11 +1746,11 @@ $ui.SetReset.Add_Click({
         if (-not (Test-Path -LiteralPath $p)) { $ui.SetStatus.Text = 'There is no file: the game already uses its defaults.'; return }
         $answer = [System.Windows.MessageBox]::Show($window, "Back to the defaults?`n`n$p is copied to victory-settings.backup-(date).txt first, then removed. Every line goes, the F1 menu's choices too.", 'Reset to defaults', 'YesNo', 'Warning')
         if ($answer -ne 'Yes') { return }
-        try { $b = Reset-SettingsFile $p; Update-SettingsUi; $ui.SetStatus.Text = "Reset. The old file is kept as $([IO.Path]::GetFileName($b)) beside it." }
+        try { $b = Reset-SettingsFile $p; Update-SettingsUi; $ui.SetStatus.Text = "Reset. The old file is kept as $([IO.Path]::GetFileName($b)) beside it."; Start-ShaderStatusRefresh }
         catch { $ui.SetStatus.Text = "Not reset: $($_.Exception.Message)" }
     })
 $ui.StrayMerge.Add_Click({
-        try { $n = Merge-StraySettings $script:SettingsDir $script:Stray; Update-SettingsUi; $ui.SetStatus.Text = "Moved $n line(s) into $SettingsName." }
+        try { $n = Merge-StraySettings $script:SettingsDir $script:Stray; Update-SettingsUi; $ui.SetStatus.Text = "Moved $n line(s) into $SettingsName."; Start-ShaderStatusRefresh }
         catch { $ui.SetStatus.Text = "Not moved: $($_.Exception.Message)" }
     })
 
@@ -1586,12 +1800,15 @@ function Invoke-SelfTest {
     Write-Host "self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
     & $check ($null -ne $window) 'window built from the XAML'
     $need = @('RootBorder', 'VersionText', 'NavPlay', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+        'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
+        'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
         'LinkLogs', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'StatusText', 'GameState')
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"
     & $check (@($Modes).Count -eq 8 -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_FRAMEGEN.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_16GB.cmd'))) '8 mode cards; PLAY_FRAMEGEN.cmd and PLAY_16GB.cmd are here'
+    & $check ($window.Title -eq 'Xiaohu Launcher' -and (Test-Path -LiteralPath (Join-Path $repo 'Xiaohu-Launcher.cmd'))) 'Xiaohu Launcher branding and Xiaohu-Launcher.cmd present'
     $ascii = [IO.File]::ReadAllBytes($PSCommandPath) | Where-Object { $_ -gt 127 } | Select-Object -First 1
     & $check ($null -eq $ascii) 'this file is ASCII only'
 
@@ -1599,11 +1816,43 @@ function Invoke-SelfTest {
     New-Item -ItemType Directory -Force $tmp | Out-Null
     $realDir = $script:SettingsDir
     try {
-        # What PLAY runs.
+        # What PLAY and Preload Shaders run.
         $c3 = Get-PlayCommand '3'; $c16 = Get-PlayCommand '16'; $cc = Get-PlayCommand '7' -Check
+        $cp3 = Get-PlayCommand '3' -Preload; $cp16 = Get-PlayCommand '16' -Preload
         & $check ($c3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" 3`"") "mode 3 runs: cmd $($c3.Arguments)"
         & $check ($c16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_16GB.cmd')`"`"") "16 GB runs: cmd $($c16.Arguments)"
         & $check ($cc.Arguments -like '*PLAY_FRAMEGEN.cmd" check"') 'Check setup runs PLAY_FRAMEGEN.cmd check'
+        & $check ($cp3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload 3`"") "Preload Shaders (mode 3) runs: cmd $($cp3.Arguments)"
+        & $check ($cp16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload`"") "Preload Shaders (16 GB) runs: cmd $($cp16.Arguments)"
+
+        # Shader cache status states & preloaded-keys.txt multi-key dedup on a TEMP cache folder.
+        . (Join-Path $scripts 'launch-checks.ps1')
+        $cacheTmp = Join-Path $tmp 'shader-cache'
+        $pipeTmp = Join-Path $cacheTmp 'pipelines'
+        New-Item -ItemType Directory -Force $pipeTmp | Out-Null
+        $kOff = 'a' * 64; $kOn = 'b' * 64; $kNew = 'c' * 64
+        $stNone = Get-ShaderPreloadStatus -Hash $kOff -CacheDir $cacheTmp -LegacyHits 0
+        & $check ($stNone.State -eq 'NotPreloaded' -and -not $stNone.LegacyWarm -and $stNone.Short -eq 'aaaaaaaa') 'shader status: NotPreloaded when preloaded-keys.txt missing'
+        $stLegacy = Get-ShaderPreloadStatus -Hash $kOff -CacheDir $cacheTmp -LegacyHits 4
+        & $check ($stLegacy.State -eq 'NotPreloaded' -and $stLegacy.LegacyWarm) 'shader status: LegacyWarm detected when pre-stamp disk entries match'
+        $pkFile = Join-Path $pipeTmp 'preloaded-keys.txt'
+        [IO.File]::WriteAllText($pkFile, "$kOff`r`n$($kOff.ToUpperInvariant())`r`nnot-a-key`r`n", (New-Object Text.UTF8Encoding($false)))
+        $rk1 = @(Read-PreloadedShaderKeys $pkFile)
+        & $check ($rk1.Count -eq 1 -and $rk1[0] -eq $kOff) 'preloaded-keys.txt read deduplicates and ignores malformed lines'
+        $stOk = Get-ShaderPreloadStatus -Hash $kOff -CacheDir $cacheTmp
+        & $check ($stOk.State -eq 'UpToDate' -and $stOk.Summary -like '*Preloaded & up to date*aaaaaaaa*') 'shader status: UpToDate when hash is recorded'
+        $stChanged = Get-ShaderPreloadStatus -Hash $kOn -CacheDir $cacheTmp
+        & $check ($stChanged.State -eq 'Changed' -and $stChanged.Detail -like '*Shaders changed since last preload*') 'shader status: Changed when older hash recorded but current absent'
+        # Multi-key RT-OFF + RT-ON switching: both recorded -> neither nags.
+        [IO.File]::WriteAllText($pkFile, "$kOff`n$kOn`n", (New-Object Text.UTF8Encoding($false)))
+        $stBothOff = Get-ShaderPreloadStatus -Hash $kOff -CacheDir $cacheTmp
+        $stBothOn = Get-ShaderPreloadStatus -Hash $kOn -CacheDir $cacheTmp
+        $stThird = Get-ShaderPreloadStatus -Hash $kNew -CacheDir $cacheTmp
+        & $check ($stBothOff.State -eq 'UpToDate' -and $stBothOn.State -eq 'UpToDate' -and $stThird.State -eq 'Changed') 'preloaded-keys.txt multi-key remembers both RT-OFF and RT-ON profiles'
+        Show-ShaderStatus $stChanged
+        & $check ($ui.ShaderPillText.Text -eq 'SHADERS CHANGED' -and $ui.ShaderHashText.Text -eq 'hash bbbbbbbb') 'UI updates to SHADERS CHANGED badge'
+        Show-ShaderStatus $stOk
+        & $check ($ui.ShaderPillText.Text -eq 'UP TO DATE' -and $ui.ShaderTitle.Text -like '*Preloaded & up to date*') 'UI updates to UP TO DATE badge'
 
         # victory-settings.txt round trip on a TEMP folder.
         $script:SettingsDir = $tmp
@@ -1698,8 +1947,9 @@ function Invoke-SelfTest {
         & $check ($v -and $v -ne 'reading...') ("{0,-24} {1}{2}" -f $r.Label, $v, $(if ($s) { "  ($s)" }))
     }
     & $check ($ui.VersionText.Text -and $ui.VersionText.Text -ne 'reading version...') "version: $($ui.VersionText.Text)"
-    & $check ($script:Recommended -and $ui.RecTitle.Text -ne 'Reading this PC...') "recommended: $($ui.RecTitle.Text) -- $($ui.RecWhy.Text)"
+    & $check ($script:Recommended -eq '3' -and $ui.RecTitle.Text -ne 'Reading this PC...') "recommended: $($ui.RecTitle.Text) -- $($ui.RecWhy.Text)"
     & $check ($ModeIds -contains $script:Mode -and $ui["Mode$($script:Mode)"].IsChecked) "mode card selected: $($script:Mode)"
+    & $check ($null -ne $script:ShaderStatus -and $ui.ShaderTitle.Text -ne 'Checking shader cache...') "shader cache status: $($ui.ShaderPillText.Text) -- $($ui.ShaderTitle.Text)"
     foreach ($l in @($ui.CheckList.ItemsSource | Where-Object { $_ })) { Write-Host "     check: $l" }
 
     if (-not $NoReport) {

@@ -209,6 +209,118 @@ pub(crate) fn job(source: u32, kind: u32, times: u32) -> u32 {
     source | (kind << 4) | (words(kind).unwrap_or(0) << 8) | (times << 16)
 }
 
+/// Reusable zero-allocation open-addressed job lookup table for
+/// `VICTORY_INDIRECT_HEAP_FAST=1`. Holds at most [`JOBS`] (256) entries in a
+/// 512-slot power-of-2 table with O(`touched_len`) reset across batches.
+pub(crate) struct FastTable {
+    keys: [u64; Self::CAP],
+    vals: [u8; Self::CAP],
+    times: [u8; JOBS as usize],
+    touched: [u16; JOBS as usize],
+    touched_len: u16,
+    len: u16,
+}
+
+impl FastTable {
+    const CAP: usize = 512;
+    const MASK: usize = Self::CAP - 1;
+
+    pub(crate) fn new() -> Box<Self> {
+        Box::new(Self {
+            keys: [0; Self::CAP],
+            vals: [0; Self::CAP],
+            times: [0; JOBS as usize],
+            touched: [0; JOBS as usize],
+            touched_len: 0,
+            len: 0,
+        })
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        for &slot in &self.touched[..self.touched_len as usize] {
+            self.keys[slot as usize] = 0;
+        }
+        self.touched_len = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn pack_key(source: u32, offset: u32, kind: u32) -> u64 {
+        debug_assert!(source < SOURCES as u32 && kind <= 0x3fff);
+        (1u64 << 63) | (u64::from(offset) << 16) | (u64::from(kind & 0x3fff) << 2) | u64::from(source & 3)
+    }
+
+    #[inline]
+    fn hash_slot(key: u64) -> usize {
+        ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 55) as usize & Self::MASK
+    }
+
+    /// Places `(source, offset, kind)` using the exact same job allocation,
+    /// `TIMES` saturation, and upload-memory write layout as [`Table::place`].
+    #[inline]
+    fn place(&mut self, at: usize, base: u32, source: u32, offset: u32, kind: u32) -> Option<u64> {
+        let key = Self::pack_key(source, offset, kind);
+        let table = at as *mut u32;
+        let place = |i: u32| u64::from(base + i * SLOT);
+        let mut slot = Self::hash_slot(key);
+        loop {
+            let cur = self.keys[slot];
+            if cur == key {
+                let existing = self.vals[slot] as usize;
+                let t = self.times[existing];
+                if u32::from(t) < TIMES {
+                    let next = u32::from(t) + 1;
+                    self.times[existing] = next as u8;
+                    // SAFETY: the job's own word of the table ([`Table::new_fast`]).
+                    unsafe { table.add(4 + 4 * existing).write_volatile(job(source, kind, next)) };
+                    return Some(place(existing as u32));
+                }
+                let i = u32::from(self.len);
+                if i == JOBS {
+                    return None;
+                }
+                self.times[i as usize] = 1;
+                self.len += 1;
+                self.vals[slot] = i as u8;
+                // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+                unsafe {
+                    let to = table.add(4 + 4 * i as usize);
+                    to.write_volatile(job(source, kind, 1));
+                    to.add(1).write_volatile(offset);
+                    to.add(2).write_volatile(base + i * SLOT);
+                    to.add(3).write_volatile(0);
+                    table.write_volatile(i + 1);
+                }
+                return Some(place(i));
+            }
+            if cur == 0 {
+                let i = u32::from(self.len);
+                if i == JOBS {
+                    return None;
+                }
+                self.keys[slot] = key;
+                self.vals[slot] = i as u8;
+                self.touched[self.touched_len as usize] = slot as u16;
+                self.touched_len += 1;
+                self.times[i as usize] = 1;
+                self.len += 1;
+                // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+                unsafe {
+                    let to = table.add(4 + 4 * i as usize);
+                    to.write_volatile(job(source, kind, 1));
+                    to.add(1).write_volatile(offset);
+                    to.add(2).write_volatile(base + i * SLOT);
+                    to.add(3).write_volatile(0);
+                    table.write_volatile(i + 1);
+                }
+                return Some(place(i));
+            }
+            slot = (slot + 1) & Self::MASK;
+        }
+    }
+}
+
 /// The jobs of a pass as the CPU fills them ([`SOURCE`]), and where it
 /// keeps which record is where.
 #[derive(Default)]
@@ -220,13 +332,25 @@ pub(crate) struct Table {
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; SOURCES],
-    /// How many executions each job is charged for so far.
+    /// How many executions each job is charged for so far (legacy path).
     times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
+    /// The job of a record (source, offset, kind) (legacy path).
     known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// Optional host-RAM mirror of the final job count (`VICTORY_CLAMP_AHEAD=1`)
+    /// so hoisted submission-time dispatches launch exact `count.div_ceil(64)`
+    /// groups without reading write-combined upload memory.
+    job_count: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    /// Flat open-addressed FxHash table `(packed_key, job_idx | (times << 16))`
+    /// used when `VICTORY_PSO_LOOKUP_FAST=1` alone (0 allocations when OFF).
+    fast_slots: Vec<(u64, u32)>,
+    fast_len: u32,
+    /// Zero-allocation reusable fast table (`VICTORY_INDIRECT_HEAP_FAST=1`).
+    fast: Option<Box<FastTable>>,
 }
 
 impl Table {
+    const FAST_EMPTY: u64 = u64::MAX;
+
     /// A table at `at`, with no job yet.
     ///
     /// # Safety
@@ -239,6 +363,96 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
+    /// As [`Table::new`], also mirroring the final job count into `job_count`.
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Table::new`].
+    pub(crate) unsafe fn new_with_count(
+        at: *mut u8,
+        base: u32,
+        sources: [u64; SOURCES],
+        job_count: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Table {
+        job_count.store(0, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the caller's.
+        let mut table = unsafe { Self::new(at, base, sources) };
+        table.job_count = Some(job_count);
+        table
+    }
+
+    fn grow_fast_slots(&mut self) {
+        let new_cap = if self.fast_slots.is_empty() {
+            64
+        } else {
+            (self.fast_slots.len() * 2).min(512)
+        };
+        let mask = new_cap - 1;
+        let mut next = vec![(Self::FAST_EMPTY, 0u32); new_cap];
+        for &(k, v) in &self.fast_slots {
+            if k == Self::FAST_EMPTY {
+                continue;
+            }
+            let mut idx = (crate::pipeline::fx_mix64(k) as usize) & mask;
+            while next[idx].0 != Self::FAST_EMPTY {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = (k, v);
+        }
+        self.fast_slots = next;
+    }
+
+    /// A fast zero-allocation table at `at`, reusing `spare` when present
+    /// (`VICTORY_INDIRECT_HEAP_FAST=1`).
+    ///
+    /// # Safety
+    /// Same as [`Table::new`].
+    pub(crate) unsafe fn new_fast(
+        at: *mut u8,
+        base: u32,
+        sources: [u64; SOURCES],
+        spare: Option<Box<FastTable>>,
+    ) -> Table {
+        // SAFETY: the caller's.
+        unsafe { at.cast::<u32>().write_volatile(0) };
+        let mut fast = spare.unwrap_or_else(FastTable::new);
+        fast.reset();
+        Table {
+            at: at as usize,
+            base,
+            sources,
+            times: Vec::new(),
+            known: std::collections::HashMap::new(),
+            job_count: None,
+            fast_slots: Vec::new(),
+            fast_len: 0,
+            fast: Some(fast),
+        }
+    }
+
+    /// As [`Table::new_fast`], also mirroring the final job count into `job_count`.
+    ///
+    /// # Safety
+    /// Same as [`Table::new_fast`].
+    pub(crate) unsafe fn new_fast_with_count(
+        at: *mut u8,
+        base: u32,
+        sources: [u64; SOURCES],
+        spare: Option<Box<FastTable>>,
+        job_count: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Table {
+        job_count.store(0, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the caller's.
+        let mut table = unsafe { Self::new_fast(at, base, sources, spare) };
+        table.job_count = Some(job_count);
+        table
+    }
+
+    /// Reclaims the reusable [`FastTable`] allocation when a batch closes so
+    /// the next batch needs zero heap allocations.
+    pub(crate) fn take_fast(&mut self) -> Option<Box<FastTable>> {
+        self.fast.take()
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
@@ -247,9 +461,97 @@ impl Table {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        if let Some(fast) = self.fast.as_mut() {
+            let out = fast.place(self.at, self.base, source, offset, kind);
+            if out.is_some()
+                && let Some(count) = &self.job_count
+            {
+                count.store(u32::from(fast.len), std::sync::atomic::Ordering::Relaxed);
+            }
+            return out;
+        }
         let table = self.at as *mut u32;
-        let place = |i: u32| u64::from(self.base + i * SLOT);
+        let base = self.base;
+        let place = move |i: u32| u64::from(base + i * SLOT);
+        if crate::pipeline::pso_lookup_fast() && kind < (1 << 28) {
+            let packed_key = u64::from(offset) | (u64::from(source) << 32) | (u64::from(kind) << 34);
+            if self.fast_slots.is_empty() {
+                self.grow_fast_slots();
+            }
+            let mut mask = self.fast_slots.len() - 1;
+            let mut idx = (crate::pipeline::fx_mix64(packed_key) as usize) & mask;
+            loop {
+                let entry = self.fast_slots[idx];
+                if entry.0 == packed_key {
+                    let job_idx = entry.1 & 0xFFFF;
+                    let times = entry.1 >> 16;
+                    if times < TIMES {
+                        let new_times = times + 1;
+                        self.fast_slots[idx].1 = job_idx | (new_times << 16);
+                        // SAFETY: the job's own word of the table ([`Table::new`]).
+                        unsafe {
+                            table
+                                .add(4 + 4 * job_idx as usize)
+                                .write_volatile(job(source, kind, new_times))
+                        };
+                        return Some(place(job_idx));
+                    }
+                    // Hit `TIMES` limit on this job: allocate a fresh job slot and point the key to it,
+                    // matching the legacy `known.insert(key, i)` overwrite behavior exactly.
+                    let i = self.fast_len;
+                    if i == JOBS {
+                        return None;
+                    }
+                    self.fast_len = i + 1;
+                    self.fast_slots[idx].1 = i | (1 << 16);
+                    // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+                    unsafe {
+                        let to = table.add(4 + 4 * i as usize);
+                        to.write_volatile(job(source, kind, 1));
+                        to.add(1).write_volatile(offset);
+                        to.add(2).write_volatile(self.base + i * SLOT);
+                        to.add(3).write_volatile(0);
+                        table.write_volatile(i + 1);
+                    }
+                    if let Some(count) = &self.job_count {
+                        count.store(i + 1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Some(place(i));
+                }
+                if entry.0 == Self::FAST_EMPTY {
+                    let i = self.fast_len;
+                    if i == JOBS {
+                        return None;
+                    }
+                    // Grow before insert if load factor exceeds 50% (bounded at 512 slots for max 256 jobs).
+                    if ((i as usize) + 1) * 2 > self.fast_slots.len() && self.fast_slots.len() < 512 {
+                        self.grow_fast_slots();
+                        mask = self.fast_slots.len() - 1;
+                        idx = (crate::pipeline::fx_mix64(packed_key) as usize) & mask;
+                        while self.fast_slots[idx].0 != Self::FAST_EMPTY {
+                            idx = (idx + 1) & mask;
+                        }
+                    }
+                    self.fast_len = i + 1;
+                    self.fast_slots[idx] = (packed_key, i | (1 << 16));
+                    // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+                    unsafe {
+                        let to = table.add(4 + 4 * i as usize);
+                        to.write_volatile(job(source, kind, 1));
+                        to.add(1).write_volatile(offset);
+                        to.add(2).write_volatile(self.base + i * SLOT);
+                        to.add(3).write_volatile(0);
+                        table.write_volatile(i + 1);
+                    }
+                    if let Some(count) = &self.job_count {
+                        count.store(i + 1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Some(place(i));
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        let key = (source, offset, kind);
         if let Some(&i) = self.known.get(&key)
             && self.times[i as usize] < TIMES
         {
@@ -272,6 +574,9 @@ impl Table {
             to.add(2).write_volatile(self.base + i * SLOT);
             to.add(3).write_volatile(0);
             table.write_volatile(i + 1);
+        }
+        if let Some(count) = &self.job_count {
+            count.store(i + 1, std::sync::atomic::Ordering::Relaxed);
         }
         Some(place(i))
     }
@@ -364,6 +669,35 @@ pub(super) fn record(
     }
 }
 
+/// Records the compute root-view binds and exact-group `Dispatch` for a single
+/// hoisted batch inside a pre-bound `VICTORY_CLAMP_AHEAD=1` compute command list
+/// (root signature, PSO, and batched resource transitions are emitted once per
+/// hoist group by the caller).
+pub(super) fn record_hoisted_dispatch(
+    l: &ID3D12GraphicsCommandList,
+    dst_gpu: u64,
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    job_count: u32,
+) {
+    let groups = job_count.min(JOBS).div_ceil(64);
+    if groups == 0 {
+        return;
+    }
+    // SAFETY: caller bound `batch_clamp` root signature and PSO, transitioned
+    // `dst` and `budget` to `UNORDERED_ACCESS`, and keeps all referenced buffers alive.
+    unsafe {
+        for (i, source) in sources.into_iter().enumerate() {
+            l.SetComputeRootShaderResourceView(i as u32, source);
+        }
+        l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst_gpu);
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        l.Dispatch(groups, 1, 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::WriteLog;
@@ -397,5 +731,173 @@ mod tests {
         log.note(u64::MAX - 0x100, 0x10);
         assert!(log.full);
         assert!(log.touches(0x80, 16));
+    }
+
+    #[test]
+    fn pso_batch_table_fast_matches_legacy_differential() {
+        use super::{JOBS, TABLE, TIMES, Table};
+
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng >> 32
+        };
+
+        let valid_kinds = [0u32, 1, 2, 10, 105, 999];
+        for batch_id in 0..80u64 {
+            let sources = [100 + batch_id, 200 + batch_id, 300 + batch_id, 400 + batch_id];
+            let base = ((batch_id % 16) as u32) * 16;
+            let mut ops = Vec::with_capacity(400);
+            if batch_id == 0 {
+                // Deliberately hit TIMES=31 overflow multiple times + fill all JOBS=256 slots.
+                for _ in 0..(TIMES + 5) {
+                    ops.push((sources[0], 0u64, 2u32));
+                }
+                for j in 0..(JOBS + 10) {
+                    ops.push((sources[(j as usize) & 3], u64::from(j) * 16, 0u32));
+                }
+            } else {
+                let n = 100 + (next() % 260) as usize;
+                for _ in 0..n {
+                    let src = if next() % 20 == 0 {
+                        999_999 // unknown source -> None
+                    } else {
+                        sources[(next() % 4) as usize]
+                    };
+                    let off = if next() % 25 == 0 {
+                        3 // misaligned -> None
+                    } else {
+                        (next() % 40) * 16
+                    };
+                    let kind = valid_kinds[(next() as usize) % valid_kinds.len()];
+                    ops.push((src, off, kind));
+                }
+            }
+
+            let mut mem_off = vec![0xA5A5_A5A5u32; (TABLE / 4) as usize];
+            let mut mem_on = vec![0xA5A5_A5A5u32; (TABLE / 4) as usize];
+
+            let res_off: Vec<Option<u64>> = crate::pipeline::with_pso_lookup_fast(false, || {
+                // SAFETY: `mem_off` is `TABLE` bytes long and 4-byte aligned.
+                let mut t = unsafe { Table::new(mem_off.as_mut_ptr().cast::<u8>(), base, sources) };
+                ops.iter().map(|&(s, o, k)| t.place(s, o, k)).collect()
+            });
+            let res_on: Vec<Option<u64>> = crate::pipeline::with_pso_lookup_fast(true, || {
+                // SAFETY: `mem_on` is `TABLE` bytes long and 4-byte aligned.
+                let mut t = unsafe { Table::new(mem_on.as_mut_ptr().cast::<u8>(), base, sources) };
+                ops.iter().map(|&(s, o, k)| t.place(s, o, k)).collect()
+            });
+
+            assert_eq!(res_on, res_off, "batch {batch_id} place() return values diverged");
+            assert_eq!(mem_on, mem_off, "batch {batch_id} GPU job table bytes diverged");
+        }
+    }
+
+    /// `FastTable` produces bit-for-bit identical upload table memory and
+    /// return values to `Table` across repeated keys, `TIMES` saturation,
+    /// `JOBS` overflow, invalid sources/offsets/kinds, and recycled batches.
+    #[test]
+    fn ihf_fast_table_is_bit_identical_to_hashmap_table() {
+        use super::{JOBS, SOURCES, TABLE, TIMES, Table};
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut buf_std = vec![0xaa_u8; TABLE as usize];
+        let mut buf_fast = vec![0xaa_u8; TABLE as usize];
+        let mut spare = None;
+        let kinds = [0u32, 1, 2, 10, 99];
+
+        for batch_idx in 0..40u32 {
+            buf_std.fill(0x55);
+            buf_fast.fill(0x55);
+            let sources: [u64; SOURCES] = [100 + u64::from(batch_idx), 200, 300, 400];
+            let base = (batch_idx % 8) * JOBS * super::SLOT;
+            // SAFETY: 4-byte aligned Vec buffers of `TABLE` bytes.
+            let mut t_std = unsafe { Table::new(buf_std.as_mut_ptr(), base, sources) };
+            let mut t_fast = unsafe { Table::new_fast(buf_fast.as_mut_ptr(), base, sources, spare.take()) };
+
+            // Exercise > TIMES saturation on a single hot key first.
+            for _ in 0..(TIMES * 2 + 5) {
+                let r_std = t_std.place(sources[0], 64, 10);
+                let r_fast = t_fast.place(sources[0], 64, 10);
+                assert_eq!(r_std, r_fast);
+            }
+
+            // Randomized stress until beyond JOBS capacity.
+            for _ in 0..400 {
+                let src = match next() % 5 {
+                    0..=3 => sources[(next() % 4) as usize],
+                    _ => 9999, // unknown source
+                };
+                let off = match next() % 10 {
+                    0 => 3,                        // unaligned
+                    1 => u64::from(u32::MAX) + 4,  // > u32
+                    2 => u64::from(u32::MAX) - 4,  // overflow
+                    _ => (next() % 48) * 16,       // hot & distinct offsets
+                };
+                let kind = kinds[(next() % kinds.len() as u64) as usize];
+                let r_std = t_std.place(src, off, kind);
+                let r_fast = t_fast.place(src, off, kind);
+                assert_eq!(r_std, r_fast, "batch={batch_idx} src={src} off={off} kind={kind}");
+            }
+
+            assert_eq!(buf_std, buf_fast, "upload buffer bytes diverged on batch {batch_idx}");
+            spare = t_fast.take_fast();
+            assert!(spare.is_some());
+        }
+    }
+
+    /// Release microbenchmark: 1,000 batches x 45 placements (realistic frame
+    /// load: ~4,200 indirects/frame across batches).
+    #[test]
+    fn ihf_fast_table_microbench_beats_hashmap() {
+        use super::{SOURCES, TABLE, Table};
+
+        let mut buf = vec![0u8; TABLE as usize];
+        let sources: [u64; SOURCES] = [1, 2, 3, 4];
+        const BATCHES: u32 = 1000;
+        const OPS: u64 = 45;
+
+        let t0 = std::time::Instant::now();
+        let mut sink_std = 0u64;
+        for b in 0..BATCHES {
+            // SAFETY: aligned buffer of `TABLE` bytes.
+            let mut t = unsafe { Table::new(buf.as_mut_ptr(), 0, sources) };
+            for i in 0..OPS {
+                let id = sources[(i as usize) & 3];
+                let off = ((i * 13 + u64::from(b)) % 24) * 16;
+                sink_std = sink_std.wrapping_add(t.place(id, off, 10).unwrap_or(0));
+            }
+        }
+        let std_ns = t0.elapsed().as_nanos();
+
+        let t1 = std::time::Instant::now();
+        let mut sink_fast = 0u64;
+        let mut spare = None;
+        for b in 0..BATCHES {
+            // SAFETY: aligned buffer of `TABLE` bytes.
+            let mut t = unsafe { Table::new_fast(buf.as_mut_ptr(), 0, sources, spare.take()) };
+            for i in 0..OPS {
+                let id = sources[(i as usize) & 3];
+                let off = ((i * 13 + u64::from(b)) % 24) * 16;
+                sink_fast = sink_fast.wrapping_add(t.place(id, off, 10).unwrap_or(0));
+            }
+            spare = t.take_fast();
+        }
+        let fast_ns = t1.elapsed().as_nanos();
+
+        assert_eq!(sink_std, sink_fast);
+        eprintln!(
+            "batch::Table microbench (1000 batches x 45 ops): std={:.2} us, fast={:.2} us ({:.2}x)",
+            std_ns as f64 / 1e3,
+            fast_ns as f64 / 1e3,
+            std_ns as f64 / fast_ns.max(1) as f64
+        );
     }
 }

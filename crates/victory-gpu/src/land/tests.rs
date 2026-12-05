@@ -507,7 +507,10 @@ fn title_wins_kept_bytes_go_to_held_with_take() {
             };
             assert_eq!((there[i], held[i]), (want_there, want_held), "take {take}, byte {i}");
         }
-        assert_eq!(notes.kept, if take { vec![(at, 100)] } else { vec![] }, "take {take}");
+        // Only the exact clashed bytes (10..20) where `held` took `title != now`
+        // may be queued for re-upload; sending the whole page/slice would clobber
+        // neighbouring bytes written by later flights on the card.
+        assert_eq!(notes.kept, if take { vec![(at + 10, 10)] } else { vec![] }, "take {take}");
     }
     // SAFETY: our allocation.
     unsafe { VirtualFree(at as _, 0, MEM_RELEASE) };

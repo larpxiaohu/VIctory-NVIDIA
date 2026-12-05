@@ -36,7 +36,7 @@ pub const S_OK: HRESULT = 0;
 pub const NOT_SUPPORTED: HRESULT = 0x8007_0032_u32 as i32;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Guid {
     pub data1: u32,
     pub data2: u16,
@@ -241,11 +241,26 @@ pub extern "system" fn QueryApiImpl(
             calls.push(from);
         }
     }
-    let found = AREAS
-        .iter()
-        .flat_map(|area| area.iter())
-        .find(|(p, i, _)| (*p, *i) == (provider, iid));
-    if let Some(&(_, _, object)) = found
+    let object: Option<&'static Object> = if crate::fast::enabled() {
+        static FAST_INTERFACES: std::sync::LazyLock<crate::fast::FxHashMap<(Guid, Guid), &'static Object>> =
+            std::sync::LazyLock::new(|| {
+                let mut map = crate::fast::FxHashMap::default();
+                for area in AREAS {
+                    for &(p, i, obj) in *area {
+                        map.entry((p, i)).or_insert(obj);
+                    }
+                }
+                map
+            });
+        FAST_INTERFACES.get(&(provider, iid)).copied()
+    } else {
+        AREAS
+            .iter()
+            .flat_map(|area| area.iter())
+            .find(|(p, i, _)| (*p, *i) == (provider, iid))
+            .map(|&(_, _, object)| object)
+    };
+    if let Some(object) = object
         && !out.is_null()
     {
         // SAFETY: checked non-null; the title passes room for a pointer.
@@ -341,4 +356,54 @@ mod tests {
             assert!(!GetProcAddress(kernel32, c"GetTickCount".as_ptr().cast()).is_null());
         }
     }
+
+    #[test]
+    fn fast_query_api_impl_matches_legacy_for_all_areas() {
+        let _mode_lock = crate::fast::test_mode_lock();
+        for area in AREAS {
+            for &(p, i, _) in *area {
+                let mut out_leg = std::ptr::null_mut();
+                let mut out_fast = std::ptr::null_mut();
+                let hr_leg = {
+                    let _g = crate::fast::FastOverrideGuard::set(false);
+                    QueryApiImpl(&p, &i, &mut out_leg)
+                };
+                let hr_fast = {
+                    let _g = crate::fast::FastOverrideGuard::set(true);
+                    QueryApiImpl(&p, &i, &mut out_fast)
+                };
+                assert_eq!(hr_fast, hr_leg);
+                assert_eq!(out_fast, out_leg);
+            }
+        }
+        let unknown = Guid::new(0xDEAD_BEEF, 1, 2, [3; 8]);
+        let mut out = std::ptr::null_mut();
+        let _g = crate::fast::FastOverrideGuard::set(true);
+        assert_eq!(QueryApiImpl(&unknown, &unknown, &mut out), NOT_SUPPORTED);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_xgameruntime_pair() -> (f64, f64) {
+    // Query an interface near the end of AREAS (worst-case linear scan) and near the front.
+    let pairs: Vec<(Guid, Guid)> = AREAS
+        .iter()
+        .flat_map(|a| a.iter().map(|&(p, i, _)| (p, i)))
+        .collect();
+    let run = |fast: bool| -> f64 {
+        let _g = crate::fast::FastOverrideGuard::set(fast);
+        const ROUNDS: usize = 20_000;
+        let mut out = std::ptr::null_mut();
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..ROUNDS {
+            for &(p, i) in &pairs {
+                let _ = QueryApiImpl(&p, &i, &mut out);
+                acc = acc.wrapping_add(out as usize);
+            }
+        }
+        std::hint::black_box(acc);
+        t0.elapsed().as_secs_f64() * 1e9 / (ROUNDS * pairs.len()) as f64
+    };
+    (run(false), run(true))
 }
